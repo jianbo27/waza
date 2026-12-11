@@ -287,7 +287,7 @@ class NewFeaturesTests(unittest.TestCase):
 
                 cli.command(agent, ui, "/init --force")
                 self.assertEqual(called, 1)
-                self.assertTrue(agent._system_dirty)
+                self.assertIn("# existing", agent._instructions)
             finally:
                 os.chdir(old_cwd)
                 agent.close()

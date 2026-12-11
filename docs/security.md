@@ -4,13 +4,13 @@ waza runs code that a model writes. By default that code runs in a sandbox. This
 
 ## The sandbox
 
-The namespace lives in a separate worker process, and the worker runs inside the operating system's sandbox: Seatbelt (`sandbox-exec`) on macOS, bubblewrap (`bwrap`) on Linux. waza's own process keeps the model calls, the terminal UI and the host tools, and talks to the worker over a pipe.
+The namespace lives in a separate worker process, and the worker runs inside the operating system's sandbox: Seatbelt (`sandbox-exec`) on macOS, bubblewrap (`bwrap`) on Linux. Built-in file and shell tools (`sh`, `read`, `read_many`, `edit`, `edit_many`, `grep`, `find_files`) execute inside that worker; waza's own process keeps the model calls, the terminal UI, and host-proxied tools (`swarm`, `remember`, `recall`, `mcp_tools`, `mcp_call`, or custom `Agent(tools=...)`), talking to the worker over a pipe.
 
 Code in the sandbox, including `sh` commands and the programs they start:
 
 - can read files, except these credential stores in your home directory: `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`, `.netrc`, `.npmrc`, `.pypirc`, `.git-credentials`, `.password-store`, `.config/gcloud`, `.config/gh`, `.config/anthropic`, `.config/waza` (where `/connect` saves your keys), `.config/magpie` and, on macOS, `Library/Keychains`. It can't write, move or replace them either, even when the working directory holds one;
 - can write only in the working directory, the tools directory (`<home>/tools`), its own temporary directory, `/tmp` (on Linux a private one that goes away with the worker), and the directories listed in `WAZA_SANDBOX_WRITE`, separated by `:`. When the working directory is your home directory or `/`, it is not writable;
-- can't write `.git/hooks`, `.git/config` or `.envrc`, even inside the working directory, because git and direnv run them later, outside the sandbox. `git add` and `git commit` work; `git init` and `git config` don't;
+- can't write `.git/hooks`, `.git/config`, `.envrc`, or waza's own private metadata under `.waza/` (`sessions`, `.import`, `log.jsonl`, `history`, `.gitignore`, `memory.json`, `mcp.json`), even inside the working directory, because git, direnv, and waza read them outside the sandbox. `git add` and `git commit` work; `git init` and `git config` don't;
 - has no network unless you allow it. With the network allowed it can make IP connections, but still can't connect to Unix sockets such as Docker's;
 - gets waza's environment minus every variable whose name contains `KEY`, `TOKEN`, `SECRET`, `PASSW`, `CREDENTIAL`, `AUTH` or `COOKIE`, so your API keys aren't there. On macOS, code can also read the environment any of your processes *started* with, and no sandbox rule stops that; so when waza starts with such variables, it starts itself again without them and keeps their values in memory only, and hands sub-agents theirs over an unlinked file descriptor. Keys exported in your shell are still in the starting environment of other programs you run from it; keys saved with `/connect` are in a file the sandbox can't read;
 - can't send Apple Events or launch apps on macOS, since both would run code outside the sandbox. On Linux it runs in its own PID namespace and terminal session.
@@ -24,9 +24,14 @@ Arguments that sandboxed code passes to host tools cross the pipe as JSON, and n
 | | |
 |---|---|
 | `waza --net` | allow the network |
+| `waza --sandbox {local,e2b,daytona,off}` | choose local OS sandbox, E2B/Daytona cloud sandbox, or off |
+| `waza --sandbox-template NAME` | specify a custom E2B template or Daytona snapshot |
 | `waza --no-sandbox` | run code in waza's own process, with your permissions |
+| `waza --bypass` | disable both permission prompts and the OS sandbox |
 | `/sandbox` | pick or show what the sandbox allows |
 | `/sandbox net on` / `/sandbox net off` | allow or stop the network |
+| `/sandbox e2b` / `/sandbox daytona` | switch to a remote E2B or Daytona cloud sandbox |
+| `/sandbox sync` / `/sandbox pull` | upload workspace files to or download a file from the active cloud sandbox |
 | `/sandbox off` / `/sandbox on` | leave or return to the sandbox |
 
 A change in the terminal UI starts a new worker. Between sandboxed workers, imported modules, functions and classes defined in the session, and values that pickle move over; leaving the sandbox (`/sandbox off` or `/permission bypass`) starts a fresh host namespace instead of unpickling worker state into the host process. waza names any variable that couldn't move, and tells the model what changed.
@@ -35,7 +40,7 @@ A change in the terminal UI starts a new worker. Between sandboxed workers, impo
 
 ### What it leaves open
 
-- Host tools run in waza's process, outside the sandbox: they are your code, called with arguments the model chose. `swarm` is one; the sub-agents it starts run in sandboxes of their own with the same settings.
+- Host-proxied tools (`swarm`, `remember`, `recall`, `mcp_tools`, `mcp_call`, and custom `Agent(tools=...)`) run in waza's process outside the sandbox, called with arguments the model chose. `swarm` sub-agents run in sandboxes of their own with the same settings; sandboxed `remember()`/`recall()` stay restricted to project scope (never reading or writing `~/.config/waza/memory.json`); external stdio MCP servers configured via `/mcp` run as host-side subprocesses with a cleaned environment outside the sandbox.
 - Reading is broad. Code can read your source, your shell history and any file outside the list above, and what a block prints goes to the model's provider.
 - The working directory is writable, so code can change or delete files in your project. Keep it under version control.
 - A bug in Seatbelt, bubblewrap or the kernel is outside waza's reach.
@@ -76,4 +81,4 @@ waza reads API credentials from provider environment variables (`ANTHROPIC_API_K
 
 ## Personal files in a project
 
-In a project's `.waza/` directory, waza writes a `.gitignore` that keeps `history` (what you typed), `log.jsonl` (task text and token counts), `sessions/` (saved conversations and snapshots), `tools/index.json`, `tools/retired/` and `.import/` (a link to the local waza install) out of git. Only the tools themselves are shared.
+In a project's `.waza/` directory, waza writes a `.gitignore` that keeps `history` (what you typed), `log.jsonl` (task text and token counts), `sessions/` (saved conversations and snapshots), `memory.json`, `worktrees/`, `tools/index.json`, `tools/.index.lock`, `tools/retired/` and `.import/` (a link to the local waza install) out of git. Only the tools themselves are shared.

@@ -7,7 +7,7 @@ from waza import Agent
 
 agent = Agent(
     model=None,        # "provider/model", a callable, a list of scripted replies, or None for WAZA_MODEL / the default
-    tools=None,        # {name: function}; None means built-in host tools (sh, read, read_many, edit, edit_many, grep, find_files, swarm); {} means none
+    tools=None,        # {name: function}; None means built-in tools (sh, read, read_many, edit, edit_many, grep, find_files, swarm, remember, recall, mcp_tools, mcp_call); {} means none
     home=None,         # directory for tools/ and log.jsonl (default WAZA_HOME, then ./.waza, then ~/.waza)
     learn=True,        # ask for reusable tools after non-trivial tasks
     max_turns=100,     # model turns per task
@@ -17,11 +17,12 @@ agent = Agent(
     context=None,      # token budget for the conversation; None means WAZA_CONTEXT, else the model's window up to 200,000
     compact=True,      # compact when the conversation nears the budget, or a request is too long for the window
     sandbox=None,      # None: code runs in this process; True or a sandbox.Policy: in a sandboxed worker
-    instructions="",   # project instructions added to the system prompt (the CLI passes AGENTS.md)
+    instructions="",   # project instructions added to the system prompt (the CLI passes WAZA.md / AGENTS.md / CLAUDE.md)
     check_done=False,  # ask once whether a reply without code really ends the task (waza -p turns this on)
     python=None,       # with a sandbox: the interpreter the namespace runs under (default: waza's own)
+    defer_worker=False,# when True, delay starting the sandboxed worker until the first code block runs
 )
-result = agent.run("Net revenue of paid orders in NA")
+result = agent.run("Net revenue of paid orders in NA")  # optional: images=[...] for multimodal input
 agent.close()          # stops the worker process, if there is one
 ```
 
@@ -57,6 +58,9 @@ Other methods:
 | `clear()` | starts a new conversation; the namespace and tools stay |
 | `switch_model(spec)` | uses another model from now on; the conversation starts over |
 | `pursue(goal=None, rounds=10)` | works toward a goal in rounds until a check shows it is met (see [goals](getting-started.md#goals)); with no goal, carries on with the current one. Returns a `Goal` |
+| `clear_goal()` | cancels any active goal, records the cancellation in conversation history, and persists the session |
+| `save_session(include_namespace=True, force=False)` / `flush_saves()` | persists the current session snapshot or waits for background saves to finish |
+| `reload_memory(notice="")` | reloads persistent project & global memories into the agent without busting the prompt cache |
 | `set_sandbox(policy)` | runs code under another sandbox policy, or in this process with `None` |
 | `resume(target="last")` | restores a saved session by id, index, prefix, or `"last"` |
 | `fork(title=None)` | branches the current session and namespace into a new session id |
@@ -88,6 +92,11 @@ A `Goal` has `text`, `met`, `rounds`, `evidence` (what the check that met it sho
 | `used` | made tools the task called |
 | `retired` | tools retired at the end of the task |
 | `usage` | token counts, e.g. `{"in": ..., "out": ..., "cached": ...}` |
+| `ttft` | time to first token in seconds (streaming providers), or `None` |
+| `tok_s` | output generation throughput in tokens/sec, or `None` |
+| `exec_s` | total local/sandbox Python execution time in seconds |
+| `early_cuts` | count of Python blocks stopped early right after the closing fence |
+| `spec_saved_s` | seconds overlapped by speculative execution while the model finished streaming |
 
 Events passed to `on_event(kind, data)`:
 

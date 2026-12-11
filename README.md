@@ -14,13 +14,16 @@ uv tool install waza             # or: pipx install waza
 waza update                      # check for updates and upgrade (or /update inside waza)
 ```
 
-waza needs Python 3.10 or newer. Models go through the official `anthropic` and `openai` SDKs; the default interactive terminal UI runs on [`longbridge/nsh`](https://github.com/longbridge/nsh) (auto-downloaded and SHA-256 verified on first run, with a `prompt_toolkit` + `rich` fallback via `--tui classic`). It runs on your own API key: from the environment, or pasted when waza asks; `/connect` adds built-in providers (`anthropic`, `openai`, `deepseek`, `openrouter`, `moonshot`, `zhipu`, `qwen`, `groq`, `mistral`, `xai`, `gemini`, `together`, `ollama`, `lmstudio`) or any custom OpenAI- or Anthropic-compatible API endpoint and API key, and `/model` switches between their models (see [models](https://github.com/jianbo27/waza/blob/main/docs/models.md#providers)). If you use [magpie](https://github.com/yetone/magpie), waza finds its gateway and can use every model it has (see [magpie](https://github.com/jianbo27/waza/blob/main/docs/magpie.md)); without it, nothing changes.
+waza needs Python 3.10 or newer. Models go through the official `anthropic` and `openai` SDKs; the default interactive terminal UI runs on [`longbridge/nsh`](https://github.com/longbridge/nsh) (auto-downloaded and SHA-256 verified on first run, with a `prompt_toolkit` + `rich` fallback via `--tui classic`).
+
+It runs on your own API key from the environment or `/connect` (built-in providers or any custom OpenAI- or Anthropic-compatible endpoint; see [models](https://github.com/jianbo27/waza/blob/main/docs/models.md#providers)), and `/model` switches models live. If you use [magpie](https://github.com/yetone/magpie), waza finds its gateway automatically (see [magpie](https://github.com/jianbo27/waza/blob/main/docs/magpie.md)); without it, nothing changes.
 
 ## Quick start
 
 ```sh
-waza                              # open the default longbridge/nsh terminal UI (!cmd, /py, /vars, /jobs, @file)
+waza                              # open the default nsh terminal UI (/plan, /review, /commit, /memory, /mcp, /worktree)
 waza --resume                     # resume the latest saved session (messages, goal, and Python namespace)
+waza --worktree feat-cache        # work inside an isolated git worktree & branch (.waza/worktrees/feat-cache)
 waza --tui classic                # force the classic prompt_toolkit + rich TUI fallback
 waza -p "which files changed most this month?"   # one task; the answer goes to stdout
 waza --goal "make the tests pass"                 # rounds of work until a check shows it is done
@@ -41,7 +44,7 @@ To give another agent the same namespace and toolbox, add waza as a stdio MCP se
 
 Each turn the model writes a Python block. Variables, functions, and a persistent `asyncio` event loop stay alive in the namespace between blocks, so dependent steps run in one block with native top-level `await`, `parallel()`, and `bg()` background jobs instead of one call each.
 
-The namespace runs in its own process inside the operating system's sandbox (Seatbelt on macOS, bubblewrap on Linux). Code can read files but not credential stores such as `~/.ssh`; it can write only in the working directory, the tools directory and temp; it has no network unless you pass `--net` or type `/sandbox net on`; and your API keys aren't in its environment. Because the sandbox limits what a block can do, waza doesn't stop to ask before each one. Host tools stay in waza's own process and are called over a multiplexed pipe. See [security](https://github.com/jianbo27/waza/blob/main/docs/security.md).
+The namespace runs in its own process inside the operating system's sandbox (Seatbelt on macOS, bubblewrap on Linux). Built-in file/shell tools (`sh`, `read`, `read_many`, `edit`, `edit_many`, `grep`, `find_files`) execute inside that sandbox: code can read files but not credential stores such as `~/.ssh`; it can write only in the working directory, the tools directory and temp; it has no network unless you pass `--net` or type `/sandbox net on`; and your API keys aren't in its environment. Because the sandbox limits what a block can do, waza doesn't stop to ask before each one. Custom host tools (such as `swarm`, or functions passed via `Agent(tools=...)`) stay in waza's own process and are called over a pipe. Repository instructions are read automatically from `WAZA.md` (falling back to `AGENTS.md` and `CLAUDE.md`). See [security](https://github.com/jianbo27/waza/blob/main/docs/security.md).
 
 When the model writes logic worth keeping, it calls `make_tool(fn, test)`. waza runs the test in a fresh namespace and keeps the function only if it passes; from then on the function is a tool in every session. Remaking a tool must still pass the tests it passed before.
 

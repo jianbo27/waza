@@ -406,7 +406,7 @@ class TuiAndRpcHardeningTest(unittest.TestCase):
                 srv.sent.clear()
                 with mock.patch.object(rui, "copy", return_value="OSC 52") as cp_mock:
                     rui.handle_client_message({"type": "copy_latest_answer"})
-                cp_mock.assert_called_once_with("Final benchmark answer")
+                cp_mock.assert_called_once_with("Final benchmark answer", async_=True)
                 self.assertTrue(any(m.get("type") == "toast" and "copied answer" in m.get("text", "") for m in srv.sent))
 
                 # cycle_permission never calls set_sandbox on WS thread

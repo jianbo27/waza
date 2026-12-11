@@ -679,8 +679,13 @@ class Session:
             return
         source = self.repl.sources.get(name)
         valid_name = isinstance(name, str) and name.isidentifier() and not name.startswith(("_", "test_"))
-        if source is None and valid_name and self.toolbox.path(name).exists():
-            source = split(self.toolbox.path(name).read_text(), name)[0]  # new tests for an existing tool
+        if source is None and valid_name:
+            try:
+                raw_tool = self.toolbox.read_tool(name)
+            except OSError:
+                raw_tool = None
+            if raw_tool is not None:
+                source = split(raw_tool, name)[0]  # new tests for an existing tool
         if source is None:
             print(f"make_tool: no source for {name or fn!r}; define it with def in a ```python block first")
             return

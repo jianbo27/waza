@@ -388,6 +388,59 @@ def _anthropic_cache_control(allow_ttl=True):
     return cc
 
 
+def _normalize_anthropic_messages(messages):
+    """Strip internal metadata keys (e.g. _label/_bytes) from image blocks before calling Anthropic."""
+    out = []
+    for m in messages:
+        content = m.get("content")
+        if isinstance(content, list):
+            clean = []
+            changed = False
+            for b in content:
+                if isinstance(b, dict) and b.get("type") == "image":
+                    clean.append({"type": "image", "source": b.get("source")})
+                    changed = True
+                else:
+                    clean.append(b)
+            out.append({**m, "content": clean} if changed else m)
+        else:
+            out.append(m)
+    return out
+
+
+def _normalize_openai_messages(messages):
+    """Translate canonical image blocks into OpenAI image_url blocks and drop Anthropic thinking blocks."""
+    from .compact import text_of
+
+    out = []
+    for m in messages:
+        content = m.get("content")
+        if not isinstance(content, list):
+            out.append(m)
+            continue
+        if any(isinstance(b, dict) and b.get("type") in ("thinking", "redacted_thinking") for b in content):
+            out.append({**m, "content": text_of(content)})
+            continue
+        has_img = any(isinstance(b, dict) and b.get("type") == "image" for b in content)
+        if not has_img:
+            out.append(m)
+            continue
+        parts = []
+        for b in content:
+            if not isinstance(b, dict):
+                continue
+            btype = b.get("type")
+            if btype == "text":
+                parts.append({"type": "text", "text": b.get("text") or ""})
+            elif btype == "image":
+                src = b.get("source") or {}
+                if src.get("type") == "base64" and src.get("data"):
+                    mt = src.get("media_type") or "image/png"
+                    parts.append({"type": "image_url", "image_url": {"url": f"data:{mt};base64,{src['data']}"}})
+        out.append({**m, "content": parts})
+    return out
+
+
 def _with_anthropic_breakpoints(messages, cc):
     """Non-destructively attach an extra cache breakpoint on the penultimate turn boundary so retries and
     re-prompts still hit cache on the full stable prefix (up to 3 breakpoints total: system + penultimate + top-level)."""
@@ -518,14 +571,15 @@ class Anthropic:
         cut_content: list[dict[str, Any]] = []
         cut_usage: dict[str, int] = {}
         msg = None
+        clean_msgs = _normalize_anthropic_messages(messages)
         while True:
             cc = _anthropic_cache_control(self._cache_ttl_ok)
             if self._block_cache_ok and isinstance(system, str) and system:
                 sys_arg: Any = [{"type": "text", "text": system, "cache_control": cc}]
-                msg_arg = _with_anthropic_breakpoints(messages, cc)
+                msg_arg = _with_anthropic_breakpoints(clean_msgs, cc)
             else:
                 sys_arg = system
-                msg_arg = messages
+                msg_arg = clean_msgs
             call_kw = dict(extra)
             if self._top_cache_ok:
                 call_kw["cache_control"] = cc
@@ -569,10 +623,12 @@ class Anthropic:
                                 cb = getattr(ev, "content_block", None)
                                 ctype = getattr(cb, "type", None)
                                 if ctype == "thinking":
+                                    th0 = getattr(cb, "thinking", "") or ""
+                                    sig0 = getattr(cb, "signature", "") or ""
                                     active_block = {
                                         "type": "thinking",
-                                        "thinking": getattr(cb, "thinking", "") or "",
-                                        "signature": getattr(cb, "signature", "") or "",
+                                        "_thinking": [th0] if th0 else [],
+                                        "_signature": [sig0] if sig0 else [],
                                     }
                                 elif ctype == "redacted_thinking":
                                     active_block = {"type": "redacted_thinking", "data": getattr(cb, "data", "") or ""}
@@ -580,7 +636,16 @@ class Anthropic:
                                     active_block = None
                             elif etype == "content_block_stop":
                                 if active_block is not None:
-                                    completed_blocks.append(active_block)
+                                    if active_block.get("type") == "thinking":
+                                        completed_blocks.append(
+                                            {
+                                                "type": "thinking",
+                                                "thinking": "".join(active_block["_thinking"]),
+                                                "signature": "".join(active_block["_signature"]),
+                                            }
+                                        )
+                                    else:
+                                        completed_blocks.append(active_block)
                                     active_block = None
                             elif etype == "content_block_delta":
                                 d = getattr(ev, "delta", None)
@@ -609,13 +674,13 @@ class Anthropic:
                                             t_first = time.monotonic()
                                         thinking_chars += len(th)
                                         if active_block is not None and active_block.get("type") == "thinking":
-                                            active_block["thinking"] += th
+                                            active_block["_thinking"].append(th)
                                         if on_thinking is not None:
                                             on_thinking(len(th))
                                 elif dtype == "signature_delta":
                                     sig = getattr(d, "signature", None)
                                     if sig and active_block is not None and active_block.get("type") == "thinking":
-                                        active_block["signature"] += sig
+                                        active_block["_signature"].append(sig)
                     elif on_delta is not None:
                         text_stream = getattr(stream, "text_stream", None)
                         if text_stream is not None:
@@ -793,7 +858,7 @@ class OpenAI:
         if self._stream_options_ok:
             extra["stream_options"] = {"include_usage": True}
         parts: list[str] = []
-        tool_acc: dict[int, dict[str, str]] = {}
+        tool_acc: dict[int, dict[str, list[str]]] = {}
         finish_reason = None
         usage_obj = None
         watcher = _PythonFenceWatcher() if (allow_early_cut or on_code_ready is not None) else None
@@ -840,15 +905,15 @@ class OpenAI:
                             break
                 for tc in getattr(delta, "tool_calls", None) or ():
                     idx = getattr(tc, "index", 0) or 0
-                    slot = tool_acc.setdefault(idx, {"name": "", "arguments": ""})
+                    slot = tool_acc.setdefault(idx, {"name": [], "arguments": []})
                     fn = getattr(tc, "function", None)
                     if fn is not None:
                         if getattr(fn, "name", None):
-                            slot["name"] += fn.name
+                            slot["name"].append(fn.name)
                         if getattr(fn, "arguments", None):
-                            slot["arguments"] += fn.arguments
+                            slot["arguments"].append(fn.arguments)
         tool_calls = [
-            SimpleNamespace(function=SimpleNamespace(name=v["name"], arguments=v["arguments"]))
+            SimpleNamespace(function=SimpleNamespace(name="".join(v["name"]), arguments="".join(v["arguments"])))
             for _, v in sorted(tool_acc.items())
             if v["name"]
         ]
@@ -865,15 +930,7 @@ class OpenAI:
     def __call__(self, system, messages, on_delta=None, on_thinking=None, on_code_ready=None):
         from .compact import text_of
 
-        norm_messages = []
-        for m in messages:
-            content = m.get("content")
-            if isinstance(content, list) and any(
-                isinstance(b, dict) and b.get("type") in ("thinking", "redacted_thinking") for b in content
-            ):
-                norm_messages.append({**m, "content": text_of(content)})
-            else:
-                norm_messages.append(m)
+        norm_messages = _normalize_openai_messages(messages)
         messages = [{"role": "system", "content": system}, *norm_messages]
         allow_early_cut = os.environ.get("WAZA_EARLY_CUT", "1").strip().lower() not in ("0", "false", "no", "off")
         usage, stop = {}, self.stop
@@ -932,6 +989,13 @@ class OpenAI:
                 details = getattr(r.usage, "prompt_tokens_details", None)
                 cached = getattr(details, "cached_tokens", 0) or 0
                 last = {"in": r.usage.prompt_tokens or 0, "cached": cached, "out": r.usage.completion_tokens or 0}
+                for k, v in last.items():
+                    usage[k] = usage.get(k, 0) + v
+            elif early_cut and getattr(r, "choices", None):
+                out_text = r.choices[0].message.content or ""
+                est_in = sum(len(text_of(m.get("content", ""))) for m in messages) // 4
+                est_out = max(1, len(out_text) // 4)
+                last = {"in": est_in, "cached": 0, "out": est_out}
                 for k, v in last.items():
                     usage[k] = usage.get(k, 0) + v
             if not getattr(r, "choices", None):

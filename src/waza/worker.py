@@ -384,6 +384,7 @@ class WorkerSession:
         self._ready_ev = threading.Event()
         self._start_error: BaseException | None = None
         self._closed = False
+        self._restart_lock = threading.Lock()
         self._boot_thread: threading.Thread | None = None
         self.tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix="waza-")))  # the worker's own temporary directory
         if defer_start:
@@ -393,7 +394,11 @@ class WorkerSession:
             try:
                 if tools_dir.is_dir():
                     with os.scandir(tools_dir) as it:
-                        names = [e.name[:-3] for e in it if e.name.endswith(".py") and not e.name.startswith(".") and e.is_file()]
+                        names = [
+                            e.name[:-3]
+                            for e in it
+                            if e.name.endswith(".py") and not e.name.startswith(".") and e.is_file(follow_symlinks=False)
+                        ]
             except OSError:
                 names = []
             self.made = dict.fromkeys(names)
@@ -502,8 +507,10 @@ class WorkerSession:
         return str(shim)
 
     def _restart(self, why):
-        self._kill()
-        self._start()
+        with self._restart_lock:
+            self._cancel_remote()
+            self._kill()
+            self._start()
         return f"{why}\nwaza started a new Python process: variables are gone; made tools are loaded again."
 
     def _kill(self):

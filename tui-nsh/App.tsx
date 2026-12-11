@@ -44,10 +44,14 @@ function pageBg(p: Palette): string {
   return p.mode === "light" ? "#ffffff" : "#0d0f14";
 }
 
-function buildMdStyles(p: Palette): TextViewStyles {
-  const strongColor = p.mode === "light" ? "#000000" : "#ffffff";
+function inkColor(p: Palette): string {
+  return p.mode === "light" ? "#000000" : "#ffffff";
+}
+
+function buildMdStyles(p: Palette, dimBody = false): TextViewStyles {
+  const strongColor = inkColor(p);
   return {
-    root: { color: p.text },
+    root: { color: dimBody ? p.dim : p.text },
     heading1: { color: p.accent, fontWeight: "bold" },
     heading2: { color: p.accent, fontWeight: "bold" },
     heading3: { color: strongColor, fontWeight: "bold" },
@@ -72,7 +76,7 @@ function shortPath(raw: string): string {
 }
 
 // Isolated streaming answer view: mounted once when streamActive flips true so Rust <TextView options={{ streaming: true }} />
-// receives incremental markdown updates in-place instead of destroying & remounting host views on every 33ms flush.
+// receives incremental markdown updates in-place instead of destroying & remounting host views on every stream chunk.
 function StreamingAnswer(props: {
   text: () => string;
   palette: () => Palette;
@@ -82,7 +86,7 @@ function StreamingAnswer(props: {
     <View style={{ flexDirection: "column", paddingTop: 16, paddingRight: 16 }}>
       <View style={{ flexDirection: "row", gap: 8 }}>
         <Text style={{ color: props.palette().accent, fontWeight: "bold", flexShrink: 0 }}>●</Text>
-        <View style={{ flex: 1 }}>
+        <View style={{ flex: 1, minWidth: 0 }}>
           <TextView markdown={props.text()} options={{ streaming: true }} styles={props.mdStyles()} />
         </View>
       </View>
@@ -107,7 +111,7 @@ function WorkingStrip(props: {
       <Text style={{ color: props.palette().text, fontWeight: "bold", flexShrink: 0 }}>
         {() => props.verb() || "Streaming"}
       </Text>
-      <Text style={{ color: props.palette().dim, flex: 1, numberOfLines: 1, textOverflow: "ellipsis" }}>
+      <Text style={{ color: props.palette().dim, flex: 1, minWidth: 0, numberOfLines: 1, textOverflow: "ellipsis" }}>
         {() => {
           const detail = props.detail();
           if (detail) return detail;
@@ -122,6 +126,7 @@ function WorkingStrip(props: {
       <Button
         testID="working-stop-btn"
         onPress={props.onStop}
+        style={{ flexShrink: 0 }}
         hoverStyle={{ backgroundColor: props.palette().selBg }}
         activeStyle={{ backgroundColor: props.palette().surface }}
       >
@@ -145,6 +150,7 @@ type Status = {
   themeLabel: string;
   cwd?: string;
   updateLatest?: string;
+  goalActive?: boolean;
 };
 
 const RENDERED_STATUS_KEYS: readonly (keyof Status)[] = [
@@ -161,6 +167,7 @@ const RENDERED_STATUS_KEYS: readonly (keyof Status)[] = [
   "themeLabel",
   "cwd",
   "updateLatest",
+  "goalActive",
 ];
 
 type RecentSession = {
@@ -212,8 +219,8 @@ type PickReq = {
   hint: string;
   keys: Record<string, string>;
 };
-type ConfirmReq = { reqId: string; index: number; code: string; folded: boolean };
-type LineReq = { reqId: string; prompt: string; secret: boolean };
+type ConfirmReq = { reqId: string; index: number; code: string };
+type LineReq = { reqId: string; prompt: string; secret: boolean; default?: string };
 
 const STATIC_SUBCOMMANDS: Record<string, [string, string][]> = {
   "/sandbox": [
@@ -265,6 +272,7 @@ const STATIC_SUBCOMMANDS: Record<string, [string, string][]> = {
   ],
   "/pin": [
     ["list", "list pinned session notes"],
+    ["rm", "remove a pinned note by number"],
     ["clear", "remove all pinned notes"],
   ],
   "/rewind": [["--files", "also restore tracked git files from checkpoint"]],
@@ -297,11 +305,171 @@ const STATIC_SUBCOMMANDS: Record<string, [string, string][]> = {
     ["AGENTS.md", "generate project instructions in AGENTS.md"],
     ["--force", "overwrite an existing instructions file"],
   ],
+  "/memory": [
+    ["list", "list project and global saved memories"],
+    ["add", "save a project-scoped memory across sessions"],
+    ["global", "save a global user memory across all projects"],
+    ["search", "search saved memories"],
+    ["rm", "remove a memory by ID (e.g. p1 or g1)"],
+    ["clear", "clear saved memories (project, global, or all)"],
+  ],
+  "/mcp": [
+    ["list", "list configured external stdio MCP servers"],
+    ["tools", "inspect tools exposed by configured MCP servers"],
+    ["add", "register an external stdio MCP server"],
+    ["rm", "remove an external MCP server"],
+    ["reload", "restart and reload configured MCP servers"],
+  ],
+  "/worktree": [
+    ["list", "list active git worktrees"],
+    ["new", "create and switch to an isolated git worktree"],
+    ["switch", "switch to another worktree or main"],
+    ["rm", "remove an inactive git worktree"],
+  ],
   "/update": [
     ["check", "check latest release without installing"],
     ["now", "check and upgrade immediately"],
   ],
 };
+STATIC_SUBCOMMANDS["/mem"] = STATIC_SUBCOMMANDS["/memory"];
+STATIC_SUBCOMMANDS["/wt"] = STATIC_SUBCOMMANDS["/worktree"];
+STATIC_SUBCOMMANDS["/pins"] = STATIC_SUBCOMMANDS["/pin"];
+
+function CopyButton(props: {
+  testID?: string;
+  copied: Signal<boolean>;
+  label: string;
+  copiedLabel: string;
+  palette: Palette;
+  onPress: () => void;
+}) {
+  return (
+    <Button
+      testID={props.testID}
+      onPress={props.onPress}
+      hoverStyle={{ backgroundColor: props.palette.surface }}
+      activeStyle={{ backgroundColor: props.palette.selBg }}
+    >
+      {() => {
+        const isCopied = props.copied();
+        return (
+          <Text style={{ color: isCopied ? props.palette.success : props.palette.faint, fontWeight: isCopied ? "bold" : "normal" }}>
+            {isCopied ? props.copiedLabel : props.label}
+          </Text>
+        );
+      }}
+    </Button>
+  );
+}
+
+function ModalFrame(props: { borderColor: () => string; children: JSX.Element }) {
+  return (
+    <View
+      style={{
+        flexDirection: "column",
+        flexShrink: 0,
+        gap: 0,
+        paddingHorizontal: 16,
+        borderWidth: 1,
+        borderColor: props.borderColor(),
+        borderRadius: 6,
+      }}
+    >
+      {props.children}
+    </View>
+  );
+}
+
+function ModalInputRow(props: {
+  testID?: string;
+  glyph: string;
+  placeholder: string;
+  defaultValue?: string;
+  masked?: boolean;
+  canvasPalette: () => Palette;
+  accentPalette: () => Palette;
+  onChange: (value: string) => void;
+  onSubmit: (text?: string) => void;
+}) {
+  const initVal = props.defaultValue || "";
+  return (
+    <View style={{ height: 16, flexDirection: "row", alignItems: "center", gap: 8 }}>
+      <View
+        style={{
+          height: 16,
+          flex: 1,
+          minWidth: 0,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+          paddingRight: 8,
+          backgroundColor: pageBg(props.canvasPalette()),
+          borderRightWidth: 1,
+          borderRightColor: props.accentPalette().border,
+        }}
+      >
+        <Text style={{ color: props.accentPalette().accent, fontWeight: "bold", flexShrink: 0 }}>{props.glyph}</Text>
+        <View style={{ flex: 1, minWidth: 0, height: 16 }}>
+          <Input
+            ref={(r) => {
+              if (r && initVal) r.setSelection(initVal.length, initVal.length);
+            }}
+            testID={props.testID}
+            role="adjustable"
+            scrollbar={false}
+            autoFocus
+            autoCorrect={false}
+            autoCapitalize="none"
+            defaultValue={initVal}
+            onChange={({ value }) => props.onChange(value)}
+            onSubmit={({ text }) => props.onSubmit(text)}
+            submitBehavior="submit"
+            masked={Boolean(props.masked)}
+            placeholder={props.placeholder}
+            style={{
+              flex: 1,
+              height: 16,
+              color: inkColor(props.canvasPalette()),
+              placeholderColor: props.canvasPalette().dim,
+              caretColor: props.accentPalette().accent,
+            }}
+          />
+        </View>
+      </View>
+    </View>
+  );
+}
+
+const MODAL_SLOTS = [0, 1, 2, 3, 4, 5, 6];
+
+function createWindowedList<T>(rows: () => T[], index: Signal<number>, pageSize = MODAL_SLOTS.length) {
+  const move = (delta: number, wrap: boolean) => {
+    const len = rows().length;
+    if (len <= 0) return;
+    index.update((i) => {
+      const cur = Math.max(0, Math.min(i, len - 1));
+      if (wrap) return (cur + delta + len) % len;
+      return Math.max(0, Math.min(len - 1, cur + delta));
+    });
+  };
+  const win = computed(() => {
+    const list = rows();
+    const total = list.length;
+    const cur = total > 0 ? Math.max(0, Math.min(index(), total - 1)) : 0;
+    const top = Math.max(0, Math.min(cur - Math.floor(pageSize / 2), Math.max(0, total - pageSize)));
+    const visible = Math.min(pageSize, Math.max(0, total - top));
+    return { total, cur, top, visible, above: top, below: Math.max(0, total - (top + visible)) };
+  });
+  return {
+    move,
+    total: computed(() => win().total),
+    cur: computed(() => win().cur),
+    top: computed(() => win().top),
+    visible: computed(() => win().visible),
+    above: computed(() => win().above),
+    below: computed(() => win().below),
+  };
+}
 
 function mapKeyName(raw: string): string {
   const low = raw.toLowerCase();
@@ -377,17 +545,21 @@ function WorkbenchBanner(props: {
       <View style={{ flexDirection: "column", gap: 0 }}>
         <View style={{ flexDirection: "row", gap: 24 }}>
           <Text style={{ fontWeight: "bold", color: props.palette().accent, flexShrink: 0 }}>█   █  ▄▀▀▄  ▀▀▀█  ▄▀▀▄</Text>
-          <Text style={{ color: props.palette().text, fontWeight: "bold", numberOfLines: 1 }}>python-first coding agent</Text>
+          <Text style={{ color: props.palette().text, fontWeight: "bold", flex: 1, minWidth: 0, numberOfLines: 1, textOverflow: "ellipsis" }}>
+            python-first coding agent
+          </Text>
         </View>
         <View style={{ flexDirection: "row", gap: 24 }}>
           <Text style={{ fontWeight: "bold", color: props.palette().accent, flexShrink: 0 }}>█ █ █  █▄▄█   ▄▀   █▄▄█</Text>
-          <Text style={{ color: props.palette().faint, flex: 1, numberOfLines: 1, textOverflow: "ellipsis" }}>
+          <Text style={{ color: props.palette().faint, flex: 1, minWidth: 0, numberOfLines: 1, textOverflow: "ellipsis" }}>
             {() => shortPath(props.status().cwd || "") || "~/.waza"}
           </Text>
         </View>
         <View style={{ flexDirection: "row", gap: 24 }}>
           <Text style={{ fontWeight: "bold", color: props.palette().accent, flexShrink: 0 }}>▀▄▀▄▀  █  █  █▄▄▄  █  █</Text>
-          <Text style={{ color: props.palette().faint, numberOfLines: 1 }}>!shell · /py · @file</Text>
+          <Text style={{ color: props.palette().faint, flex: 1, minWidth: 0, numberOfLines: 1, textOverflow: "ellipsis" }}>
+            !shell · /py · @file
+          </Text>
         </View>
       </View>
 
@@ -506,6 +678,7 @@ function TimelineRow(props: {
   item: () => TimelineItem;
   palette: () => Palette;
   mdStyles: () => TextViewStyles;
+  proseMdStyles: () => TextViewStyles;
   onToggle: (openSig: Signal<boolean>) => void;
   onCopy: (text: string, copiedSig: Signal<boolean>, label: string) => void;
   onRetry: () => void;
@@ -527,7 +700,7 @@ function TimelineRow(props: {
                 }}
               >
                 <Text style={{ fontWeight: "bold", color: p.accent, flexShrink: 0 }}>▎</Text>
-                <Text style={{ color: p.mode === "light" ? "#000000" : "#ffffff", fontWeight: "bold", flex: 1, userSelect: "text" }}>
+                <Text style={{ color: inkColor(p), fontWeight: "bold", flex: 1, minWidth: 0, userSelect: "text" }}>
                   {it.text}
                 </Text>
               </View>
@@ -540,28 +713,21 @@ function TimelineRow(props: {
             <View style={{ flexDirection: "column", paddingTop: 16 }}>
               <View style={{ flexDirection: "row", gap: 8 }}>
                 <Text style={{ color: p.accent, fontWeight: "bold", flexShrink: 0 }}>●</Text>
-                <View style={{ flex: 1, userSelect: "text" }}>
+                <View style={{ flex: 1, minWidth: 0, userSelect: "text" }}>
                   <TextView markdown={it.text} styles={mds} />
                 </View>
               </View>
               <View style={{ flexDirection: "row", gap: 8 }}>
                 <View style={{ width: 8, flexShrink: 0 }} />
                 <View style={{ flexDirection: "row", gap: 8 }}>
-                  <Button
+                  <CopyButton
                     testID={`copy-answer-${it.answerId}`}
+                    copied={it.copied}
+                    label="copy"
+                    copiedLabel="✓ copied"
+                    palette={p}
                     onPress={() => props.onCopy(it.text, it.copied, "answer")}
-                    hoverStyle={{ backgroundColor: p.surface }}
-                    activeStyle={{ backgroundColor: p.selBg }}
-                  >
-                    {() => {
-                      const isCopied = it.copied();
-                      return (
-                        <Text style={{ color: isCopied ? p.success : p.faint, fontWeight: isCopied ? "bold" : "normal" }}>
-                          {isCopied ? "✓ copied" : "copy"}
-                        </Text>
-                      );
-                    }}
-                  </Button>
+                  />
                   {() =>
                     it.isLatest() ? (
                       <View style={{ flexDirection: "row", gap: 8 }}>
@@ -584,12 +750,15 @@ function TimelineRow(props: {
         }
         if (it.kind === "action") {
           const openSig = it.open;
+          const proseMds = props.proseMdStyles();
           return (
             <View style={{ flexDirection: "column", paddingTop: 16 }}>
               {it.prose ? (
                 <View style={{ flexDirection: "row", gap: 8 }}>
                   <View style={{ width: 8, flexShrink: 0 }} />
-                  <Text style={{ color: p.dim, flex: 1 }}>{it.prose}</Text>
+                  <View style={{ flex: 1, minWidth: 0, userSelect: "text" }}>
+                    <TextView markdown={it.prose} styles={proseMds} />
+                  </View>
                 </View>
               ) : null}
               <Button
@@ -602,13 +771,11 @@ function TimelineRow(props: {
                     {() => (openSig() ? "▾" : "▸")}
                   </Text>
                   <Text style={{ color: p.text, fontWeight: "bold", flexShrink: 0 }}>{`py #${it.blockId}`}</Text>
-                  {it.preview ? (
-                    <Text style={{ color: p.dim, flex: 1, numberOfLines: 1, textOverflow: "ellipsis" }}>
-                      {`· ${it.preview}`}
-                    </Text>
-                  ) : null}
+                  <Text style={{ color: p.dim, flex: 1, minWidth: 0, numberOfLines: 1, textOverflow: "ellipsis" }}>
+                    {it.preview ? `· ${it.preview}` : ""}
+                  </Text>
                   <Text style={{ color: p.faint, flexShrink: 0 }}>
-                    {() => (it.isLatest() ? `${it.lines}L · Ctrl-O` : `${it.lines}L`)}
+                    {() => (it.isLatest() ? `${it.lines}L · ctrl+o` : `${it.lines}L`)}
                   </Text>
                 </View>
               </Button>
@@ -626,21 +793,14 @@ function TimelineRow(props: {
                   >
                     <TextView markdown={(it.fenced ??= fencedMarkdown("python", it.code))} styles={props.mdStyles()} />
                     <View style={{ flexDirection: "row" }}>
-                      <Button
+                      <CopyButton
                         testID={`copy-code-${it.blockId}`}
+                        copied={it.copied}
+                        label="copy code"
+                        copiedLabel="✓ copied code"
+                        palette={p}
                         onPress={() => props.onCopy(it.code, it.copied, `py #${it.blockId}`)}
-                        hoverStyle={{ backgroundColor: p.surface }}
-                        activeStyle={{ backgroundColor: p.selBg }}
-                      >
-                        {() => {
-                          const isCopied = it.copied();
-                          return (
-                            <Text style={{ color: isCopied ? p.success : p.faint, fontWeight: isCopied ? "bold" : "normal" }}>
-                              {isCopied ? "✓ copied code" : "copy code"}
-                            </Text>
-                          );
-                        }}
-                      </Button>
+                      />
                     </View>
                   </View>
                 ) : null
@@ -653,7 +813,7 @@ function TimelineRow(props: {
             <View style={{ flexDirection: "column" }}>
               <View style={{ flexDirection: "row", gap: 8 }}>
                 <View style={{ width: 8, flexShrink: 0 }} />
-                <Text style={{ color: p.dim, flex: 1, userSelect: "text" }}>
+                <Text style={{ color: p.dim, flex: 1, minWidth: 0, userSelect: "text" }}>
                   {() => (it.expanded() ? it.full : it.preview)}
                 </Text>
               </View>
@@ -677,7 +837,7 @@ function TimelineRow(props: {
           return (
             <View style={{ flexDirection: "row", gap: 8 }}>
               <View style={{ width: 8, flexShrink: 0 }} />
-              <Text style={{ color: p.faint, flex: 1 }}>{it.text}</Text>
+              <Text style={{ color: p.faint, flex: 1, minWidth: 0 }}>{it.text}</Text>
             </View>
           );
         }
@@ -686,13 +846,14 @@ function TimelineRow(props: {
             <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8, paddingTop: 16 }}>
               <View style={{ flex: 1, minWidth: 0, flexDirection: "row", gap: 8, overflow: "hidden" }}>
                 <Text style={{ color: p.warn, fontWeight: "bold", flexShrink: 0 }}>▲</Text>
-                <Text style={{ color: p.warn, flex: 1, numberOfLines: 1, textOverflow: "ellipsis" }}>
+                <Text style={{ color: p.warn, flex: 1, minWidth: 0, numberOfLines: 1, textOverflow: "ellipsis" }}>
                   {`${it.text} · /sandbox net on`}
                 </Text>
               </View>
               <Button
                 testID="enable-net-retry-btn"
                 onPress={() => props.onEnableNetRetry(it.acted)}
+                style={{ flexShrink: 0 }}
                 hoverStyle={{ backgroundColor: p.selBg }}
                 activeStyle={{ backgroundColor: p.surface }}
               >
@@ -709,11 +870,12 @@ function TimelineRow(props: {
             <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8, paddingTop: 16 }}>
               <View style={{ flex: 1, minWidth: 0, flexDirection: "row", gap: 8 }}>
                 <Text style={{ color: p.warn, fontWeight: "bold", flexShrink: 0 }}>▲</Text>
-                <Text style={{ color: p.warn, flex: 1 }}>{it.text}</Text>
+                <Text style={{ color: p.warn, flex: 1, minWidth: 0 }}>{it.text}</Text>
               </View>
               {canRetry ? (
                 <Button
                   onPress={props.onRetry}
+                  style={{ flexShrink: 0 }}
                   hoverStyle={{ backgroundColor: p.selBg }}
                   activeStyle={{ backgroundColor: p.surface }}
                 >
@@ -728,7 +890,7 @@ function TimelineRow(props: {
           return (
             <View style={{ flexDirection: "row", gap: 8 }}>
               <Text style={{ color: p.success, fontWeight: "bold", flexShrink: 0 }}>◆</Text>
-              <Text style={{ color: p.success, fontWeight: "bold", flex: 1 }}>{clean}</Text>
+              <Text style={{ color: p.success, fontWeight: "bold", flex: 1, minWidth: 0 }}>{clean}</Text>
             </View>
           );
         }
@@ -747,21 +909,25 @@ function TimelineRow(props: {
               >
                 <TextView markdown={(it.fenced ??= fencedMarkdown("diff", it.text))} styles={props.mdStyles()} />
                 <View style={{ flexDirection: "row" }}>
-                  <Button
+                  <CopyButton
+                    copied={it.copied}
+                    label="copy diff"
+                    copiedLabel="✓ copied diff"
+                    palette={p}
                     onPress={() => props.onCopy(it.text, it.copied, "diff")}
-                    hoverStyle={{ backgroundColor: p.surface }}
-                    activeStyle={{ backgroundColor: p.selBg }}
-                  >
-                    {() => {
-                      const isCopied = it.copied();
-                      return (
-                        <Text style={{ color: isCopied ? p.success : p.faint, fontWeight: isCopied ? "bold" : "normal" }}>
-                          {isCopied ? "✓ copied diff" : "copy diff"}
-                        </Text>
-                      );
-                    }}
-                  </Button>
+                  />
                 </View>
+              </View>
+            </View>
+          );
+        }
+        if (it.kind === "note") {
+          const proseMds = props.proseMdStyles();
+          return (
+            <View style={{ flexDirection: "row", gap: 8, paddingTop: 8 }}>
+              <View style={{ width: 8, flexShrink: 0 }} />
+              <View style={{ flex: 1, minWidth: 0, userSelect: "text" }}>
+                <TextView markdown={it.text} styles={proseMds} />
               </View>
             </View>
           );
@@ -769,7 +935,7 @@ function TimelineRow(props: {
         return (
           <View style={{ flexDirection: "row", gap: 8 }}>
             <View style={{ width: 8, flexShrink: 0 }} />
-            <Text style={{ color: it.kind === "say" ? p.text : p.faint, flex: 1, userSelect: "text" }}>
+            <Text style={{ color: it.kind === "say" ? p.text : p.faint, flex: 1, minWidth: 0, userSelect: "text" }}>
               {it.text}
             </Text>
           </View>
@@ -784,7 +950,7 @@ function ConfirmBar(props: {
   palette: () => Palette;
   mdStyles: () => TextViewStyles;
   expanded: Signal<boolean>;
-  onResolve: (d: "y" | "n" | "a") => void;
+  onResolve: (d: "y" | "n" | "a" | "cancel") => void;
   onCopyLatest: () => void;
 }) {
   keymap.bind({
@@ -792,57 +958,75 @@ function ConfirmBar(props: {
     n: () => props.onResolve("n"),
     a: () => props.onResolve("a"),
     return: () => props.onResolve("y"),
-    escape: () => props.onResolve("n"),
+    escape: () => props.onResolve("cancel"),
     "ctrl+y": () => props.onCopyLatest(),
   });
 
-  const p = props.palette();
+  const codeLines = props.req.code.split("\n");
+  const maxPreviewLines = 14;
+  const previewCode =
+    codeLines.length > maxPreviewLines
+      ? `${codeLines.slice(0, maxPreviewLines).join("\n")}\n# … +${codeLines.length - maxPreviewLines} more lines`
+      : props.req.code;
   return (
-    <View
-      style={{
-        flexDirection: "column",
-        flexShrink: 0,
-        gap: 0,
-        paddingHorizontal: 16,
-        borderWidth: 1,
-        borderColor: p.warn,
-        borderRadius: 6,
-      }}
-    >
-      <Text style={{ fontWeight: "bold", color: p.warn }}>{`Approve py #${props.req.index}`}</Text>
-      {() => (props.expanded() ? <TextView markdown={fencedMarkdown("python", props.req.code)} styles={props.mdStyles()} /> : null)}
-      <View style={{ flexDirection: "row", gap: 16 }}>
+    <ModalFrame borderColor={() => props.palette().warn}>
+      <Text style={{ fontWeight: "bold", color: props.palette().warn }}>{`Approve py #${props.req.index} (${codeLines.length}L)`}</Text>
+      {() => (props.expanded() ? <TextView markdown={fencedMarkdown("python", previewCode)} styles={props.mdStyles()} /> : null)}
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 16 }}>
         <Button
           onPress={() => props.onResolve("y")}
-          hoverStyle={{ backgroundColor: p.selBg }}
-          activeStyle={{ backgroundColor: p.surface }}
+          style={{ flexShrink: 0 }}
+          hoverStyle={{ backgroundColor: props.palette().selBg }}
+          activeStyle={{ backgroundColor: props.palette().surface }}
         >
-          <Text style={{ color: p.success, fontWeight: "bold" }}>[Y] Run block</Text>
+          <Text style={{ color: props.palette().success, fontWeight: "bold", flexShrink: 0 }}>[y] run</Text>
         </Button>
         <Button
           onPress={() => props.onResolve("n")}
-          hoverStyle={{ backgroundColor: p.selBg }}
-          activeStyle={{ backgroundColor: p.surface }}
+          style={{ flexShrink: 0 }}
+          hoverStyle={{ backgroundColor: props.palette().selBg }}
+          activeStyle={{ backgroundColor: props.palette().surface }}
         >
-          <Text style={{ color: p.dim }}>[N] Skip</Text>
+          <Text style={{ color: props.palette().dim, flexShrink: 0 }}>[n] skip</Text>
         </Button>
         <Button
           onPress={() => props.onResolve("a")}
-          hoverStyle={{ backgroundColor: p.selBg }}
-          activeStyle={{ backgroundColor: p.surface }}
+          style={{ flexShrink: 0 }}
+          hoverStyle={{ backgroundColor: props.palette().selBg }}
+          activeStyle={{ backgroundColor: props.palette().surface }}
         >
-          <Text style={{ color: p.accent }}>[A] Auto session</Text>
+          <Text style={{ color: props.palette().accent, flexShrink: 0 }}>[a] auto session</Text>
+        </Button>
+        <Button
+          onPress={() => props.onResolve("cancel")}
+          style={{ flexShrink: 0 }}
+          hoverStyle={{ backgroundColor: props.palette().selBg }}
+          activeStyle={{ backgroundColor: props.palette().surface }}
+        >
+          <Text style={{ color: props.palette().alert, flexShrink: 0 }}>[esc] stop</Text>
         </Button>
         <Button
           onPress={() => props.expanded.update((v) => !v)}
-          hoverStyle={{ backgroundColor: p.selBg }}
-          activeStyle={{ backgroundColor: p.surface }}
+          style={{ flexShrink: 0 }}
+          hoverStyle={{ backgroundColor: props.palette().selBg }}
+          activeStyle={{ backgroundColor: props.palette().surface }}
         >
-          <Text style={{ color: p.faint }}>{() => (props.expanded() ? "[Ctrl-O] Hide code" : "[Ctrl-O] View code")}</Text>
+          <Text style={{ color: props.palette().faint, flexShrink: 0 }}>{() => (props.expanded() ? "[ctrl+o] hide code" : "[ctrl+o] view code")}</Text>
         </Button>
       </View>
-    </View>
+    </ModalFrame>
   );
+}
+
+function EffortLevelNav(props: { onStep: (delta: number) => void }) {
+  keymap.bind(
+    {
+      left: () => props.onStep(-1),
+      right: () => props.onStep(1),
+    },
+    { when: "always", repeat: true }
+  );
+  return null;
 }
 
 function PickerModal(props: {
@@ -861,13 +1045,24 @@ function PickerModal(props: {
   const indexed = props.req.options.map((opt, origIdx) => ({
     opt,
     origIdx,
+    titleLow: opt.title.toLowerCase(),
     hay: `${opt.title} ${String(opt.value ?? "")} ${opt.group} ${opt.note}`.toLowerCase(),
   }));
 
   const filtered = computed(() => {
     const q = filter().trim().toLowerCase().split(/\s+/).filter(Boolean);
     if (!q.length) return indexed;
-    return indexed.filter((row) => q.every((w) => row.hay.includes(w)));
+    const lead = q[0];
+    const r0: typeof indexed = [];
+    const r1: typeof indexed = [];
+    const r2: typeof indexed = [];
+    for (const row of indexed) {
+      if (!q.every((w) => row.hay.includes(w))) continue;
+      if (row.titleLow.startsWith(lead)) r0.push(row);
+      else if (row.titleLow.includes(lead)) r1.push(row);
+      else r2.push(row);
+    }
+    return [...r0, ...r1, ...r2];
   });
 
   const activeLevel = (origIdx: number, fallback: string | null) => levelOverrides()[origIdx] ?? fallback;
@@ -900,29 +1095,17 @@ function PickerModal(props: {
     }
   };
 
-  const PAGE = 7;
-  const movePick = (delta: number, wrap: boolean) => {
-    const len = filtered().length;
-    if (len <= 0) return;
-    pickIndex.update((i) => {
-      const cur = Math.max(0, Math.min(i, len - 1));
-      if (wrap) return (cur + delta + len) % len;
-      return Math.max(0, Math.min(len - 1, cur + delta));
-    });
-  };
+  const PAGE = MODAL_SLOTS.length;
+  const win = createWindowedList(filtered, pickIndex, PAGE);
   const bindings: Record<string, () => void> = {
-    up: () => movePick(-1, true),
-    "ctrl+p": () => movePick(-1, true),
-    down: () => movePick(1, true),
-    "ctrl+n": () => movePick(1, true),
-    pageup: () => movePick(-PAGE, false),
-    pagedown: () => movePick(PAGE, false),
+    up: () => win.move(-1, true),
+    "ctrl+p": () => win.move(-1, true),
+    down: () => win.move(1, true),
+    "ctrl+n": () => win.move(1, true),
+    pageup: () => win.move(-PAGE, false),
+    pagedown: () => win.move(PAGE, false),
     escape: () => props.onResolve(null, -1, null),
   };
-  if (hasLevels) {
-    bindings.left = () => stepLevel(-1);
-    bindings.right = () => stepLevel(1);
-  }
   for (const [rawKey, actionName] of Object.entries(props.req.keys || {})) {
     bindings[mapKeyName(rawKey)] = () => submit(actionName);
   }
@@ -931,172 +1114,179 @@ function PickerModal(props: {
   const hasAnyPal = props.req.options.some((o) => Boolean(o.palette));
   const hasAnyGroup = props.req.options.some((o) => Boolean(o.group));
   const titleColWidth = Math.min(200, Math.max(112, Math.max(...props.req.options.map((o) => o.title.length), 10) * 8 + 8));
+  const groupColWidth = Math.min(96, Math.max(48, Math.max(...props.req.options.map((o) => (o.group || "").length), 4) * 8 + 8));
+
+  const curHint = computed(() => {
+    const raw = selectedRow()?.opt.hint || props.req.hint;
+    if (filter().length > 0) return raw.replace(/\s*·\s*←→[^·]*/g, "");
+    return raw;
+  });
 
   return (
-    <View
-      style={{
-        flexDirection: "column",
-        flexShrink: 0,
-        gap: 0,
-        paddingHorizontal: 16,
-        borderWidth: 1,
-        borderColor: activePalette().accent,
-        borderRadius: 6,
-      }}
-    >
+    <ModalFrame borderColor={() => activePalette().accent}>
+      {() => (hasLevels && filter().length === 0 ? <EffortLevelNav onStep={stepLevel} /> : null)}
       <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
         <Text style={{ fontWeight: "bold", color: activePalette().accent }}>{`${props.req.label} ›`}</Text>
-        {() => {
-          const rows = filtered();
-          const curIdx = Math.min(pickIndex(), Math.max(0, rows.length - 1));
-          return rows.length > PAGE ? <Text style={{ color: activePalette().faint }}>{`${curIdx + 1}/${rows.length}`}</Text> : null;
-        }}
-      </View>
-      <View
-        style={{
-          height: 16,
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 8,
-        }}
-      >
-        <View
+        <Text
           style={{
-            height: 16,
-            flex: 1,
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 8,
-            paddingRight: 8,
-            backgroundColor: pageBg(props.palette()),
-            borderRightWidth: 1,
-            borderRightColor: activePalette().border,
+            display: win.total() > PAGE ? "flex" : "none",
+            color: activePalette().faint,
+            flexShrink: 0,
           }}
         >
-          <Text style={{ color: activePalette().accent, fontWeight: "bold", flexShrink: 0 }}>/</Text>
-          <View style={{ flex: 1, height: 16 }}>
-            <Input
-              role="adjustable"
-              scrollbar={false}
-              autoFocus
-              autoCorrect={false}
-              autoCapitalize="none"
-              defaultValue=""
-              onChange={({ value }) => {
-                batch(() => {
-                  filter.set(value);
-                  pickIndex.set(0);
-                });
-              }}
-              onSubmit={() => submit("take")}
-              submitBehavior="submit"
-              placeholder="type to filter"
-              style={{
-                flex: 1,
-                height: 16,
-                color: activePalette().mode === "light" ? "#000000" : "#ffffff",
-                placeholderColor: activePalette().dim,
-                caretColor: activePalette().accent,
-              }}
-            />
-          </View>
-        </View>
-        <Text style={{ color: activePalette().faint, flexShrink: 0 }}>esc</Text>
+          {() => `${win.cur() + 1}/${win.total()}`}
+        </Text>
       </View>
-      {() => {
-        const p = activePalette();
-        const rows = filtered();
-        const curIdx = Math.min(pickIndex(), Math.max(0, rows.length - 1));
-        const top = Math.max(0, Math.min(curIdx - Math.floor(PAGE / 2), Math.max(0, rows.length - PAGE)));
-        const visible = rows.slice(top, top + PAGE);
-        const curHint = selectedRow()?.opt.hint || props.req.hint;
-        const above = top;
-        const below = Math.max(0, rows.length - (top + visible.length));
-        return (
-          <View style={{ flexDirection: "column", gap: 0 }}>
-            {above > 0 ? <Text style={{ color: p.faint, paddingLeft: 8 }}>{`↑ ${above} more`}</Text> : null}
-            {visible.map((row, relIdx) => {
-              const absIdx = top + relIdx;
-              const active = absIdx === curIdx;
-              const lvl = activeLevel(row.origIdx, row.opt.level);
-              const pal = row.opt.palette;
-              const markCh = row.opt.mark.trim() || " ";
-              return (
-                <Button
-                  onPress={() => {
-                    pickIndex.set(absIdx);
-                    submit("take");
+      <ModalInputRow
+        glyph="/"
+        placeholder="type to filter"
+        canvasPalette={props.palette}
+        accentPalette={activePalette}
+        onChange={(value) => {
+          batch(() => {
+            filter.set(value);
+            pickIndex.set(0);
+          });
+        }}
+        onSubmit={() => submit("take")}
+      />
+      <View style={{ flexDirection: "column", gap: 0 }}>
+        <Text
+          style={{
+            display: win.above() > 0 ? "flex" : "none",
+            color: activePalette().faint,
+            paddingLeft: 8,
+          }}
+        >
+          {() => `↑ ${win.above()} more`}
+        </Text>
+        {MODAL_SLOTS.map((slotIdx) => {
+          const slotAbs = computed(() => win.top() + slotIdx);
+          const slotRow = computed(() => (slotIdx < win.visible() ? filtered()[slotAbs()] : undefined));
+          const slotActive = computed(() => slotIdx < win.visible() && slotAbs() === win.cur());
+          const slotMark = computed(() => slotRow()?.opt.mark.trim() || " ");
+          const slotLvl = computed(() => {
+            const r = slotRow();
+            return r ? activeLevel(r.origIdx, r.opt.level) : null;
+          });
+          const slotPal = computed(() => slotRow()?.opt.palette ?? null);
+          return (
+            <View style={{ display: slotRow() ? "flex" : "none" }}>
+              <Button
+                onPress={() => {
+                  const r = slotRow();
+                  if (!r) return;
+                  pickIndex.set(slotAbs());
+                  submit("take");
+                }}
+                hoverStyle={{ backgroundColor: activePalette().selBg }}
+              >
+                <View
+                  style={{
+                    height: 16,
+                    overflow: "hidden",
+                    flexDirection: "row",
+                    gap: 8,
+                    paddingHorizontal: 8,
                   }}
-                  hoverStyle={{ backgroundColor: p.selBg }}
                 >
-                  <View
+                  <Text
                     style={{
-                      height: 16,
-                      flexDirection: "row",
-                      gap: 8,
-                      paddingHorizontal: 8,
+                      width: 24,
+                      color: slotActive() || slotMark() !== " " ? activePalette().accent : activePalette().faint,
+                      fontWeight: slotActive() ? "bold" : "normal",
+                      flexShrink: 0,
                     }}
                   >
+                    {() => `${slotActive() ? "›" : " "} ${slotMark()}`}
+                  </Text>
+                  <Text
+                    style={{
+                      width: titleColWidth,
+                      color: slotActive() ? activePalette().accent : activePalette().text,
+                      fontWeight: slotActive() ? "bold" : "normal",
+                      flexShrink: 0,
+                      numberOfLines: 1,
+                      textOverflow: "ellipsis",
+                    }}
+                  >
+                    {() => slotRow()?.opt.title ?? ""}
+                  </Text>
+                  {hasAnyPal ? (
+                    <View style={{ width: 32, flexDirection: "row", gap: 0, flexShrink: 0 }}>
+                      <Text style={{ color: slotPal()?.accent ?? "transparent" }}>{() => (slotPal() ? "●" : " ")}</Text>
+                      <Text style={{ color: slotPal()?.success ?? "transparent" }}>{() => (slotPal() ? "●" : " ")}</Text>
+                      <Text style={{ color: slotPal()?.warn ?? "transparent" }}>{() => (slotPal() ? "●" : " ")}</Text>
+                      <Text style={{ color: slotPal()?.alert ?? "transparent" }}>{() => (slotPal() ? "●" : " ")}</Text>
+                    </View>
+                  ) : null}
+                  {hasLevels ? (
                     <Text
                       style={{
-                        width: 24,
-                        color: active || markCh !== " " ? p.accent : p.faint,
-                        fontWeight: active ? "bold" : "normal",
+                        display: slotLvl() ? "flex" : "none",
+                        color: activePalette().accent,
                         flexShrink: 0,
                       }}
                     >
-                      {`${active ? "›" : " "} ${markCh}`}
+                      {() => (slotLvl() ? `[${slotLvl()}]` : "")}
                     </Text>
-                    <Text
-                      style={{
-                        width: titleColWidth,
-                        color: active ? p.accent : p.text,
-                        fontWeight: active ? "bold" : "normal",
-                        flexShrink: 0,
-                        numberOfLines: 1,
-                        textOverflow: "ellipsis",
-                      }}
-                    >
-                      {row.opt.title}
+                  ) : null}
+                  {hasAnyGroup ? (
+                    <Text style={{ width: groupColWidth, color: activePalette().faint, flexShrink: 0, numberOfLines: 1, textOverflow: "ellipsis" }}>
+                      {() => slotRow()?.opt.group || ""}
                     </Text>
-                    {hasAnyPal ? (
-                      pal ? (
-                        <View style={{ width: 32, flexDirection: "row", gap: 0, flexShrink: 0 }}>
-                          <Text style={{ color: pal.accent }}>●</Text>
-                          <Text style={{ color: pal.success }}>●</Text>
-                          <Text style={{ color: pal.warn }}>●</Text>
-                          <Text style={{ color: pal.alert }}>●</Text>
-                        </View>
-                      ) : (
-                        <View style={{ width: 32, flexShrink: 0 }} />
-                      )
-                    ) : null}
-                    {lvl ? <Text style={{ color: p.accent, flexShrink: 0 }}>{`[${lvl}]`}</Text> : null}
-                    {hasAnyGroup ? (
-                      <Text style={{ width: 48, color: p.faint, flexShrink: 0, numberOfLines: 1 }}>
-                        {row.opt.group || ""}
-                      </Text>
-                    ) : null}
-                    {row.opt.note ? (
-                      <Text style={{ color: p.dim, flex: 1, numberOfLines: 1, textOverflow: "ellipsis" }}>
-                        {row.opt.note}
-                      </Text>
-                    ) : null}
-                  </View>
-                </Button>
-              );
-            })}
-            {visible.length === 0 ? <Text style={{ color: p.faint, paddingLeft: 8 }}>(no matches)</Text> : null}
-            {below > 0 ? <Text style={{ color: p.faint, paddingLeft: 8 }}>{`↓ ${below} more`}</Text> : null}
-            <Text style={{ color: p.faint, numberOfLines: 1, textOverflow: "ellipsis" }}>{curHint}</Text>
-          </View>
-        );
-      }}
-    </View>
+                  ) : null}
+                  <Text
+                    style={{
+                      display: slotRow()?.opt.note ? "flex" : "none",
+                      color: activePalette().dim,
+                      flex: 1,
+                      minWidth: 0,
+                      numberOfLines: 1,
+                      textOverflow: "ellipsis",
+                    }}
+                  >
+                    {() => slotRow()?.opt.note ?? ""}
+                  </Text>
+                </View>
+              </Button>
+            </View>
+          );
+        })}
+        <Text
+          style={{
+            display: win.visible() === 0 ? "flex" : "none",
+            color: activePalette().faint,
+            paddingLeft: 8,
+          }}
+        >
+          (no matches)
+        </Text>
+        <Text
+          style={{
+            display: win.below() > 0 ? "flex" : "none",
+            color: activePalette().faint,
+            paddingLeft: 8,
+          }}
+        >
+          {() => `↓ ${win.below()} more`}
+        </Text>
+        <Text style={{ color: activePalette().faint, numberOfLines: 1, textOverflow: "ellipsis" }}>
+          {() => curHint()}
+        </Text>
+      </View>
+    </ModalFrame>
   );
 }
 
-type CompletionEntry = { kind: "slash" | "file"; insert: string; label: string; help: string; atStart?: number };
+type CompletionEntry = {
+  kind: "slash" | "file";
+  insert: string;
+  label: string;
+  help: string;
+  atStart?: number;
+  atEnd?: number;
+};
 
 const COMP_SLOTS = [0, 1, 2, 3, 4, 5, 6, 7];
 
@@ -1122,6 +1312,10 @@ function CompletionPopup(props: {
     prevStart = start;
     return { total, active, start, visible };
   });
+  const winTotal = computed(() => win().total);
+  const winVisible = computed(() => win().visible);
+  const winActive = computed(() => win().active);
+  const winStart = computed(() => win().start);
 
   keymap.bind(
     {
@@ -1141,6 +1335,9 @@ function CompletionPopup(props: {
 
   const layoutInfo = computed(() => {
     const list = props.entries();
+    if (!list.length || list[0].kind === "file") {
+      return { hasHelp: false, labelColWidth: 0 };
+    }
     const hasHelp = list.some((e) => Boolean(e.help));
     let maxLen = 8;
     for (let i = 0; i < list.length; i++) {
@@ -1174,9 +1371,9 @@ function CompletionPopup(props: {
         }}
       >
         {COMP_SLOTS.map((slotIdx) => {
-          const itemIdx = () => win().start + slotIdx;
-          const entry = () => (slotIdx < win().visible ? props.entries()[itemIdx()] : undefined);
-          const isActive = () => slotIdx < win().visible && itemIdx() === win().active;
+          const itemIdx = computed(() => winStart() + slotIdx);
+          const entry = computed(() => (slotIdx < winVisible() ? props.entries()[itemIdx()] : undefined));
+          const isActive = computed(() => slotIdx < winVisible() && itemIdx() === winActive());
           return (
             <View style={{ display: entry() ? "flex" : "none" }}>
               <Button
@@ -1189,6 +1386,7 @@ function CompletionPopup(props: {
                 <View
                   style={{
                     height: 16,
+                    overflow: "hidden",
                     flexDirection: "row",
                     gap: 0,
                     paddingHorizontal: 8,
@@ -1208,6 +1406,7 @@ function CompletionPopup(props: {
                     style={{
                       width: layoutInfo().hasHelp ? layoutInfo().labelColWidth : undefined,
                       flex: layoutInfo().hasHelp ? undefined : 1,
+                      minWidth: layoutInfo().hasHelp ? undefined : 0,
                       flexShrink: layoutInfo().hasHelp ? 0 : 1,
                       color: isActive() ? props.palette().accent : props.palette().text,
                       fontWeight: isActive() ? "bold" : "normal",
@@ -1222,6 +1421,7 @@ function CompletionPopup(props: {
                       display: layoutInfo().hasHelp ? "flex" : "none",
                       color: props.palette().dim,
                       flex: 1,
+                      minWidth: 0,
                       paddingLeft: 8,
                       numberOfLines: 1,
                       textOverflow: "ellipsis",
@@ -1235,18 +1435,18 @@ function CompletionPopup(props: {
           );
         })}
         <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8, paddingHorizontal: 8 }}>
-          <Text style={{ color: props.palette().faint, flex: 1, numberOfLines: 1, textOverflow: "ellipsis" }}>
-            ↑↓ select · Tab/Enter insert · Esc close
+          <Text style={{ color: props.palette().faint, flex: 1, minWidth: 0, numberOfLines: 1, textOverflow: "ellipsis" }}>
+            ↑↓ select · tab insert · esc close
           </Text>
           <Text
             style={{
-              display: win().total > COMP_SLOTS.length ? "flex" : "none",
+              display: winTotal() > COMP_SLOTS.length ? "flex" : "none",
               color: props.palette().faint,
               flexShrink: 0,
               numberOfLines: 1,
             }}
           >
-            {() => `${win().active + 1}/${win().total}`}
+            {() => `${winActive() + 1}/${winTotal()}`}
           </Text>
         </View>
       </View>
@@ -1255,65 +1455,25 @@ function CompletionPopup(props: {
 }
 
 function LineModal(props: { req: LineReq; palette: () => Palette; onResolve: (ok: boolean, text: string) => void }) {
-  let draft = "";
+  const initVal = props.req.default || "";
+  let draft = initVal;
   keymap.bind({ escape: () => props.onResolve(false, "") }, { when: "always" });
-  const p = props.palette();
   return (
-    <View
-      style={{
-        flexDirection: "column",
-        flexShrink: 0,
-        gap: 0,
-        paddingHorizontal: 16,
-        borderWidth: 1,
-        borderColor: p.accent,
-        borderRadius: 6,
-      }}
-    >
-      <Text style={{ fontWeight: "bold", color: p.accent }}>{props.req.prompt}</Text>
-      <View style={{ height: 16, flexDirection: "row", alignItems: "center", gap: 8 }}>
-        <View
-          style={{
-            height: 16,
-            flex: 1,
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 8,
-            paddingRight: 8,
-            backgroundColor: pageBg(p),
-            borderRightWidth: 1,
-            borderRightColor: p.border,
-          }}
-        >
-          <Text style={{ color: p.accent, fontWeight: "bold", flexShrink: 0 }}>›</Text>
-          <View style={{ flex: 1, height: 16 }}>
-            <Input
-              role="adjustable"
-              scrollbar={false}
-              autoFocus
-              autoCorrect={false}
-              autoCapitalize="none"
-              defaultValue=""
-              onChange={({ value }) => {
-                draft = value;
-              }}
-              onSubmit={({ text }) => props.onResolve(true, text ?? draft)}
-              submitBehavior="submit"
-              masked={Boolean(props.req.secret)}
-              placeholder="enter to submit · esc to cancel"
-              style={{
-                flex: 1,
-                height: 16,
-                color: p.mode === "light" ? "#000000" : "#ffffff",
-                placeholderColor: p.dim,
-                caretColor: p.accent,
-              }}
-            />
-          </View>
-        </View>
-        <Text style={{ color: p.faint, flexShrink: 0 }}>⏎</Text>
-      </View>
-    </View>
+    <ModalFrame borderColor={() => props.palette().accent}>
+      <Text style={{ fontWeight: "bold", color: props.palette().accent }}>{props.req.prompt}</Text>
+      <ModalInputRow
+        glyph="›"
+        placeholder="enter submit · esc cancel"
+        defaultValue={initVal}
+        masked={Boolean(props.req.secret)}
+        canvasPalette={props.palette}
+        accentPalette={props.palette}
+        onChange={(value) => {
+          draft = value;
+        }}
+        onSubmit={(text) => props.onResolve(true, text ?? draft)}
+      />
+    </ModalFrame>
   );
 }
 
@@ -1351,143 +1511,97 @@ function HistoryModal(props: {
     props.onSelect(rows[idx]?.text ?? null);
   };
 
-  const PAGE = 7;
-  const moveHist = (delta: number, wrap: boolean) => {
-    const len = filtered().length;
-    if (len <= 0) return;
-    pickIndex.update((i) => {
-      const cur = Math.max(0, Math.min(i, len - 1));
-      if (wrap) return (cur + delta + len) % len;
-      return Math.max(0, Math.min(len - 1, cur + delta));
-    });
-  };
+  const PAGE = MODAL_SLOTS.length;
+  const win = createWindowedList(filtered, pickIndex, PAGE);
   keymap.bind(
     {
-      up: () => moveHist(-1, true),
-      "ctrl+p": () => moveHist(-1, true),
-      down: () => moveHist(1, true),
-      "ctrl+n": () => moveHist(1, true),
-      "ctrl+r": () => moveHist(1, true),
-      pageup: () => moveHist(-PAGE, false),
-      pagedown: () => moveHist(PAGE, false),
+      up: () => win.move(-1, true),
+      "ctrl+p": () => win.move(-1, true),
+      down: () => win.move(1, true),
+      "ctrl+n": () => win.move(1, true),
+      "ctrl+r": () => win.move(1, true),
+      pageup: () => win.move(-PAGE, false),
+      pagedown: () => win.move(PAGE, false),
       escape: () => props.onSelect(null),
     },
     { when: "always", repeat: true }
   );
 
-  const p = props.palette();
   return (
-    <View
-      style={{
-        flexDirection: "column",
-        flexShrink: 0,
-        gap: 0,
-        paddingHorizontal: 16,
-        borderWidth: 1,
-        borderColor: p.accent,
-        borderRadius: 6,
-      }}
-    >
+    <ModalFrame borderColor={() => props.palette().accent}>
       <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
-        <Text style={{ fontWeight: "bold", color: p.accent }}>History search ›</Text>
-        <Text style={{ color: p.faint }}>{() => `${filtered().length} prompts`}</Text>
+        <Text style={{ fontWeight: "bold", color: props.palette().accent }}>History search ›</Text>
+        <Text style={{ color: props.palette().faint }}>{() => `${filtered().length} prompts`}</Text>
       </View>
-      <View style={{ height: 16, flexDirection: "row", alignItems: "center", gap: 8 }}>
-        <View
-          style={{
-            height: 16,
-            flex: 1,
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 8,
-            paddingRight: 8,
-            backgroundColor: pageBg(p),
-            borderRightWidth: 1,
-            borderRightColor: p.border,
-          }}
-        >
-          <Text style={{ color: p.accent, fontWeight: "bold", flexShrink: 0 }}>/</Text>
-          <View style={{ flex: 1, height: 16 }}>
-            <Input
-              testID="history-filter"
-              role="adjustable"
-              scrollbar={false}
-              autoFocus
-              autoCorrect={false}
-              autoCapitalize="none"
-              defaultValue=""
-              onChange={({ value }) => {
-                batch(() => {
-                  filter.set(value);
-                  pickIndex.set(0);
-                });
-              }}
-              onSubmit={submit}
-              submitBehavior="submit"
-              placeholder="type keywords to search past prompts"
-              style={{
-                flex: 1,
-                height: 16,
-                color: p.mode === "light" ? "#000000" : "#ffffff",
-                placeholderColor: p.dim,
-                caretColor: p.accent,
-              }}
-            />
-          </View>
-        </View>
-        <Text style={{ color: p.faint, flexShrink: 0 }}>esc</Text>
-      </View>
-      {() => {
-        const rows = filtered();
-        const curIdx = Math.min(pickIndex(), Math.max(0, rows.length - 1));
-        const top = Math.max(0, Math.min(curIdx - Math.floor(PAGE / 2), Math.max(0, rows.length - PAGE)));
-        const visible = rows.slice(top, top + PAGE);
-        const above = top;
-        const below = Math.max(0, rows.length - (top + visible.length));
-        return (
-          <View style={{ flexDirection: "column", gap: 0 }}>
-            {above > 0 ? <Text style={{ color: p.faint, paddingLeft: 8 }}>{`↑ ${above} newer`}</Text> : null}
-            {visible.map((row, relIdx) => {
-              const absIdx = top + relIdx;
-              const active = absIdx === curIdx;
-              return (
-                <Button
-                  onPress={() => props.onSelect(row.text)}
-                  hoverStyle={{ backgroundColor: p.selBg }}
+      <ModalInputRow
+        testID="history-filter"
+        glyph="/"
+        placeholder="type keywords to search past prompts"
+        canvasPalette={props.palette}
+        accentPalette={props.palette}
+        onChange={(value) => {
+          batch(() => {
+            filter.set(value);
+            pickIndex.set(0);
+          });
+        }}
+        onSubmit={submit}
+      />
+      <View style={{ flexDirection: "column", gap: 0 }}>
+        <Text style={{ display: win.above() > 0 ? "flex" : "none", color: props.palette().faint, paddingLeft: 8 }}>
+          {() => `↑ ${win.above()} newer`}
+        </Text>
+        {MODAL_SLOTS.map((slotIdx) => {
+          const slotAbs = computed(() => win.top() + slotIdx);
+          const slotRow = computed(() => (slotIdx < win.visible() ? filtered()[slotAbs()] : undefined));
+          const slotActive = computed(() => slotIdx < win.visible() && slotAbs() === win.cur());
+          return (
+            <View style={{ display: slotRow() ? "flex" : "none" }}>
+              <Button
+                onPress={() => {
+                  const r = slotRow();
+                  if (r) props.onSelect(r.text);
+                }}
+                hoverStyle={{ backgroundColor: props.palette().selBg }}
+              >
+                <View
+                  style={{
+                    height: 16,
+                    overflow: "hidden",
+                    flexDirection: "row",
+                    gap: 0,
+                    paddingHorizontal: 8,
+                  }}
                 >
-                  <View
+                  <Text style={{ width: 16, color: slotActive() ? props.palette().accent : props.palette().faint, fontWeight: "bold", flexShrink: 0 }}>
+                    {() => (slotActive() ? "›\u00a0" : "\u00a0\u00a0")}
+                  </Text>
+                  <Text
                     style={{
-                      height: 16,
-                      flexDirection: "row",
-                      gap: 0,
-                      paddingHorizontal: 8,
+                      color: slotActive() ? props.palette().accent : props.palette().dim,
+                      fontWeight: slotActive() ? "bold" : "normal",
+                      flex: 1,
+                      minWidth: 0,
+                      numberOfLines: 1,
+                      textOverflow: "ellipsis",
                     }}
                   >
-                    <Text style={{ width: 16, color: active ? p.accent : p.faint, fontWeight: "bold", flexShrink: 0 }}>
-                      {active ? "›\u00a0" : "\u00a0\u00a0"}
-                    </Text>
-                    <Text
-                      style={{
-                        color: active ? p.accent : p.dim,
-                        fontWeight: active ? "bold" : "normal",
-                        flex: 1,
-                        numberOfLines: 1,
-                        textOverflow: "ellipsis",
-                      }}
-                    >
-                      {row.preview}
-                    </Text>
-                  </View>
-                </Button>
-              );
-            })}
-            {visible.length === 0 ? <Text style={{ color: p.faint, paddingLeft: 8 }}>(no matching prompts)</Text> : null}
-            {below > 0 ? <Text style={{ color: p.faint, paddingLeft: 8 }}>{`↓ ${below} older`}</Text> : null}
-            <Text style={{ color: p.faint, numberOfLines: 1 }}>↑↓ select · Enter fill composer · Esc cancel</Text>
-          </View>
-        );
-      }}
-    </View>
+                    {() => slotRow()?.preview ?? ""}
+                  </Text>
+                </View>
+              </Button>
+            </View>
+          );
+        })}
+        <Text style={{ display: win.visible() === 0 ? "flex" : "none", color: props.palette().faint, paddingLeft: 8 }}>
+          (no matching prompts)
+        </Text>
+        <Text style={{ display: win.below() > 0 ? "flex" : "none", color: props.palette().faint, paddingLeft: 8 }}>
+          {() => `↓ ${win.below()} older`}
+        </Text>
+        <Text style={{ color: props.palette().faint, numberOfLines: 1 }}>↑↓ select · enter fill · esc cancel</Text>
+      </View>
+    </ModalFrame>
   );
 }
 
@@ -1521,6 +1635,7 @@ function ComposerBox(props: {
   onCyclePerm: () => void;
   onRef: (r: InputRef | null) => void;
   onChange: (value: string) => void;
+  onSelectionChange: (start: number, end: number) => void;
   onContentHeight: (height: number) => void;
   onSubmit: (value?: string) => void;
   onUp: () => void;
@@ -1530,6 +1645,10 @@ function ComposerBox(props: {
   onCopyLatest: () => void;
   onClearLine: () => void;
   onHistorySearch: () => void;
+  onPasteImage: () => void;
+  onInsertNewline: () => void;
+  onPageUp: () => void;
+  onPageDown: () => void;
 }) {
   keymap.bind(
     {
@@ -1540,6 +1659,11 @@ function ComposerBox(props: {
       "ctrl+y": props.onCopyLatest,
       "ctrl+u": props.onClearLine,
       "ctrl+r": props.onHistorySearch,
+      "ctrl+v": props.onPasteImage,
+      "alt+v": props.onPasteImage,
+      "ctrl+j": props.onInsertNewline,
+      pageup: props.onPageUp,
+      pagedown: props.onPageDown,
     },
     { when: "always", repeat: true }
   );
@@ -1548,6 +1672,7 @@ function ComposerBox(props: {
     <View
       style={{
         height: 48 + props.lineCount() * 16,
+        maxHeight: 48 + 4 * 16,
         flexShrink: 0,
         flexDirection: "column",
         gap: 0,
@@ -1559,6 +1684,8 @@ function ComposerBox(props: {
       <View
         style={{
           height: props.lineCount() * 16,
+          maxHeight: 4 * 16,
+          overflow: "hidden",
           flexDirection: "row",
           alignItems: "flex-start",
           paddingLeft: 8,
@@ -1567,7 +1694,10 @@ function ComposerBox(props: {
         <View
           style={{
             height: props.lineCount() * 16,
+            maxHeight: 4 * 16,
+            overflow: "hidden",
             flex: 1,
+            minWidth: 0,
             flexDirection: "row",
             alignItems: "flex-start",
             gap: 8,
@@ -1586,7 +1716,7 @@ function ComposerBox(props: {
           >
             {() => (props.busy() ? "↳" : ">")}
           </Text>
-          <View style={{ flex: 1, height: props.lineCount() * 16 }}>
+          <View style={{ flex: 1, minWidth: 0, height: props.lineCount() * 16, maxHeight: 4 * 16, overflow: "hidden" }}>
             <Input
               ref={(r) => {
                 props.onRef(r);
@@ -1597,13 +1727,14 @@ function ComposerBox(props: {
               }}
               testID="composer"
               role="adjustable"
-              scrollbar={false}
+              scrollbar={props.lineCount() >= 4}
               autoFocus
               multiline
               autoCorrect={false}
               autoCapitalize="none"
               value={props.progDraft()}
               onChange={({ value }) => props.onChange(value)}
+              onSelectionChange={({ start, end }) => props.onSelectionChange(start, end)}
               onContentSizeChange={({ size }) => props.onContentHeight(size.height)}
               onSubmit={({ text }) => props.onSubmit(text)}
               submitBehavior="submit"
@@ -1611,7 +1742,8 @@ function ComposerBox(props: {
               style={{
                 flex: 1,
                 height: props.lineCount() * 16,
-                color: props.palette().mode === "light" ? "#000000" : "#ffffff",
+                maxHeight: props.lineCount() * 16,
+                color: inkColor(props.palette()),
                 placeholderColor: props.placeholderTone(),
                 caretColor: props.promptTone(),
               }}
@@ -1703,9 +1835,7 @@ function ComposerBox(props: {
                 ? props.palette().warn
                 : props.hasPrediction()
                   ? props.palette().accent
-                  : props.busy()
-                    ? props.palette().warn
-                    : props.palette().faint,
+                  : props.palette().faint,
             fontWeight: props.queued() > 0 ? "bold" : "normal",
             flexShrink: 0,
           }}
@@ -1716,7 +1846,7 @@ function ComposerBox(props: {
               : props.hasPrediction()
                 ? "tab apply"
                 : props.busy()
-                  ? "esc stop"
+                  ? "enter queue"
                   : "ctrl+r · /help"
           }
         </Text>
@@ -1725,23 +1855,43 @@ function ComposerBox(props: {
   );
 }
 
-function parseAtFragment(text: string): { start: number; frag: string } | null {
-  if (!text || !text.includes("@") || text.includes("\n")) return null;
-  const at = text.lastIndexOf("@");
-  if (at > 0 && !/\s/.test(text[at - 1])) return null;
-  const frag = text.slice(at + 1);
-  if (/\s/.test(frag)) return null;
-  return { start: at, frag };
+function parseAtFragment(text: string, cursor = text.length): { start: number; end: number; frag: string } | null {
+  if (!text || text.indexOf("@") === -1) return null;
+  const pos = Math.max(0, Math.min(cursor, text.length));
+  let start = pos;
+  while (start > 0 && !/\s/.test(text[start - 1])) {
+    start -= 1;
+  }
+  if (text[start] !== "@") return null;
+  let end = pos;
+  while (end < text.length && !/\s/.test(text[end])) {
+    end += 1;
+  }
+  const frag = text.slice(start + 1, pos);
+  return { start, end, frag };
 }
 
 const MAX_PROMPT_HISTORY = 2000;
+const MAX_FILE_MATCHES = 80;
+
+function readInitialStatusEnv(): Record<string, unknown> | null {
+  const raw = (process.env as Record<string, string | undefined>).WAZA_TUI_INIT;
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
 
 function App() {
+  const initEnv = readInitialStatusEnv();
+  const initialSeeded = Boolean(initEnv);
   const items = signal<TimelineItem[]>([]);
   const paletteSig = signal<Palette>(DEFAULT_PALETTE);
   const skillsSig = signal<string[]>([]);
   const versionSig = signal("0.0.0.2");
-  const updateLatestSig = signal("");
   const status = signal<Status>({
     version: "0.0.0.2",
     model: "connecting…",
@@ -1757,6 +1907,7 @@ function App() {
   });
   const commands = signal<CmdEntry[]>([]);
   const dynamicSubs = signal<Record<string, [string, string][]>>({});
+  const stagedImages = signal<{ id: number; label: string; kb: number }[]>([]);
   const workspaceFiles = signal<FileEntry[]>([]);
   const busy = signal(false);
   const workingActive = signal(false);
@@ -1771,7 +1922,7 @@ function App() {
   const recentSession = signal<RecentSession | null>(null);
   const historyOpen = signal(false);
   const slashQuery = signal("");
-  const atQuery = signal<{ start: number; frag: string } | null>(null);
+  const atQuery = signal<{ start: number; end: number; frag: string } | null>(null);
   const compDismissed = signal(false);
   const compIndex = signal(0);
   const ctrlCHint = signal(false);
@@ -1788,26 +1939,27 @@ function App() {
   const histActive = signal(false);
 
   let draftText = "";
+  let cursorStart = 0;
+  let cursorEnd = 0;
   let savedDraft = "";
   let activePred = "";
   let compActive = false;
   let compNavigated = false;
+  let exiting = false;
   let explicitLines = 1;
   let wrappedLines = 1;
   let lastLineCount = 1;
   let lastMeasuredHeight = 0;
   let workingStartedAt = 0;
+  let lastStreamSpinAt = 0;
   let inputRef: InputRef | null = null;
   let listRef: ListRef | null = null;
   let streamBuf = "";
-  let streamDirty = false;
-  let streamTimer: ReturnType<typeof setTimeout> | null = null;
   const promptHistory: string[] = [];
   let histCursor = -1;
   let lastCtrlCAt = 0;
   let ctrlCTimer: ReturnType<typeof setTimeout> | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
-  let compTimer: ReturnType<typeof setTimeout> | null = null;
   let seq = 0;
   let answerSeq = 0;
   let latestAnswer: { text: string; copied: Signal<boolean> } | null = null;
@@ -1836,16 +1988,9 @@ function App() {
 
   const copyTimers = new WeakMap<Signal<boolean>, ReturnType<typeof setTimeout>>();
   const activeCopyTimers = new Set<ReturnType<typeof setTimeout>>();
+  let hydrateScrollTimer: ReturnType<typeof setTimeout> | null = null;
 
   cleanup(() => {
-    if (streamTimer) {
-      clearTimeout(streamTimer);
-      streamTimer = null;
-    }
-    if (compTimer) {
-      clearTimeout(compTimer);
-      compTimer = null;
-    }
     if (toastTimer) {
       clearTimeout(toastTimer);
       toastTimer = null;
@@ -1853,6 +1998,10 @@ function App() {
     if (ctrlCTimer) {
       clearTimeout(ctrlCTimer);
       ctrlCTimer = null;
+    }
+    if (hydrateScrollTimer) {
+      clearTimeout(hydrateScrollTimer);
+      hydrateScrollTimer = null;
     }
     for (const id of activeCopyTimers) clearTimeout(id);
     activeCopyTimers.clear();
@@ -1897,9 +2046,6 @@ function App() {
     if (typeof raw.version === "string" && raw.version !== versionSig()) {
       versionSig.set(raw.version);
     }
-    if (typeof raw.updateLatest === "string" && raw.updateLatest !== updateLatestSig()) {
-      updateLatestSig.set(raw.updateLatest);
-    }
     if (Array.isArray(raw.skills)) {
       const nextSkills = raw.skills.filter((x): x is string => typeof x === "string");
       const cur = skillsSig();
@@ -1925,6 +2071,9 @@ function App() {
       status.set(next as Status);
     }
   };
+  if (initEnv) {
+    mergeStatus(initEnv);
+  }
 
   const setWorkingState = (verb: string | null, detail = "") => {
     if (!verb) {
@@ -1949,12 +2098,8 @@ function App() {
   };
 
   const clearStream = () => {
-    if (streamTimer) {
-      clearTimeout(streamTimer);
-      streamTimer = null;
-    }
     streamBuf = "";
-    streamDirty = false;
+    lastStreamSpinAt = 0;
     if (streamActive() || streamText() !== "") {
       batch(() => {
         streamActive.set(false);
@@ -1963,41 +2108,33 @@ function App() {
     }
   };
 
-  const flushStreamUi = () => {
-    if (streamTimer) {
-      clearTimeout(streamTimer);
-      streamTimer = null;
-    }
-    if (!streamDirty) return;
-    streamDirty = false;
-    streamText.set(streamBuf);
-  };
-
-  // Zero-List-diff streaming: renders into `<List footer>` via Rust incremental `<TextView options={{ streaming: true }} />`.
+  // Single-stage adaptive streaming: rpc.py already coalesces frames by payload size, so JS applies directly without double-buffering.
   const appendStream = (delta: string) => {
     if (!delta) return;
     streamBuf += delta;
-    if (!streamActive()) {
-      streamDirty = false;
-      if (!workingStartedAt) workingStartedAt = Date.now();
-      batch(() => {
+    const now = Date.now();
+    if (!workingStartedAt) workingStartedAt = now;
+    const sec = Math.max(0, Math.floor((now - workingStartedAt) / 1000));
+    const bumpSpin = now - lastStreamSpinAt >= 120;
+    if (bumpSpin) lastStreamSpinAt = now;
+    batch(() => {
+      if (!streamActive()) {
         if (workingVerb() !== "Streaming") workingVerb.set("Streaming");
         if (workingDetail() !== "") workingDetail.set("");
         if (!workingActive()) workingActive.set(true);
         streamActive.set(true);
-        streamText.set(streamBuf);
-      });
-      return;
-    }
-    streamDirty = true;
-    if (!streamTimer) {
-      streamTimer = setTimeout(flushStreamUi, 33);
-    }
+      }
+      streamText.set(streamBuf);
+      if (bumpSpin) spinFrame.update((f) => (f + 1) & 0x3fffffff);
+      if (sec !== elapsed()) elapsed.set(sec);
+    });
   };
 
   const pruneEvictedBlocks = (dropped: TimelineItem[]) => {
     for (const it of dropped) {
-      if (it.kind === "action") blockSignals.delete(it.blockId);
+      if (it.kind === "action" && blockSignals.get(it.blockId) === it.open) {
+        blockSignals.delete(it.blockId);
+      }
     }
   };
 
@@ -2022,27 +2159,96 @@ function App() {
     refocusComposer();
   };
 
-  const toggleBlock = (blockId?: number) => {
-    const targetId = blockId ?? latestBlockId;
-    const sig = blockSignals.get(targetId);
+  const modalOpen = computed(() => Boolean(pickReq() || confirmReq() || lineReq() || historyOpen()));
+  const isComposerBusy = computed(() => busy() || workingActive() || streamActive());
+  const showWorking = computed(() => workingActive() || streamActive());
+  const updateLatestSig = computed(() => status().updateLatest || "");
+
+  const toggleLatestBlock = () => {
+    const sig = blockSignals.get(latestBlockId);
     if (sig) {
       sig.update((v) => !v);
-    } else if (blockId === undefined) {
+    } else {
       send({ type: "expand_latest_code" });
     }
     refocusComposer();
   };
 
-  const syncCompletionsNow = (text: string) => {
+  const resetTimelineState = () => {
+    blockSignals.clear();
+    latestBlockId = 0;
+    latestBlockFlag?.set(false);
+    latestBlockFlag = null;
+    latestAnswer = null;
+    latestAnswerFlag?.set(false);
+    latestAnswerFlag = null;
+  };
+
+  const prepareServerModal = () => {
+    clearStream();
+    setWorkingState(null);
+    historyOpen.set(false);
+    confirmReq.set(null);
+    pickReq.set(null);
+    lineReq.set(null);
+    if (progDraft() !== draftText) progDraft.set(draftText);
+  };
+
+  const makeActionItem = (raw: Record<string, unknown>, defaultOpen = false): TimelineItem => {
+    const src = String(raw.code || "");
+    const blockId = Number(raw.id || ++latestBlockId);
+    const openSig = signal(raw.folded !== undefined ? !Boolean(raw.folded) : defaultOpen);
+    const isNewLatest = blockId >= latestBlockId;
+    const isLatestSig = signal(isNewLatest);
+    if (isNewLatest) {
+      latestBlockFlag?.set(false);
+      latestBlockFlag = isLatestSig;
+    }
+    blockSignals.set(blockId, openSig);
+    latestBlockId = Math.max(latestBlockId, blockId);
+    const preview =
+      typeof raw.preview === "string" && raw.preview
+        ? raw.preview
+        : (
+            src
+              .split("\n")
+              .map((l) => l.trim())
+              .find((l) => l && !l.startsWith("#")) || ""
+          ).slice(0, 72);
+    return {
+      id: nextId(),
+      kind: "action",
+      blockId,
+      prose: String(raw.prose || ""),
+      code: src,
+      preview,
+      lines: Number(raw.lines || Math.max(1, src.split("\n").length)),
+      open: openSig,
+      copied: signal(false),
+      isLatest: isLatestSig,
+    };
+  };
+
+  const makeAnswerItem = (ansText: string): TimelineItem => {
+    const aid = ++answerSeq;
+    const copiedSig = signal(false);
+    const isLatestSig = signal(true);
+    latestAnswerFlag?.set(false);
+    latestAnswerFlag = isLatestSig;
+    latestAnswer = { text: ansText, copied: copiedSig };
+    return { id: nextId(), kind: "answer", answerId: aid, text: ansText, copied: copiedSig, isLatest: isLatestSig };
+  };
+
+  const syncCompletionsNow = (text: string, cursor = text.length) => {
     const nextSlash = text.charCodeAt(0) === 47 && !text.includes("\n") ? text : "";
     let changed = false;
     if (slashQuery() !== nextSlash) {
       slashQuery.set(nextSlash);
       changed = true;
     }
-    const nextAt = nextSlash ? null : parseAtFragment(text);
+    const nextAt = nextSlash ? null : parseAtFragment(text, cursor);
     const curAt = atQuery();
-    if (curAt?.start !== nextAt?.start || curAt?.frag !== nextAt?.frag) {
+    if (curAt?.start !== nextAt?.start || curAt?.end !== nextAt?.end || curAt?.frag !== nextAt?.frag) {
       atQuery.set(nextAt);
       changed = true;
     }
@@ -2094,7 +2300,17 @@ function App() {
 
   const handleComposerChange = (value: string) => {
     // Zero-op fast path: keep user typing 100% native inside Rust <Input> without echoing SetProp("value") back!
+    const prevLen = draftText.length;
     draftText = value;
+    if (cursorStart === prevLen && cursorEnd === prevLen) {
+      cursorStart = value.length;
+      cursorEnd = value.length;
+    } else {
+      const delta = value.length - prevLen;
+      const nextPos = Math.max(0, Math.min(value.length, cursorStart + delta));
+      cursorStart = nextPos;
+      cursorEnd = nextPos;
+    }
     compNavigated = false;
     if (histCursor >= 0 && value !== promptHistory[histCursor]) {
       histCursor = -1;
@@ -2108,15 +2324,11 @@ function App() {
       activePred = "";
       prediction.set("");
     }
-    const isSlash = value.charCodeAt(0) === 47;
+    const isSlash = value.charCodeAt(0) === 47 && value.indexOf("\n") === -1;
     const hasAt = !isSlash && value.indexOf("@") !== -1;
     if (!isSlash && !hasAt) {
       if (!compActive) return;
       compActive = false;
-      if (compTimer) {
-        clearTimeout(compTimer);
-        compTimer = null;
-      }
       batch(() => {
         if (slashQuery() !== "") slashQuery.set("");
         if (atQuery() !== null) atQuery.set(null);
@@ -2125,34 +2337,32 @@ function App() {
       return;
     }
     compActive = true;
-    if (compTimer) {
-      clearTimeout(compTimer);
-      compTimer = null;
-    }
-    if (compDismissed()) compDismissed.set(false);
-    // Pre-sorted zero-sort matching finishes in <50us for <=1000 files; update synchronously with 0ms delay.
-    if (isSlash || workspaceFiles().length <= 1000) {
-      syncCompletionsNow(value);
-    } else {
-      compTimer = setTimeout(() => {
-        compTimer = null;
-        syncCompletionsNow(draftText);
-      }, 20);
+    batch(() => {
+      if (compDismissed()) compDismissed.set(false);
+      syncCompletionsNow(value, cursorStart);
+    });
+  };
+
+  const handleComposerSelection = (start: number, end: number) => {
+    cursorStart = Math.max(0, Math.min(start, draftText.length));
+    cursorEnd = Math.max(0, Math.min(end, draftText.length));
+    if ((compActive || draftText.indexOf("@") !== -1) && draftText.charCodeAt(0) !== 47 && !compDismissed()) {
+      syncCompletionsNow(draftText, cursorStart);
     }
   };
 
-  const setComposerText = (next: string, opts?: { suppressCompletions?: boolean; focus?: boolean }) => {
-    if (compTimer) {
-      clearTimeout(compTimer);
-      compTimer = null;
-    }
+  const setComposerText = (next: string, opts?: { suppressCompletions?: boolean; focus?: boolean; cursor?: number }) => {
     const suppress = Boolean(opts?.suppressCompletions);
     const prevText = draftText;
     draftText = next;
+    const caret = opts?.cursor !== undefined ? Math.max(0, Math.min(opts.cursor, next.length)) : next.length;
+    cursorStart = caret;
+    cursorEnd = caret;
     wrappedLines = 1;
     lastMeasuredHeight = 0;
     compActive = !suppress && (next.charCodeAt(0) === 47 || next.indexOf("@") !== -1);
     // Force SetProp("value", next) when native Rust buffer diverged from progDraft's last programmatic value.
+    // Must stay outside batch() so the intermediate value flushes before setting `next`.
     if (progDraft() === next && prevText !== next) {
       progDraft.set(prevText || "\u200b");
     }
@@ -2166,26 +2376,31 @@ function App() {
         compDismissed.set(true);
       } else {
         compDismissed.set(false);
-        syncCompletionsNow(next);
+        syncCompletionsNow(next, caret);
       }
     });
     if (inputRef) {
       if (opts?.focus) inputRef.focus();
-      inputRef.setSelection(next.length, next.length);
+      inputRef.setSelection(caret, caret);
     }
   };
 
   const applyCompletion = (entry: CompletionEntry) => {
     if (entry.kind === "file" && entry.atStart !== undefined) {
-      const prefix = draftText.slice(0, Math.min(entry.atStart, draftText.length));
-      setComposerText(`${prefix}${entry.insert}`);
+      const start = Math.min(entry.atStart, draftText.length);
+      const end = Math.min(entry.atEnd ?? draftText.length, draftText.length);
+      const before = draftText.slice(0, start);
+      const after = draftText.slice(end);
+      const inserted = after && /^\s/.test(after) ? entry.insert.trimEnd() : entry.insert;
+      setComposerText(`${before}${inserted}${after}`, { cursor: start + inserted.length });
     } else {
-      setComposerText(entry.insert);
+      const isCompleteSub = entry.insert.includes(" ") && !entry.insert.endsWith(" ");
+      setComposerText(entry.insert, { suppressCompletions: isCompleteSub });
     }
   };
 
   effect(() => {
-    if (!workingActive() && !streamActive()) {
+    if (!showWorking()) {
       elapsed.set(0);
       spinFrame.set(0);
       return;
@@ -2193,12 +2408,14 @@ function App() {
     const started = workingStartedAt || Date.now();
     elapsed.set(Math.max(0, Math.floor((Date.now() - started) / 1000)));
     const id = setInterval(() => {
+      // While streaming, appendStream already drives spinner + elapsed inside stream batches.
+      if (streamActive() && Date.now() - lastStreamSpinAt < 350) return;
       batch(() => {
         spinFrame.update((f) => (f + 1) & 0x3fffffff);
         const sec = Math.max(0, Math.floor((Date.now() - (workingStartedAt || started)) / 1000));
         if (sec !== elapsed()) elapsed.set(sec);
       });
-    }, 100);
+    }, 160);
     cleanup(() => clearInterval(id));
   });
 
@@ -2218,7 +2435,7 @@ function App() {
     ws = new WebSocket(wsUrl);
     ws.onopen = () => connected.set(true);
     ws.onclose = () => {
-      connected.set(false);
+      if (!exiting) connected.set(false);
       process.exit(0);
     };
     ws.onmessage = (ev) => {
@@ -2248,12 +2465,6 @@ function App() {
           if (msg.dynamicSubs && typeof msg.dynamicSubs === "object") {
             dynamicSubs.set(msg.dynamicSubs as Record<string, [string, string][]>);
           }
-          if (Array.isArray(msg.history)) {
-            promptHistory.length = 0;
-            for (const h of msg.history) {
-              if (typeof h === "string" && h.trim()) promptHistory.push(h);
-            }
-          }
         } else if (t === "init_extra") {
           if (Array.isArray(msg.history)) {
             const loaded: string[] = [];
@@ -2271,6 +2482,7 @@ function App() {
                 promptHistory.splice(0, dropped);
                 if (histCursor >= 0) {
                   histCursor = Math.max(-1, histCursor - dropped);
+                  if (histCursor < 0) savedDraft = "";
                   histActive.set(histCursor >= 0);
                 }
               }
@@ -2302,11 +2514,18 @@ function App() {
           const isBusy = Boolean(msg.busy);
           busy.set(isBusy);
           if (!isBusy) {
-            clearStream();
+            const leftover = streamBuf.trim();
+            if (leftover) {
+              replaceStreamWith({ id: nextId(), kind: "note", text: leftover });
+            } else {
+              clearStream();
+            }
             setWorkingState(null);
           } else if (!workingActive() && !streamActive()) {
             setWorkingState("Working", "");
           }
+        } else if (t === "queue_cleared") {
+          queuedPrompts.set([]);
         } else if (t === "working") {
           setWorkingState(String(msg.verb || "Working"), String(msg.detail || ""));
         } else if (t === "stream") {
@@ -2327,87 +2546,27 @@ function App() {
         } else if (t === "line_close") {
           lineReq.set(null);
         } else if (t === "sync_state") {
-          blockSignals.clear();
-          latestBlockId = 0;
-          latestBlockFlag?.set(false);
-          latestBlockFlag = null;
-          latestAnswer = null;
-          latestAnswerFlag?.set(false);
-          latestAnswerFlag = null;
+          resetTimelineState();
         } else if (t === "action") {
           if (!busy()) setWorkingState(null);
-          const blockId = Number(msg.id || 1);
-          const openSig = signal(!Boolean(msg.folded ?? true));
-          const isLatestSig = signal(true);
-          latestBlockFlag?.set(false);
-          latestBlockFlag = isLatestSig;
-          blockSignals.set(blockId, openSig);
-          latestBlockId = blockId;
-          replaceStreamWith({
-            id: nextId(),
-            kind: "action",
-            blockId,
-            prose: String(msg.prose || ""),
-            code: String(msg.code || ""),
-            preview: String(msg.preview || ""),
-            lines: Number(msg.lines || 1),
-            open: openSig,
-            copied: signal(false),
-            isLatest: isLatestSig,
-          });
+          replaceStreamWith(makeActionItem(msg, false));
         } else if (t === "expand_code") {
           const id = Number(msg.id || 0);
           const sig = blockSignals.get(id);
           if (sig) {
             sig.set(true);
           } else if (msg.code) {
-            const src = String(msg.code);
-            const openSig = signal(true);
-            const bid = id || ++latestBlockId;
-            const isNewLatest = bid >= latestBlockId;
-            const isLatestSig = signal(isNewLatest);
-            if (isNewLatest) {
-              latestBlockFlag?.set(false);
-              latestBlockFlag = isLatestSig;
-            }
-            blockSignals.set(bid, openSig);
-            latestBlockId = Math.max(latestBlockId, bid);
-            const preview =
-              typeof msg.preview === "string" && msg.preview
-                ? msg.preview
-                : (
-                    src
-                      .split("\n")
-                      .map((l) => l.trim())
-                      .find((l) => l && !l.startsWith("#")) || ""
-                  ).slice(0, 72);
-            push({
-              id: nextId(),
-              kind: "action",
-              blockId: bid,
-              prose: "",
-              code: src,
-              preview,
-              lines: Number(msg.lines || Math.max(1, src.split("\n").length)),
-              open: openSig,
-              copied: signal(false),
-              isLatest: isLatestSig,
-            });
+            push(makeActionItem({ ...msg, folded: false, prose: "" }, true));
           }
         } else if (t === "answer") {
           if (!busy()) setWorkingState(null);
-          const ansText = String(msg.text || "");
-          const aid = ++answerSeq;
-          const copiedSig = signal(false);
-          const isLatestSig = signal(true);
-          latestAnswerFlag?.set(false);
-          latestAnswerFlag = isLatestSig;
-          latestAnswer = { text: ansText, copied: copiedSig };
-          replaceStreamWith({ id: nextId(), kind: "answer", answerId: aid, text: ansText, copied: copiedSig, isLatest: isLatestSig });
+          replaceStreamWith(makeAnswerItem(String(msg.text || "")));
         } else if (t === "diff") {
           if (!busy()) setWorkingState(null);
           push({ id: nextId(), kind: "diff", text: String(msg.text || ""), copied: signal(false) });
         } else if (t === "output") {
+          clearStream();
+          if (!busy()) setWorkingState(null);
           const rail = formatOutputRail(String(msg.text || ""));
           push({ id: nextId(), kind: "output", ...rail, expanded: signal(false) });
         } else if (t === "sandbox_net_hint") {
@@ -2421,11 +2580,12 @@ function App() {
           t === "made" ||
           t === "footer"
         ) {
-          if (t === "user" && queuedPrompts().length > 0) {
+          const entryText = String(msg.text || "");
+          if (t === "user" && queuedPrompts().length > 0 && queuedPrompts()[0] === entryText) {
             queuedPrompts.update((q) => q.slice(1));
           }
           if (!busy()) setWorkingState(null);
-          const entry: TimelineItem = { id: nextId(), kind: t, text: String(msg.text || "") };
+          const entry: TimelineItem = { id: nextId(), kind: t, text: entryText };
           if (t === "note") replaceStreamWith(entry);
           else push(entry);
         } else if (t === "prediction") {
@@ -2435,30 +2595,73 @@ function App() {
             prediction.set(nextPred);
           }
         } else if (t === "confirm_req") {
-          clearStream();
-          setWorkingState(null);
-          if (progDraft() !== draftText) progDraft.set(draftText);
+          prepareServerModal();
           confirmExpanded.set(!Boolean(msg.folded ?? true));
           confirmReq.set(msg as unknown as ConfirmReq);
         } else if (t === "pick_req") {
-          clearStream();
-          setWorkingState(null);
-          if (progDraft() !== draftText) progDraft.set(draftText);
+          prepareServerModal();
           pickReq.set(msg as unknown as PickReq);
         } else if (t === "line_req") {
+          prepareServerModal();
+          lineReq.set(msg as unknown as LineReq);
+        } else if (t === "staged_images") {
+          const rawImgs = Array.isArray(msg.images) ? (msg.images as Record<string, unknown>[]) : [];
+          stagedImages.set(
+            rawImgs.map((im) => ({
+              id: Number(im.id || 0),
+              label: String(im.label || "Image"),
+              kb: Number(im.kb || 1),
+            }))
+          );
+        } else if (t === "paste_text") {
+          const clip = String(msg.text || "");
+          if (clip && !modalOpen()) {
+            if (inputRef) {
+              inputRef.focus();
+              inputRef.insertText(clip);
+            } else {
+              setComposerText(draftText + clip, { suppressCompletions: true, focus: true });
+            }
+          }
+        } else if (t === "hydrate") {
           clearStream();
           setWorkingState(null);
-          if (progDraft() !== draftText) progDraft.set(draftText);
-          lineReq.set(msg as unknown as LineReq);
+          historyOpen.set(false);
+          queuedPrompts.set([]);
+          stagedImages.set([]);
+          resetTimelineState();
+          activePred = "";
+          prediction.set("");
+          const rawItems = Array.isArray(msg.items) ? (msg.items as Record<string, unknown>[]) : [];
+          const built: TimelineItem[] = [];
+          for (const raw of rawItems) {
+            const k = String(raw.kind || "");
+            if (k === "action") {
+              built.push(makeActionItem(raw, false));
+            } else if (k === "output") {
+              const rail = formatOutputRail(String(raw.text || ""));
+              built.push({ id: nextId(), kind: "output", ...rail, expanded: signal(false) });
+            } else if (k === "answer") {
+              built.push(makeAnswerItem(String(raw.text || "")));
+            } else if (k === "user" || k === "say" || k === "dim" || k === "warn" || k === "note" || k === "made" || k === "footer") {
+              built.push({ id: nextId(), kind: k, text: String(raw.text || "") });
+            }
+          }
+          items.set(built);
+          if (msg.status) mergeStatus(msg.status as Record<string, unknown>);
+          if (hydrateScrollTimer) clearTimeout(hydrateScrollTimer);
+          hydrateScrollTimer = setTimeout(() => {
+            hydrateScrollTimer = null;
+            listRef?.scrollToEnd({ animated: false });
+          }, 0);
         } else if (t === "clear") {
           clearStream();
           setWorkingState(null);
+          historyOpen.set(false);
+          queuedPrompts.set([]);
+          stagedImages.set([]);
           items.set([]);
-          blockSignals.clear();
-          latestBlockId = 0;
-          latestBlockFlag = null;
-          latestAnswer = null;
-          latestAnswerFlag = null;
+          resetTimelineState();
           activePred = "";
           prediction.set("");
           if (msg.status) mergeStatus(msg.status as Record<string, unknown>);
@@ -2492,6 +2695,7 @@ function App() {
     }
     const base = low.slice(0, space);
     const typed = low.slice(space + 1);
+    if (base === "/resume" && /^\d+$/.test(typed.trim())) return [];
     const subs = dynamicSubs()[base] ?? STATIC_SUBCOMMANDS[base];
     if (!subs) return [];
     const words = typed.split(" ").filter(Boolean);
@@ -2501,7 +2705,7 @@ function App() {
       let rank = -1;
       if (sl === typed) rank = 0;
       else if (sl.startsWith(typed)) rank = 1;
-      else if (words.every((w) => sl.includes(w))) rank = 2;
+      else if (words.length > 0 && words.every((w) => w.length >= 2 && sl.includes(w))) rank = 2;
       if (rank >= 0) {
         ranked.push({
           rank,
@@ -2520,7 +2724,7 @@ function App() {
     if (!files.length) return [];
     const low = q.frag.toLowerCase();
     const slashLow = `/${low}`;
-    // `files` is pre-sorted by rel.length: 3-bucket single pass preserves (rank, length) order across all workspace files.
+    // `files` is pre-sorted by rel.length: 3-bucket single pass preserves (rank, length) order with early cap.
     const r0: string[] = [];
     const r1: string[] = [];
     const r2: string[] = [];
@@ -2528,19 +2732,21 @@ function App() {
       const f = files[i];
       if (!low || f.low.startsWith(low)) {
         r0.push(f.rel);
-      } else if (f.low.includes(slashLow)) {
+        if (r0.length >= MAX_FILE_MATCHES) break;
+      } else if (r0.length + r1.length < MAX_FILE_MATCHES && f.low.includes(slashLow)) {
         r1.push(f.rel);
-      } else if (f.low.includes(low)) {
+      } else if (r0.length + r1.length + r2.length < MAX_FILE_MATCHES && f.low.includes(low)) {
         r2.push(f.rel);
       }
     }
-    const picked = r0.concat(r1, r2);
+    const picked = r0.concat(r1, r2).slice(0, MAX_FILE_MATCHES);
     return picked.map((rel) => ({
       kind: "file",
       insert: `@${rel} `,
       label: `@${rel}`,
-      help: "file",
+      help: "",
       atStart: q.start,
+      atEnd: q.end,
     }));
   });
 
@@ -2559,36 +2765,50 @@ function App() {
 
   const submitDraft = (submittedValue?: string) => {
     if (typeof submittedValue === "string") {
+      if (submittedValue !== draftText) {
+        cursorStart = submittedValue.length;
+        cursorEnd = submittedValue.length;
+      }
       draftText = submittedValue;
     }
     const raw = draftText;
-    if (compTimer) {
-      clearTimeout(compTimer);
-      compTimer = null;
-    }
-    syncCompletionsNow(raw);
+    syncCompletionsNow(raw, cursorStart);
     const val = raw.trim();
     if (!val) {
+      if (stagedImages().length > 0) {
+        const autoPrompt = stagedImages().length === 1 ? "Inspect the attached image." : "Inspect the attached images.";
+        setComposerText("");
+        if (isComposerBusy()) {
+          queuedPrompts.update((q) => [...q, autoPrompt]);
+        }
+        send({ type: "submit", text: autoPrompt });
+        listRef?.scrollToEnd({ animated: false });
+        return;
+      }
       if (draftText) setComposerText("");
       return;
     }
     const valLow = val.toLowerCase();
+    if ((valLow === "/exit" || valLow === "/quit") && !isComposerBusy()) {
+      exiting = true;
+      setComposerText("");
+      send({ type: "quit" });
+      process.exit(0);
+      return;
+    }
     const matches = completionMatches();
     if (matches.length > 0) {
       const exactSlash = matches.some((m) => m.kind === "slash" && m.insert.trim().toLowerCase() === valLow);
-      // Do not hijack bare `/goal ` / `/theme ` / `/jobs ` into subcommand #0 on Enter unless the user arrow-selected one.
-      const bareCmdTrailingSpace =
+      const isBareIncompleteCmd =
         raw.charCodeAt(0) === 47 &&
-        raw.endsWith(" ") &&
         valLow.indexOf(" ") === -1 &&
-        !compNavigated &&
-        commands().some((c) => c.low === valLow);
-      if (!exactSlash && !bareCmdTrailingSpace) {
+        !commands().some((c) => c.low === valLow);
+      if (!exactSlash && (compNavigated || isBareIncompleteCmd)) {
         const picked = matches[Math.min(compIndex(), matches.length - 1)];
         const exactFile =
           picked.kind === "file" &&
           raw
-            .slice(picked.atStart ?? 0)
+            .slice(picked.atStart ?? 0, picked.atEnd ?? raw.length)
             .trim()
             .toLowerCase() === picked.insert.trim().toLowerCase();
         if (!exactFile && valLow !== picked.insert.trim().toLowerCase()) {
@@ -2610,7 +2830,8 @@ function App() {
     activePred = "";
     setComposerText("");
     prediction.set("");
-    if (busy() || workingActive() || streamActive()) {
+    const normCmd = valLow.replace(/\s+/g, " ");
+    if (isComposerBusy() && normCmd !== "/goal clear" && normCmd !== "/stop" && normCmd !== "/cancel") {
       queuedPrompts.update((q) => [...q, val]);
     }
     send({ type: "submit", text: val });
@@ -2618,7 +2839,7 @@ function App() {
   };
 
   const runQuickCmd = (cmd: string) => {
-    if (busy() || workingActive() || streamActive() || modalOpen()) return;
+    if (isComposerBusy() || modalOpen()) return;
     send({ type: "submit", text: cmd });
     refocusComposer();
   };
@@ -2631,9 +2852,9 @@ function App() {
   };
 
   const handleEnableNetRetry = (actedSig: Signal<boolean>) => {
-    if (actedSig()) return;
+    if (actedSig() || modalOpen()) return;
     actedSig.set(true);
-    if (busy() || workingActive() || streamActive()) {
+    if (isComposerBusy()) {
       send({ type: "interrupt" });
     }
     send({ type: "enable_net_and_retry" });
@@ -2645,7 +2866,44 @@ function App() {
     histCursor = -1;
     histActive.set(false);
     savedDraft = "";
-    setComposerText("");
+    setComposerText("", { focus: true });
+  };
+
+  const handleInsertNewline = () => {
+    if (modalOpen()) return;
+    if (inputRef) {
+      inputRef.focus();
+      inputRef.insertText("\n");
+    } else {
+      const before = draftText.slice(0, cursorStart);
+      const after = draftText.slice(cursorEnd);
+      setComposerText(`${before}\n${after}`, { suppressCompletions: true, focus: true, cursor: cursorStart + 1 });
+    }
+  };
+
+  const scrollTimelinePage = (dir: -1 | 1) => {
+    if (modalOpen() || hasCompletions()) return;
+    const total = items().length;
+    if (!listRef || total === 0) return;
+    const step = 6;
+    void listRef.measureScrollPosition().then((pos) => {
+      if (!listRef) return;
+      if (!pos) {
+        if (dir > 0) listRef.scrollToEnd({ animated: false });
+        else listRef.scrollToIndex({ index: 0, animated: false, viewPosition: 0 });
+      } else if (dir < 0) {
+        const target = Math.max(0, pos.index - step);
+        listRef.scrollToIndex({ index: target, animated: false, viewPosition: 0 });
+      } else {
+        const target = pos.index + step;
+        if (target >= total - 1) {
+          listRef.scrollToEnd({ animated: false });
+        } else {
+          listRef.scrollToIndex({ index: target, animated: false, viewPosition: 0 });
+        }
+      }
+      refocusComposer();
+    });
   };
 
   const handleOpenHistory = () => {
@@ -2735,11 +2993,13 @@ function App() {
   const handleComposerEscape = () => {
     if (completionMatches().length > 0) {
       compDismissed.set(true);
+      refocusComposer();
       return;
     }
-    if (busy() || workingActive() || streamActive()) {
+    if (isComposerBusy()) {
       send({ type: "interrupt" });
     }
+    refocusComposer();
   };
 
   const handleCopyLatest = () => {
@@ -2758,12 +3018,17 @@ function App() {
         if (confirmReq()) {
           confirmExpanded.update((v) => !v);
         } else {
-          toggleBlock();
+          toggleLatestBlock();
         }
       },
       "shift+tab": () => {
         if (pickReq() || lineReq() || historyOpen()) return;
+        if (hasCompletions()) {
+          handleComposerUp();
+          return;
+        }
         send({ type: "cycle_permission" });
+        refocusComposer();
       },
       "ctrl+c": () => {
         if (historyOpen()) {
@@ -2780,7 +3045,7 @@ function App() {
         if (confirmReq()) {
           const req = confirmReq()!;
           confirmReq.set(null);
-          send({ type: "confirm_res", reqId: req.reqId, decision: "n" });
+          send({ type: "confirm_res", reqId: req.reqId, decision: "cancel" });
           return;
         }
         if (lineReq()) {
@@ -2789,7 +3054,7 @@ function App() {
           send({ type: "line_res", reqId: req.reqId, text: "", cancelled: true });
           return;
         }
-        if (busy() || workingActive() || streamActive()) {
+        if (isComposerBusy()) {
           send({ type: "interrupt" });
           return;
         }
@@ -2797,11 +3062,12 @@ function App() {
           histCursor = -1;
           histActive.set(false);
           savedDraft = "";
-          setComposerText("");
+          setComposerText("", { focus: true });
           return;
         }
         const now = Date.now();
         if (now - lastCtrlCAt < 1500) {
+          exiting = true;
           send({ type: "quit" });
           process.exit(0);
         }
@@ -2811,6 +3077,8 @@ function App() {
         ctrlCTimer = setTimeout(() => ctrlCHint.set(false), 1500);
       },
       "ctrl+d": () => {
+        if (modalOpen() || draftText.length > 0) return;
+        exiting = true;
         send({ type: "quit" });
         process.exit(0);
       },
@@ -2820,10 +3088,10 @@ function App() {
 
   const hasPrediction = computed(() => Boolean(prediction()));
   const placeholderText = computed(() => {
-    if (ctrlCHint()) return "Press Ctrl-C again (or Ctrl-D) to quit";
+    if (ctrlCHint()) return "press ctrl+c again (or ctrl+d) to quit";
     const pred = prediction();
     if (pred) return pred;
-    if (busy() || workingActive()) return "Type ahead to queue next prompt… (enter to queue, esc to stop)";
+    if (isComposerBusy()) return "Queue next prompt…";
     const perm = status().permission;
     if (perm === "ask") return "Ask mode: approve every block before running (shift+tab to cycle)";
     if (perm === "bypass") return "Bypass mode: unsandboxed & auto-approved (shift+tab to cycle)";
@@ -2831,7 +3099,7 @@ function App() {
   });
   const promptTone = computed(() => {
     const p = paletteSig();
-    if (busy() || workingActive()) return p.warn;
+    if (isComposerBusy()) return p.warn;
     const perm = status().permission;
     if (perm === "bypass") return p.alert;
     if (perm === "ask") return p.warn;
@@ -2839,21 +3107,19 @@ function App() {
   });
   const placeholderTone = computed(() => {
     const p = paletteSig();
-    if (ctrlCHint() || busy() || workingActive()) return p.warn;
+    if (ctrlCHint() || isComposerBusy()) return p.warn;
     if (prediction()) return p.accent;
     const perm = status().permission;
     if (perm === "bypass") return p.alert;
     if (perm === "ask") return p.warn;
-    return p.mode === "light" ? "#0c665f" : "#22d3ee";
+    return p.accent;
   });
 
   const mdStyles = computed(() => buildMdStyles(paletteSig()));
+  const proseMdStyles = computed(() => buildMdStyles(paletteSig(), true));
   const hasTimeline = computed(() => items().length > 0);
-  const modalOpen = computed(() => Boolean(pickReq() || confirmReq() || lineReq() || historyOpen()));
   const hasCompletions = computed(() => !modalOpen() && completionMatches().length > 0);
   const useSingleNav = computed(() => lineCount() <= 1 || histActive() || hasCompletions());
-  const isComposerBusy = computed(() => busy() || workingActive() || streamActive());
-  const showWorking = computed(() => workingActive() || streamActive());
 
   // Fine-grained status rail memos so token/ctx ticks never re-evaluate unrelated buttons or styles.
   const modelText = computed(() => {
@@ -2882,6 +3148,8 @@ function App() {
     const p = paletteSig();
     return perm === "bypass" ? p.alert : perm === "ask" ? p.warn : p.faint;
   });
+  const cwdText = computed(() => (status().cwd ? shortPath(status().cwd || "") : ""));
+  const goalActiveSig = computed(() => Boolean(status().goalActive));
 
   return (
     <View style={{ flex: 1, flexDirection: "column", paddingHorizontal: 8, gap: 0, backgroundColor: pageBg(paletteSig()) }}>
@@ -2891,22 +3159,41 @@ function App() {
             {() => `waza ${versionSig()}`}
           </Text>
           {() =>
-            hasTimeline() && status().cwd ? (
-              <Text style={{ color: paletteSig().faint, flexShrink: 1, numberOfLines: 1, textOverflow: "ellipsis" }}>
-                {() => `· ${shortPath(status().cwd || "")}`}
+            hasTimeline() && cwdText() ? (
+              <Text style={{ color: paletteSig().faint, flexShrink: 1, minWidth: 0, numberOfLines: 1, textOverflow: "ellipsis" }}>
+                {() => `· ${cwdText()}`}
               </Text>
             ) : null
           }
           {() =>
             updateLatestSig() && hasTimeline() ? (
-              <Text style={{ color: paletteSig().warn, fontWeight: "bold", flexShrink: 0, numberOfLines: 1 }}>
-                {() => `↑ ${updateLatestSig()} · /update`}
-              </Text>
+              <Button style={{ flexShrink: 0 }} onPress={() => runQuickCmd("/update")} hoverStyle={{ backgroundColor: paletteSig().selBg }}>
+                <Text style={{ color: paletteSig().warn, fontWeight: "bold", flexShrink: 0, numberOfLines: 1 }}>
+                  {() => `↑ ${updateLatestSig()} · /update`}
+                </Text>
+              </Button>
+            ) : null
+          }
+          {() =>
+            goalActiveSig() ? (
+              <Button
+                style={{ flexShrink: 0 }}
+                onPress={() => {
+                  if (modalOpen()) return;
+                  send({ type: "submit", text: "/goal clear" });
+                  refocusComposer();
+                }}
+                hoverStyle={{ backgroundColor: paletteSig().selBg }}
+              >
+                <Text style={{ color: paletteSig().warn, fontWeight: "bold", flexShrink: 0, numberOfLines: 1 }}>
+                  · goal active ×
+                </Text>
+              </Button>
             ) : null
           }
           {() =>
             skillsSig().length > 0 ? (
-              <Text style={{ color: paletteSig().success, flexShrink: 1, numberOfLines: 1, textOverflow: "ellipsis" }}>
+              <Text style={{ color: paletteSig().success, flexShrink: 1, minWidth: 0, numberOfLines: 1, textOverflow: "ellipsis" }}>
                 {() => `· ${skillsSig().join(",")}`}
               </Text>
             ) : null
@@ -2921,6 +3208,7 @@ function App() {
                 style={{
                   color: toast.tone === "warn" ? p.warn : toast.tone === "dim" ? p.dim : p.success,
                   flexShrink: 1,
+                  minWidth: 0,
                   numberOfLines: 1,
                   textOverflow: "ellipsis",
                 }}
@@ -2929,11 +3217,11 @@ function App() {
               </Text>
             );
           }
-          if (!connected()) {
+          if (!connected() && !initialSeeded) {
             return <Text style={{ color: p.faint, flexShrink: 0 }}>connecting…</Text>;
           }
           return (
-            <Button onPress={() => runQuickCmd("/theme")} hoverStyle={{ backgroundColor: p.selBg }}>
+            <Button onPress={() => runQuickCmd("/theme")} style={{ flexShrink: 0 }} hoverStyle={{ backgroundColor: p.selBg }}>
               <Text style={{ color: p.faint, flexShrink: 0, numberOfLines: 1 }}>{() => status().themeLabel}</Text>
             </Button>
           );
@@ -2944,6 +3232,7 @@ function App() {
         ref={(r) => {
           listRef = r;
         }}
+        focusable={false}
         each={items()}
         keyExtractor={(it) => it.id}
         empty={
@@ -2964,7 +3253,7 @@ function App() {
           </View>
         }
         initialScrollAtEnd
-        maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 160 }}
+        maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 48 }}
         estimatedItemSize={40}
         style={{ flex: 1 }}
         contentStyle={{ gap: 0, paddingBottom: 16 }}
@@ -2974,6 +3263,7 @@ function App() {
             item={it}
             palette={paletteSig}
             mdStyles={mdStyles}
+            proseMdStyles={proseMdStyles}
             onToggle={toggleBlockSig}
             onCopy={copyContent}
             onRetry={() => runQuickCmd("/retry")}
@@ -3012,9 +3302,7 @@ function App() {
             send({ type: "confirm_res", reqId: req.reqId, decision });
           }}
         />
-      ) : null}
-
-      {pickReq() ? (
+      ) : pickReq() ? (
         <PickerModal
           req={pickReq()!}
           palette={paletteSig}
@@ -3029,9 +3317,7 @@ function App() {
             }
           }}
         />
-      ) : null}
-
-      {lineReq() ? (
+      ) : lineReq() ? (
         <LineModal
           req={lineReq()!}
           palette={paletteSig}
@@ -3042,9 +3328,7 @@ function App() {
             send({ type: "line_res", reqId: req.reqId, text: ok ? text : "", cancelled: !ok });
           }}
         />
-      ) : null}
-
-      {historyOpen() ? (
+      ) : historyOpen() ? (
         <HistoryModal
           entries={promptHistory}
           palette={paletteSig}
@@ -3069,12 +3353,49 @@ function App() {
         const head = q[0].replace(/\s+/g, " ").trim();
         return (
           <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8, paddingHorizontal: 8, flexShrink: 0 }}>
-            <Text style={{ color: p.warn, flex: 1, numberOfLines: 1, textOverflow: "ellipsis" }}>
+            <Text style={{ color: p.warn, flex: 1, minWidth: 0, numberOfLines: 1, textOverflow: "ellipsis" }}>
               {`↳ queued (${q.length}): ${head}`}
             </Text>
             <Button
               testID="clear-queue-btn"
               onPress={handleClearQueue}
+              style={{ flexShrink: 0 }}
+              hoverStyle={{ backgroundColor: p.selBg }}
+              activeStyle={{ backgroundColor: p.surface }}
+            >
+              <Text style={{ color: p.dim, flexShrink: 0 }}>clear</Text>
+            </Button>
+          </View>
+        );
+      }}
+
+      {() => {
+        const imgs = stagedImages();
+        if (!imgs.length || modalOpen()) return null;
+        const p = paletteSig();
+        return (
+          <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", gap: 8, paddingHorizontal: 8, flexShrink: 0 }}>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, flex: 1, minWidth: 0 }}>
+              {imgs.map((im) => (
+                <Button
+                  onPress={() => {
+                    send({ type: "remove_staged_image", id: im.id });
+                    refocusComposer();
+                  }}
+                  style={{ flexShrink: 0 }}
+                  hoverStyle={{ backgroundColor: p.selBg }}
+                  activeStyle={{ backgroundColor: p.surface }}
+                >
+                  <Text style={{ color: p.accent, fontWeight: "bold", flexShrink: 0 }}>{`[${im.label} · ${im.kb}KB ×]`}</Text>
+                </Button>
+              ))}
+            </View>
+            <Button
+              onPress={() => {
+                send({ type: "clear_staged_images" });
+                refocusComposer();
+              }}
+              style={{ flexShrink: 0 }}
               hoverStyle={{ backgroundColor: p.selBg }}
               activeStyle={{ backgroundColor: p.surface }}
             >
@@ -3128,6 +3449,7 @@ function App() {
               inputRef = r;
             }}
             onChange={handleComposerChange}
+            onSelectionChange={handleComposerSelection}
             onContentHeight={handleComposerContentHeight}
             onSubmit={submitDraft}
             onUp={handleComposerUp}
@@ -3137,6 +3459,12 @@ function App() {
             onCopyLatest={handleCopyLatest}
             onClearLine={handleClearLine}
             onHistorySearch={handleOpenHistory}
+            onPasteImage={() => {
+              if (!modalOpen()) send({ type: "paste_image" });
+            }}
+            onInsertNewline={handleInsertNewline}
+            onPageUp={() => scrollTimelinePage(-1)}
+            onPageDown={() => scrollTimelinePage(1)}
           />
         </View>
       ) : null}

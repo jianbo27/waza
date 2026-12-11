@@ -15,7 +15,7 @@ The default model is `anthropic/claude-opus-5-5`. Set `ANTHROPIC_API_KEY`, or si
 waza
 ```
 
-In a terminal, `waza` opens the default `longbridge/nsh` terminal UI (falling back to the classic `prompt_toolkit` + `rich` UI when offline, unsupported, or when you pass `--tui classic`). Live-streaming replies, folded Python blocks, inline `copy`/`retry` actions, and output scroll above a double-hairline multiline composer with an integrated status rail showing the model, context share, tools, sandbox, and permission mode. Press `Ctrl-O` to expand the latest code block, `Ctrl-Y` to copy the latest answer, `Ctrl-R` to fuzzy-search prompt history, `Ctrl-U` to clear the composer, `Shift+Tab` to cycle permission mode (`ask` / `auto` / `bypass`), `Tab` to apply slash/`@file` completions or next-sentence suggestions, and `Esc` or `Ctrl-C` to stop active work. History is stored in `history` in the waza home (`Up`/`Down` and `Ctrl-P`/`Ctrl-N` in both TUIs). Mouse clicks, drag-select, and wheel scroll are enabled by default in `nsh` while passive 120Hz hover tracking is suppressed (`WAZA_MOUSE_HOVER=1` re-enables hover; `WAZA_NO_MOUSE=1` disables mouse capture). With `--plain`, or when input or output is a pipe, waza uses a plain line mode instead.
+In a terminal, `waza` opens the default `longbridge/nsh` terminal UI (falling back to the classic `prompt_toolkit` + `rich` UI when offline, unsupported, or when you pass `--tui classic`). Streaming replies, folded Python blocks, inline `copy`/`retry` actions, and output scroll above a multiline composer with a status rail showing the model, context share, tools, sandbox, and permission mode. Press `Ctrl+O` to expand the latest code block, `Ctrl+Y` to copy the latest answer, `Ctrl+V`/`Alt+V` to paste a clipboard screenshot or text, `Ctrl+R` to search prompt history, `Ctrl+U` to clear the composer, `Ctrl+J` for a newline, `Shift+Tab` to cycle permission mode (`ask` / `auto` / `bypass`), `Tab` to apply slash/`@file` completions or next-sentence suggestions, and `Esc` or `Ctrl+C` to stop active work. History is stored in `history` in the waza home (`Up`/`Down` and `Ctrl+P`/`Ctrl+N` in both TUIs). Mouse clicks, drag-select, and wheel scroll are enabled by default in `nsh` (`WAZA_MOUSE_HOVER=1` re-enables hover; `WAZA_NO_MOUSE=1` disables mouse capture). With `--plain`, or when input or output is a pipe, waza uses a plain line mode instead.
 
 Each line you type is a task. The model replies with a Python block (only the first block in a reply runs), and waza shows it and runs it in the sandbox: a separate process that may write only in the working directory, the tools directory and temp, with no network. [Security](security.md) has the details; `/sandbox net on` allows the network.
 
@@ -41,8 +41,15 @@ Type `/` to list them with a description.
 | `/py CODE` | runs Python directly in waza's live namespace, respecting the sandbox (0 tokens) |
 | `/vars [NAME]` | lists live variables or inspects one variable's type, shape, and preview (0 tokens) |
 | `/jobs [cancel ID\|all]` | lists or cancels background REPL jobs started with `bg()` (0 tokens) |
-| `@file[:L1-L2]` | attaches workspace files or line ranges directly to your prompt |
-| `/tools` | the made tools, most used first |
+| `@file[:L1-L2]` / `Ctrl+V` / `Alt+V` / drag-drop | attaches workspace files, line ranges, or images directly (paste screenshots with `Ctrl+V`/`Alt+V` or drop image files onto the prompt) |
+| `/tools [show\|test\|rm\|export\|import]` | list, inspect, test, retire, export, or sandbox-import saved tools (0 tokens) |
+| `/plan [TASK\|go\|clear]` | draft a read-only implementation plan before editing; `/plan go` executes it |
+| `/review [BASE\|--staged\|PATH]` | review git changes for P0/P1/P2 bugs and security risks (strips `.env`/keys; 0 tokens on clean tree) |
+| `/commit [-a\|--all] [HINT]` | draft a Conventional Commit message from git diff and commit only after explicit approval |
+| `/init [--force] [WAZA.md\|AGENTS.md]` | inspect the repository and generate concise project instructions |
+| `/memory [add\|global\|search\|rm\|clear]` | persistent project & global memory injected across sessions (also `remember()` / `recall()` in Python) |
+| `/mcp [list\|tools\|add\|rm\|reload]` | connect external stdio MCP servers (`.waza/mcp.json`) and call them via `mcp_call(server, tool, args)` |
+| `/worktree [list\|new\|switch\|rm]` | isolate work in a dedicated git worktree & branch with sandbox auto-rebound (also `waza --worktree [NAME]`) |
 | `/usage` | tokens this session and all time, how full the context is, and how the number of code blocks per task has changed |
 | `/cost` | estimated USD spend this session and all time, including prompt-cache savings |
 | `/context` | token breakdown across system, skills, messages, code, outputs, and cache |
@@ -129,6 +136,7 @@ With `--json`, stdout carries every event as one JSON line instead (`{"event": "
 |---|---|
 | `-p TASK` | run one task and print the answer |
 | `-r, --resume [ID]` | resume the latest or a specific saved session |
+| `-w, --worktree [NAME]` | work in an isolated git worktree & branch (`.waza/worktrees/NAME`) |
 | `--goal GOAL` | work in rounds until a check shows the goal is met; print the evidence |
 | `--rounds N` | at most N rounds for `--goal` (default 10) |
 | `-m provider/model` | the model, e.g. `anthropic/claude-sonnet-5-5`, `openai/<model>` or `magpie/<id>` |
@@ -152,7 +160,7 @@ Interactive sessions also check for new `waza` releases asynchronously in the ba
 
 ## Project instructions
 
-waza reads `AGENTS.md` (or `CLAUDE.md` when a directory has no `AGENTS.md`) in each directory from the git root down to the working directory, and adds them to the system prompt, outermost first, up to 20,000 characters. Put build commands, conventions and the like there.
+waza reads `WAZA.md` first (falling back to `AGENTS.md`, then `CLAUDE.md`) in each directory from the git root down to the working directory, and adds them to the system prompt, outermost first, up to 20,000 characters. Run `/init` to generate a starter `WAZA.md` for the current repo.
 
 ## The project's Python
 
@@ -168,12 +176,15 @@ waza uses `--home`, then `WAZA_HOME`, then `./.waza` if the current directory ha
   tools/index.json    use counts per tool
   tools/retired/      tools that were retired, with a timestamp in the name
   sessions/           saved session transcripts, metadata, and namespace snapshots for /resume
+  memory.json         persistent project memories (/memory, remember(), recall())
+  mcp.json            project external stdio MCP server definitions (/mcp)
+  worktrees/          isolated git worktrees created by --worktree / /worktree (project .waza/ only)
   log.jsonl           one line per task: turns, code blocks, tools used and made, tokens;
                       and one per /compact between tasks, with its tokens
   history             what you typed in the terminal UI
 ```
 
-In a project's `.waza/`, waza also writes a `.gitignore` so that only the tools are shared: `history`, `log.jsonl`, `sessions/`, `tools/index.json`, `tools/retired/` and `.import/` stay out of git.
+In a project's `.waza/`, waza also writes a `.gitignore` so that only the tools are shared: `history`, `log.jsonl`, `sessions/`, `memory.json`, `worktrees/`, `tools/index.json`, `tools/.index.lock`, `tools/retired/` and `.import/` stay out of git.
 
 ## Watching it get better
 

@@ -142,9 +142,20 @@ class Slash(Completer):
             frag = _at_fragment(text)
             if frag is not None:
                 low = frag.lower()
+                slash_low = f"/{low}"
+                r0, r1, r2 = [], [], []
                 for rel in _workspace_files():
-                    if not low or low in rel.lower():
-                        yield Completion(rel, start_position=-len(frag), display_meta="file")
+                    rl = rel.lower()
+                    if not low or rl.startswith(low):
+                        r0.append(rel)
+                        if len(r0) >= 80:
+                            break
+                    elif len(r0) + len(r1) < 80 and slash_low in rl:
+                        r1.append(rel)
+                    elif len(r0) + len(r1) + len(r2) < 80 and low in rl:
+                        r2.append(rel)
+                for rel in (r0 + r1 + r2)[:80]:
+                    yield Completion(rel, start_position=-len(frag), display_meta="file")
             return
         if " " not in text:
             for cmd, help in COMMANDS.items():
@@ -266,60 +277,6 @@ class Slash(Completer):
             ):
                 if choice.startswith(typed) or typed in choice:
                     yield Completion(choice, start_position=-len(typed), display_meta=meta)
-        elif text.startswith("/copy ") and text.count(" ") == 1:
-            typed = text.split(" ", 1)[1].lower()
-            for choice, meta in (
-                ("answer", "copy the latest answer to clipboard"),
-                ("code", "copy the latest Python code block to clipboard"),
-            ):
-                if choice.startswith(typed):
-                    yield Completion(choice, start_position=-len(typed), display_meta=meta)
-        elif text.startswith("/update ") and text.count(" ") == 1:
-            typed = text.split(" ", 1)[1].lower()
-            for choice, meta in (
-                ("check", "check latest release without installing"),
-                ("now", "check and upgrade immediately"),
-            ):
-                if choice.startswith(typed):
-                    yield Completion(choice, start_position=-len(typed), display_meta=meta)
-        elif text.startswith("/share ") and text.count(" ") == 1:
-            typed = text.split(" ", 1)[1].lower()
-            for choice, meta in (
-                ("answer", "copy shareable Q&A Markdown card to clipboard"),
-                ("html", "export standalone dark/light HTML report"),
-                ("gist", "publish secret GitHub Gist and copy URL"),
-            ):
-                if choice.startswith(typed):
-                    yield Completion(choice, start_position=-len(typed), display_meta=meta)
-        elif text.startswith(("/pin ", "/pins ")) and text.count(" ") == 1:
-            typed = text.split(" ", 1)[1].lower()
-            for choice, meta in (("list", "list pinned notes"), ("clear", "drop all pins"), ("rm", "remove pin by number")):
-                if choice.startswith(typed):
-                    yield Completion(choice, start_position=-len(typed), display_meta=meta)
-        elif text.startswith("/test ") and text.count(" ") == 1:
-            typed = text.split(" ", 1)[1].lower()
-            if "--fix".startswith(typed):
-                yield Completion("--fix", start_position=-len(typed), display_meta="fix test failures automatically")
-        elif text.startswith("/rewind ") and text.count(" ") == 1:
-            typed = text.split(" ", 1)[1].lower()
-            if "--files".startswith(typed):
-                yield Completion("--files", start_position=-len(typed), display_meta="also restore tracked git files")
-        elif text.startswith("/jobs ") and text.count(" ") == 1:
-            typed = text.split(" ", 1)[1].lower()
-            if "cancel all".startswith(typed):
-                yield Completion("cancel all", start_position=-len(typed), display_meta="cancel all background jobs")
-        elif text.startswith("/diff ") and text.count(" ") == 1:
-            typed = text.split(" ", 1)[1].lower()
-            for choice, meta in (
-                ("--stat", "compact git diff summary"),
-                ("--cached", "staged changes"),
-            ):
-                if choice.startswith(typed):
-                    yield Completion(choice, start_position=-len(typed), display_meta=meta)
-        elif text.startswith("/goal ") and text.count(" ") == 1:
-            typed = text.split(" ", 1)[1].lower()
-            if "clear".startswith(typed):
-                yield Completion("clear", start_position=-len(typed), display_meta="clear the active goal")
         elif text.startswith(("/vars ", "/var ")) and text.count(" ") == 1:
             from .cli import _parse_inventory_vars
 
@@ -329,6 +286,64 @@ class Slash(Completer):
                 for var, desc in _parse_inventory_vars(agent.session.inventory()):
                     if typed in var.lower():
                         yield Completion(var, start_position=-len(typed), display_meta=desc[:48])
+        elif text.count(" ") == 1:
+            base, typed = text.split(" ", 1)
+            tlow = typed.lower()
+            for choice, meta in _STATIC_SUBCOMMANDS.get(base.lower(), ()):
+                if choice.lower().startswith(tlow):
+                    yield Completion(choice, start_position=-len(typed), display_meta=meta)
+
+
+_STATIC_SUBCOMMANDS: dict[str, tuple[tuple[str, str], ...]] = {
+    "/tools": (
+        ("show", "print a saved tool's source"),
+        ("test", "run saved tool test suites (0 tokens)"),
+        ("rm", "retire a saved tool"),
+        ("export", "export a tool as a portable .py file"),
+        ("import", "verify in sandbox and import a .py tool"),
+    ),
+    "/plan": (("go", "execute the active approved plan"), ("clear", "clear the active plan")),
+    "/review": (("--staged", "review staged changes only"), ("HEAD~1", "review the latest commit")),
+    "/commit": (("-a", "include modified tracked files in draft and commit"), ("--all", "include modified tracked files in draft and commit")),
+    "/init": (("--force", "overwrite existing WAZA.md"), ("WAZA.md", "generate WAZA.md instructions"), ("AGENTS.md", "generate AGENTS.md instructions")),
+    "/memory": (
+        ("list", "list project and global memories"),
+        ("add", "save a project memory across sessions"),
+        ("global", "save a global memory across all projects"),
+        ("search", "search saved memories"),
+        ("rm", "remove a memory by ID (p1 / g1)"),
+        ("clear", "clear memories (project, global, or all)"),
+    ),
+    "/mcp": (
+        ("list", "list configured external MCP servers"),
+        ("tools", "inspect tools exposed by MCP servers"),
+        ("add", "register an external stdio MCP server"),
+        ("rm", "remove an external MCP server"),
+        ("reload", "reload configured MCP servers"),
+    ),
+    "/worktree": (
+        ("list", "list active git worktrees"),
+        ("new", "create and switch to an isolated git worktree"),
+        ("switch", "switch to a worktree or main"),
+        ("rm", "remove an inactive git worktree"),
+    ),
+    "/copy": (("answer", "copy the latest answer to clipboard"), ("code", "copy the latest Python code block to clipboard")),
+    "/update": (("check", "check latest release without installing"), ("now", "check and upgrade immediately")),
+    "/share": (
+        ("answer", "copy shareable Q&A Markdown card to clipboard"),
+        ("html", "export standalone dark/light HTML report"),
+        ("gist", "publish secret GitHub Gist and copy URL"),
+    ),
+    "/pin": (("list", "list pinned notes"), ("clear", "drop all pins"), ("rm", "remove pin by number")),
+    "/test": (("--fix", "fix test failures automatically"),),
+    "/rewind": (("--files", "also restore tracked git files"),),
+    "/jobs": (("cancel all", "cancel all background jobs"),),
+    "/diff": (("--stat", "compact git diff summary"), ("--cached", "staged changes")),
+    "/goal": (("clear", "clear the active goal"),),
+}
+_STATIC_SUBCOMMANDS["/mem"] = _STATIC_SUBCOMMANDS["/memory"]
+_STATIC_SUBCOMMANDS["/wt"] = _STATIC_SUBCOMMANDS["/worktree"]
+_STATIC_SUBCOMMANDS["/pins"] = _STATIC_SUBCOMMANDS["/pin"]
 
 
 class History(FileHistory):
@@ -390,6 +405,7 @@ class Tui:
         self._predict_seq: int = 0
         self._predict_timer: threading.Timer | None = None
         self.predictor: Any = models.predict_next
+        self._staged_images: list[dict[str, Any]] = []
         self._saved_vdiscard: Any = None
         try:
             home.mkdir(parents=True, exist_ok=True)
@@ -443,7 +459,6 @@ class Tui:
         self.spinner = None
         self._stream_live = None
         self._stream_text: Text | None = None
-        self._stream_grid: Table | None = None
         self.permission = "ask"  # ask | auto | bypass
         self.fold = True  # always fold Python code blocks by default; /code expand changes default, Ctrl-O expands on demand
         self.code_blocks: list[str] = []
@@ -474,11 +489,13 @@ class Tui:
 
                 run_in_terminal(lambda: copy_cmd(self.agent, self, "answer"))
 
-        @kb.add("s-tab", eager=True)
-        def _(event):
-            self._confirm_prev_perm = self.permission
-            self.cycle_permission()
-            event.app.exit(result="__cycle__")
+        for seq in (("s-tab",), ("escape", "[", "9", ";", "2", "u")):
+
+            @kb.add(*seq, eager=True)
+            def _(event):
+                self._confirm_prev_perm = self.permission
+                self.cycle_permission()
+                event.app.exit(result="__cycle__")
 
         return kb
 
@@ -542,6 +559,13 @@ class Tui:
                 self._predict_timer = None
                 self._predict_seq += 1
 
+    def take_staged_images(self) -> list[dict[str, Any]]:
+        if not self._staged_images:
+            return []
+        out = list(self._staged_images)
+        self._staged_images.clear()
+        return out
+
     def clear_prediction(self):
         with self._predict_lock:
             if self._predict_timer is not None:
@@ -586,7 +610,6 @@ class Tui:
                     self._prediction = suggestion
                     changed = True
             if changed:
-                self.prompt.default_buffer.auto_suggest = self._auto_suggest
                 self._refresh_prompt_ui()
 
         # Debounce real network predictions by 1.2s so fast follow-up typing never contends with TLS/Pydantic GIL!
@@ -601,6 +624,49 @@ class Tui:
         else:
             threading.Thread(target=worker, daemon=True).start()
 
+    def replay_messages(self, messages, *, header: str = "", warn: str = ""):
+        """Replay a resumed/imported conversation into the classic terminal UI."""
+        from .rpc import timeline_entries_from_messages
+
+        self._stop()
+        entries, blocks = timeline_entries_from_messages(messages, fold=self.fold)
+        self.code_blocks = blocks
+        self._expanded = set()
+        self._last_code = blocks[-1] if blocks else ""
+        t = self.theme
+        if header:
+            self.say(header)
+        if warn:
+            self.warn(warn)
+        for e in entries:
+            kind = e.get("kind")
+            if kind == "user":
+                self.console.print()
+                self.console.print(Text.assemble(("▎ ", f"bold {t.accent}"), (e["text"], "bold")))
+            elif kind == "action":
+                if e.get("prose"):
+                    self.console.print(Markdown(e["prose"], style=t.dim, code_theme=t.syntax))
+                if self.fold:
+                    self._folded_code(e["id"], e["code"])
+                else:
+                    self.show_code(e["id"], e["code"])
+            elif kind == "output":
+                lines = e["text"].splitlines() or [""]
+                shown, more = lines[:20], len(lines) - 20
+                body = "\n".join(("  ⎿ " if i == 0 else "    ") + line for i, line in enumerate(shown))
+                if more > 0:
+                    body += f"\n    … {more} more lines"
+                self.console.print(Text(body, style=t.dim))
+            elif kind == "answer":
+                self.console.print()
+                answer = Table.grid(padding=(0, 1), expand=True)
+                answer.add_column(width=1, style=t.accent)
+                answer.add_column(ratio=1)
+                answer.add_row("●", Markdown(e["text"], code_theme=t.syntax))
+                self.console.print(answer)
+            elif kind == "dim":
+                self.dim(e["text"])
+
     def sync_code_blocks(self, messages):
         """Rebuild tracked Python code blocks from conversation messages (for /resume or /model switch)."""
         from .compact import text_of
@@ -611,12 +677,10 @@ class Tui:
         for m in messages or ():
             if m.get("role") != "assistant":
                 continue
-            txt = text_of(m.get("content", ""))
-            for block in BLOCK.findall(txt):
-                src = block.strip("\n")
-                if src:
-                    self.code_blocks.append(src)
-                    self._last_code = src
+            src = extract(text_of(m.get("content", "")))
+            if src:
+                self.code_blocks.append(src)
+                self._last_code = src
 
     @property
     def always(self):
@@ -707,20 +771,22 @@ class Tui:
         def _(event):
             event.current_buffer.cancel_completion()
 
-        @kb.add("s-tab", filter=~has_completions)
-        def _(event):
-            prev = self.permission
-            self.cycle_permission()
-            if self.agent is not None:
-                from .cli import sync_permission
+        for seq in (("s-tab",), ("escape", "[", "9", ";", "2", "u")):
 
-                def _sync():
-                    if not sync_permission(self.agent, self):
-                        self.permission = prev
+            @kb.add(*seq, filter=~has_completions)
+            def _(event):
+                prev = self.permission
+                self.cycle_permission()
+                if self.agent is not None:
+                    from .cli import sync_permission
 
-                run_in_terminal(_sync)
-            else:
-                event.app.invalidate()
+                    def _sync():
+                        if not sync_permission(self.agent, self):
+                            self.permission = prev
+
+                    run_in_terminal(_sync)
+                else:
+                    event.app.invalidate()
 
         @kb.add("c-y", eager=True)
         def _(event):
@@ -728,6 +794,24 @@ class Tui:
                 from .cli import copy_cmd
 
                 run_in_terminal(lambda: copy_cmd(self.agent, self, "answer"))
+
+        @kb.add("c-v", eager=True)
+        def _(event):
+            from .cli import _MAX_ATTACH_IMAGES, _read_clipboard_paste
+
+            kind, val, _ = _read_clipboard_paste()
+            if kind == "image" and isinstance(val, dict):
+                if len(self._staged_images) < _MAX_ATTACH_IMAGES:
+                    idx = len(self._staged_images) + 1
+                    blk = {**val, "_label": f"Image #{idx}"}
+                    self._staged_images.append(blk)
+                    kb_sz = max(1, int(blk.get("_bytes") or 0) // 1024)
+                    run_in_terminal(lambda: self.dim(f"attached Image #{idx} ({kb_sz} KB); send with your next prompt"))
+                else:
+                    run_in_terminal(lambda: self.warn(f"max {_MAX_ATTACH_IMAGES} images per prompt"))
+                event.app.invalidate()
+            elif kind == "text" and isinstance(val, str) and val:
+                event.current_buffer.insert_text(val)
 
         for seq in _CTRL_O_SEQS:
 
@@ -945,15 +1029,14 @@ class Tui:
             state = ("  not connected", t.warn) if waiting else (f"  effort {effort}" if effort else "", t.faint)
             rows.add_row("model", Text.assemble((agent.model.name, "bold"), state))
         rows.add_row("tools", f"{len(agent.session.made)} made · {tilde(agent.session.home)}")
-        if agent.policy:
-            net = "network allowed" if agent.policy.network else "no network"
-            dirs = ", ".join(tilde(p) for p in agent.policy.write) or "temp only"
-            rows.add_row(
-                "code",
-                Text.assemble(("sandboxed", t.success), (f" · writes in {dirs} and temp · {net}", t.dim)),
-            )
+        from .cli import sandbox_description
+
+        _, sb_desc, sb_active = sandbox_description(agent, self.permission)
+        if sb_active:
+            head, sep, tail = sb_desc.partition(" · ")
+            rows.add_row("code", Text.assemble((head, t.success), (f"{sep}{tail}" if sep else "", t.dim)))
         else:
-            rows.add_row("code", Text("not sandboxed: runs in waza's own process, with your permissions", style=t.warn))
+            rows.add_row("code", Text(sb_desc, style=t.warn))
         if self._update_latest:
             via = f" ({self._update_command})" if self._update_command else ""
             rows.add_row(
@@ -993,7 +1076,8 @@ class Tui:
             text = self.prompt.prompt([("class:prompt", "› ")])
         finally:
             self._restore_vdiscard()
-        if text.strip():
+        stripped = text.strip()
+        if stripped and stripped.lower() not in ("/exit", "/quit"):
             self.echo(masked(text))
         return text
 
@@ -1019,6 +1103,7 @@ class Tui:
         self._last_code = ""
         self.code_blocks = []
         self._expanded = set()
+        self._staged_images.clear()
         self.clear_prediction()
         self.console.clear()
         if self.console.is_terminal:
@@ -1037,6 +1122,7 @@ class Tui:
             form, _, desc = text.partition("  ") if text.startswith(cmd) else (cmd, "", text)
             args = form[len(cmd) :].strip()
             table.add_row(Text.assemble((cmd, t.accent), (f" {args}" if args else "", t.faint)), desc)
+        table.add_row(Text.assemble(("!<cmd>", t.accent)), "run a shell command locally (0 tokens)")
         self.console.print(table)
 
     # --- output ---
@@ -1109,12 +1195,12 @@ class Tui:
         grid.add_column(width=1, style=t.accent)
         grid.add_column(ratio=1)
         grid.add_row("●", self._stream_text)
-        self._stream_grid = grid
         self._stream_live = Live(
             grid,
             console=self.console,
             refresh_per_second=20,
             transient=True,
+            vertical_overflow="crop",
             redirect_stdout=False,
             redirect_stderr=False,
         )
@@ -1125,7 +1211,6 @@ class Tui:
             self._stream_live.stop()
             self._stream_live = None
         self._stream_text = None
-        self._stream_grid = None
 
     def event(self, kind, data):
         t = self.theme
@@ -1268,11 +1353,11 @@ class Tui:
         except (EOFError, KeyboardInterrupt):
             return None
 
-    def line(self, prompt):
+    def line(self, prompt, *, default: str = ""):
         self._stop()
         self._stop_esc_watcher()
         try:
-            return self.ask.prompt([("class:ask", prompt)])
+            return self.ask.prompt([("class:ask", prompt)], default=default)
         except (EOFError, KeyboardInterrupt):
             return None
 
@@ -1333,7 +1418,6 @@ class Tui:
         saved = None
         pipes: tuple[int, int] | None = None
         try:
-            import os
             import select
             import signal
             import termios
@@ -1382,8 +1466,6 @@ class Tui:
                 except Exception:
                     pass
             if pipes is not None:
-                import os
-
                 for pfd in pipes:
                     try:
                         os.close(pfd)
@@ -1396,7 +1478,6 @@ class Tui:
         self._esc_stop = None
         if st is None:
             return
-        import os
         import termios
 
         r_pipe, w_pipe, th, saved = st

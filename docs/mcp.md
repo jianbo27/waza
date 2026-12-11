@@ -44,3 +44,24 @@ Each `tools/call` counts as one task for the use counts in `index.json`. A tool 
 ## Output
 
 Code in the namespace cannot corrupt the protocol stream. The server keeps its own copies of stdin and stdout for protocol messages, gives code `/dev/null` as stdin, and points file descriptor 1 at stderr. Inside a call, printed output is captured and returned as the result; in the sandbox that includes output from `os.system` and child processes.
+
+## Connecting external MCP servers
+
+waza can also act as a stdio MCP client so code blocks can call external MCP tools directly from Python.
+
+Configure servers in `<home>/mcp.json` (project) or `~/.config/waza/mcp.json` (global), or manage them in the TUI:
+
+```text
+/mcp add github npx -y @modelcontextprotocol/server-github
+/mcp list
+/mcp tools github
+/mcp rm github
+/mcp reload
+```
+
+In Python blocks, the model calls:
+
+- `mcp_tools(server="")` to inspect configured servers and their tool schemas.
+- `mcp_call(server, tool, args=None, timeout=60.0)` to invoke a tool on an external server.
+
+External MCP servers start lazily as host-side subprocesses (with a cleaned environment plus any explicit `env` from `mcp.json`), outside the local OS sandbox. `.waza/mcp.json` is write-protected inside the sandbox.

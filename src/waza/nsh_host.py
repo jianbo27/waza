@@ -35,7 +35,14 @@ def _cache_binary():
 
 
 def _compat_marker(host: Path, suffix: str) -> Path:
-    return host.parent / f".{host.name}.{suffix}"
+    import hashlib
+
+    try:
+        key = str(host.resolve())
+    except OSError:
+        key = str(host)
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    return Path.home() / ".cache" / "waza" / "nsh" / "compat" / f"{digest}.{suffix}"
 
 
 def _host_sig(host: Path) -> str:
@@ -49,7 +56,7 @@ def _host_sig(host: Path) -> str:
 def _check_compatible(host: Path, force: bool = False) -> bool:
     """Verify `nsh-tui-host` can actually execute on this OS/glibc before handing over the terminal.
 
-    Caches pass/fail beside the binary so incompatible Linux hosts (e.g. glibc < 2.39) fall back in 0ms
+    Caches pass/fail under ~/.cache/waza/nsh/compat/ so incompatible Linux hosts (e.g. glibc < 2.39) fall back in 0ms
     with zero repeated stderr spam. Explicit `--tui nsh` (force=True) always re-checks and prints why.
     """
     sig = _host_sig(host)
@@ -83,6 +90,7 @@ def _check_compatible(host: Path, force: bool = False) -> bool:
         return False
     if probe.returncode == 0:
         try:
+            ok_mark.parent.mkdir(parents=True, exist_ok=True)
             ok_mark.write_text(sig + "\n", encoding="utf-8")
             bad_mark.unlink(missing_ok=True)
         except OSError:
@@ -91,6 +99,7 @@ def _check_compatible(host: Path, force: bool = False) -> bool:
     raw_err = (probe.stderr or probe.stdout or "").strip()
     err = (raw_err.splitlines()[0] if raw_err else f"exit {probe.returncode}")[:180]
     try:
+        bad_mark.parent.mkdir(parents=True, exist_ok=True)
         bad_mark.write_text(f"{sig}\n{err}\n", encoding="utf-8")
         ok_mark.unlink(missing_ok=True)
     except OSError:
@@ -229,6 +238,18 @@ def run_nsh_tui(agent, classic_ui, home=None, auto_download=True, on_start=None,
     # Never pass API keys/secrets into nsh-tui-host's initial env (readable via macOS sysctl KERN_PROCARGS2).
     env = {k: v for k, v in os.environ.items() if not SECRET.search(k)}
     env["WAZA_TUI_WS"] = srv.url
+    try:
+        import json as _json
+        from . import updater as _updater
+
+        cached_upd = _updater.cached_update()
+        if cached_upd:
+            rpc_ui._update_latest = str(cached_upd.get("latest") or "")
+            rpc_ui._update_command = str(cached_upd.get("command") or "")
+            rpc_ui._update_notes = str(cached_upd.get("notes") or "")
+        env["WAZA_TUI_INIT"] = _json.dumps(rpc_ui._status_payload(), separators=(",", ":"), ensure_ascii=False)
+    except Exception:
+        pass
     cmd = [str(host), "--bundle", str(bundle)]
     # Mouse capture is on by default so Copy buttons, foldable code blocks, wheel scroll, and drag-select work.
     # Users who prefer raw terminal mouse handling can set WAZA_NO_MOUSE=1 (or WAZA_MOUSE=0).
@@ -292,11 +313,6 @@ def run_nsh_tui(agent, classic_ui, home=None, auto_download=True, on_start=None,
     watcher = threading.Thread(target=_watch, daemon=True)
     watcher.start()
 
-    # Pre-warm lazy SDK imports (anthropic/openai) concurrently while nsh-tui-host paints frame 1.
-    warm = getattr(agent.model, "warm", None)
-    if callable(warm):
-        threading.Thread(target=warm, name="waza-sdk-warm", daemon=True).start()
-
     connected = False
     fail_why: str | None = None
     global ACTIVE
@@ -340,13 +356,11 @@ def run_nsh_tui(agent, classic_ui, home=None, auto_download=True, on_start=None,
                     pass
         watcher.join(timeout=1.0)
         stderr_thread.join(timeout=0.5)
-        # Restore terminal state if nsh-tui-host crashed, failed to connect, or had to be killed.
-        needs_restore = proc.returncode not in (0, None) or not connected
+        # Restore terminal state if nsh-tui-host crashed, failed to connect, timed out, or had to be killed.
+        needs_restore = proc.returncode != 0 or not connected
         if needs_restore:
             if saved_termios is not None and tty_fd is not None:
                 try:
-                    import termios
-
                     termios.tcsetattr(tty_fd, termios.TCSANOW, saved_termios)
                 except Exception:
                     pass

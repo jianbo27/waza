@@ -1,6 +1,6 @@
 # Tools
 
-Two kinds of tools sit in the namespace. Host tools come from whoever runs waza: the CLI provides `sh`, `read`, `read_many`, `edit`, `edit_many`, `grep`, `find_files`, and `swarm`, described below, and an embedding program passes its own (see [embedding](embedding.md)). Made tools are functions the model wrote, tested and kept; the system prompt marks them `[made]`.
+Two kinds of tools sit in the namespace. Built-in/host tools come from whoever runs waza: the CLI provides `sh`, `read`, `read_many`, `edit`, `edit_many`, `grep`, `find_files`, `swarm`, `remember`, `recall`, `mcp_tools`, and `mcp_call`, described below, and an embedding program passes its own (see [embedding](embedding.md)). Made tools are functions the model wrote, tested and kept; the system prompt marks them `[made]`.
 
 ## The CLI's host tools
 
@@ -8,11 +8,23 @@ Two kinds of tools sit in the namespace. Host tools come from whoever runs waza:
 
 `read(path, start=1, lines=400)` returns lines of a text file with their numbers, and says how to read on when there are more.
 
+`read_many(paths, max_lines=200)` reads several files in one call, returning each file's numbered contents with headings.
+
 `edit(path, old, new, count=1)` replaces `old` with `new` in a file. It raises an error, and changes nothing, when `old` isn't in the file or occurs a different number of times than `count`; `count=0` replaces every occurrence. A plain `str.replace` that finds nothing changes nothing without a word, which is how an edit gets lost.
 
-`sh`, `read` and `edit` run inside the sandbox.
+`edit_many(edits)` applies a sequence of `(path, old, new[, count])` edits atomically per file (and skips nothing silently).
+
+`grep(pattern, path=".", glob="*", max_matches=100)` searches text files with regex and returns `path:line: text` matches.
+
+`find_files(pattern="*", path=".", max_results=200)` lists matching files under `path` while skipping `.git` and dependency caches.
+
+`sh`, `read`, `read_many`, `edit`, `edit_many`, `grep` and `find_files` run inside the sandbox.
 
 `swarm(tasks, timeout=900)` runs each task string as its own `waza -p` sub-agent and returns their answers in order. Up to eight run at once. Each starts with an empty namespace and sees only its own string, so each string must say everything the sub-agent needs. Sub-agents use the same model and home, so they load the made tools and can make new ones, and each adds a row to `log.jsonl`. They run with `-y --no-learn` in a sandbox with the same settings, and can't start swarms of their own. `swarm` needs a model given as `provider/model`, so it doesn't work with a model passed as a Python function. `/swarm TASK` asks the model to split a task this way.
+
+`remember(note, scope="project")` and `recall(query="")` save and search persistent cross-session memories (see `/memory`). When sandboxed, `remember` and `recall` stay scoped to project memory; use `/memory global` in the TUI for global preferences.
+
+`mcp_tools(server="")` and `mcp_call(server, tool, args=None, timeout=60.0)` inspect and call external stdio MCP servers configured via `/mcp` or `mcp.json` (see [MCP](mcp.md#connecting-external-mcp-servers)).
 
 ## Making a tool
 
@@ -67,8 +79,12 @@ You can edit it by hand. Keep the layout: the function, two blank lines, then `d
 waza tools               # every tool, most useful first, with use counts
 waza tools show NAME     # print the file
 waza tools test          # run every tool's test in a fresh namespace; exit 1 if any fail
-waza tools rm NAME       # retire a tool
+waza tools rm NAME               # retire a tool
+waza tools export NAME [PATH]    # export a tool as a portable .py file
+waza tools import PATH           # verify inside the sandbox via make_tool and install
 ```
+
+Inside an interactive session, `/tools [show NAME | test [NAME] | rm NAME | export NAME [PATH] | import PATH]` exposes the same operations at 0 tokens.
 
 `waza tools test` provides the built-in host tools (`sh`, `read`, `read_many`, `edit`, `edit_many`, `grep`, `find_files`) and runs in the sandbox unless you pass `--no-sandbox`. Tools that depend on `swarm` or on an embedding program's host tools fail there; test them from that program with `Toolbox.check`.
 
@@ -109,7 +125,7 @@ waza                      # tools made now go to .waza/tools/
 git add .waza/tools
 ```
 
-waza writes `.waza/.gitignore` so that `index.json` (use counts), `retired/`, `sessions/`, `.import/`, `log.jsonl` and `history` stay per person. Remove `tools/index.json` from it if you want shared ranking.
+waza writes `.waza/.gitignore` so that `index.json` (use counts), `.index.lock`, `retired/`, `sessions/`, `memory.json`, `worktrees/`, `.import/`, `log.jsonl` and `history` stay per person. Remove `tools/index.json` from it if you want shared ranking.
 
 Everyone who runs waza in the repository runs these tools, in the sandbox unless they turn it off. Review them like any other code you commit.
 

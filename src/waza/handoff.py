@@ -15,6 +15,7 @@ import sys
 import tempfile
 
 SECRET = re.compile(r"KEY|TOKEN|SECRET|PASSW|CREDENTIAL|AUTH|COOKIE", re.I)  # environment variables left out
+_NON_SECRET_ENV = frozenset({"SSH_AUTH_SOCK"})
 
 FD = "WAZA_KEYS_FD"  # inherited file descriptor carrying the credentials payload
 
@@ -24,7 +25,7 @@ def needed():
 
 
 def credentials(environ):
-    return {k: v for k, v in environ.items() if SECRET.search(k)}
+    return {k: v for k, v in environ.items() if k not in _NON_SECRET_ENV and SECRET.search(k)}
 
 
 def hand_over(environ):

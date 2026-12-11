@@ -21,7 +21,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__, models, themes
-from .agent import BLOCK, extract
+from .agent import BLOCK, GOAL_CLEARED_ACK, SYNTHETIC_USER_PREFIXES, extract
 from .cli import (
     COMMANDS,
     PERMISSIONS,
@@ -30,11 +30,10 @@ from .cli import (
     compacted,
     effort_of,
     goal_line,
-    k,
     looks_like_sandbox_net_block,
     masked,
     model_label,
-    sandbox_label,
+    sandbox_description,
     tilde,
 )
 
@@ -52,15 +51,17 @@ def _recv_exact(sock, n):
 
 
 def _ws_handshake(conn, expected_token):
-    """Perform an RFC 6455 server handshake and validate the per-session loopback token."""
+    """Perform an RFC 6455 server handshake and validate the per-session loopback token without over-reading pipelined frames."""
     raw = bytearray()
-    while not raw.endswith(b"\r\n\r\n"):
-        chunk = conn.recv(1)
-        if not chunk:
+    while b"\r\n\r\n" not in raw:
+        peek = conn.recv(4096, socket.MSG_PEEK)
+        if not peek:
             return False
-        raw.extend(chunk)
-        if len(raw) > 16384:
+        end_idx = peek.find(b"\r\n\r\n")
+        take = (end_idx + 4) if end_idx != -1 else len(peek)
+        if len(raw) + take > 16384:
             return False
+        raw.extend(_recv_exact(conn, take))
     head = raw.split(b"\r\n\r\n", 1)[0].decode("latin1")
     lines = head.split("\r\n")
     if not lines:
@@ -339,6 +340,81 @@ def _append_history(path: Path | None, text: str) -> None:
         pass
 
 
+_REPLAY_SKIP_PREFIXES = tuple(
+    p for p in SYNTHETIC_USER_PREFIXES if not p.startswith(("Output:", "[waza: ", "[The conversation was compacted"))
+)
+
+
+def timeline_entries_from_messages(messages, *, fold: bool = True):
+    """Convert saved conversation messages into replayable timeline items and extracted code blocks."""
+    from .compact import text_of
+
+    entries: list[dict[str, Any]] = []
+    code_blocks: list[str] = []
+    for m in messages or ():
+        role = m.get("role")
+        raw = text_of(m.get("content", ""))
+        txt = raw.strip()
+        if not txt:
+            continue
+        if role == "user":
+            if raw.startswith("Output:\n"):
+                body = raw[len("Output:\n") :].rstrip("\n")
+                if body.strip():
+                    entries.append({"kind": "output", "text": body})
+            elif txt == "Output:":
+                continue
+            elif txt.startswith("Output: ") and "moved to transcript[" in txt:
+                entries.append({"kind": "dim", "text": txt})
+            elif txt.startswith(_REPLAY_SKIP_PREFIXES):
+                continue
+            elif txt.startswith(("[The conversation was compacted", "[waza: ")):
+                # Synthetic notices may have a real user prompt merged after `\n\n`; split so user turns stay visible on /resume.
+                if txt.startswith("[The conversation was compacted"):
+                    marker = "the conversation continues."
+                    pos = txt.find(marker)
+                    if pos != -1:
+                        after = txt[pos + len(marker) :].strip()
+                        if after:
+                            entries.append({"kind": "dim", "text": txt[: pos + len(marker)].strip()})
+                            entries.append({"kind": "user", "text": after})
+                            continue
+                if "\n\n" in txt:
+                    blocks = txt.split("\n\n")
+                    syn_end = 0
+                    while syn_end < len(blocks) and blocks[syn_end].lstrip().startswith(("[waza: ", "[The conversation was compacted")):
+                        syn_end += 1
+                    if 0 < syn_end < len(blocks):
+                        entries.append({"kind": "dim", "text": "\n\n".join(blocks[:syn_end]).strip()})
+                        entries.append({"kind": "user", "text": "\n\n".join(blocks[syn_end:]).strip()})
+                        continue
+                entries.append({"kind": "dim", "text": txt})
+            else:
+                entries.append({"kind": "user", "text": txt})
+        elif role == "assistant":
+            if txt in (GOAL_CLEARED_ACK, "Paused."):
+                continue
+            src = extract(txt)
+            if src:
+                prose = BLOCK.sub("", txt).strip()
+                code_blocks.append(src)
+                idx = len(code_blocks)
+                entries.append(
+                    {
+                        "kind": "action",
+                        "id": idx,
+                        "prose": prose,
+                        "code": src,
+                        "preview": code_preview(src, 72),
+                        "lines": len(src.splitlines()) or 1,
+                        "folded": fold,
+                    }
+                )
+            else:
+                entries.append({"kind": "answer", "text": txt})
+    return entries, code_blocks
+
+
 class RpcUi:
     """Ui adapter driving the longbridge/nsh TUI frontend over LoopbackWsServer."""
 
@@ -358,9 +434,12 @@ class RpcUi:
         self._predict_timer: threading.Timer | None = None
         self.predictor: Any = models.predict_next
         self._stream_lock = threading.Lock()
+        self._stream_send_lock = threading.Lock()
         self._stream_cv = threading.Condition(self._stream_lock)
         self._stream_pending: list[str] = []
         self._stream_deadline = 0.0
+        self._stream_chars = 0
+        self._stream_last_sent = 0.0
         self._stream_worker: threading.Thread | None = None
         self._stream_closed = False
         self._stream_started = False
@@ -372,6 +451,11 @@ class RpcUi:
         self._pending_confirm_id: str | None = None
         self._perm_lock = threading.Lock()
         self._status_lock = threading.Lock()
+        self._busy_lock = threading.Lock()
+        self._blocks_lock = threading.Lock()
+        self._images_lock = threading.Lock()
+        self._staged_images: list[tuple[int, dict[str, Any]]] = []
+        self._image_seq = 0
         self._req_counter = 0
         self._last_status: dict[str, Any] | None = None
         self._last_files: list[str] | None = None
@@ -380,20 +464,23 @@ class RpcUi:
         self._update_notes: str = ""
         self._disconnected = False
         self._busy = False
+        self._busy_depth = 0
         self._net_hint_shown = False
         self._main_tid = threading.main_thread().ident
 
     @property
     def always(self):
-        return self.permission in ("auto", "bypass")
+        with self._perm_lock:
+            return self.permission in ("auto", "bypass")
 
     @always.setter
     def always(self, value):
-        if value:
-            if self.permission == "ask":
-                self.permission = "auto"
-        else:
-            self.permission = "ask"
+        with self._perm_lock:
+            if value:
+                if self.permission == "ask":
+                    self.permission = "auto"
+            else:
+                self.permission = "ask"
 
     def attach(self, agent):
         self.agent = agent
@@ -406,48 +493,28 @@ class RpcUi:
                 "updateCommand": self._update_command,
                 "updateNotes": self._update_notes,
             }
-        t = a.total
-        tok_in, tok_c = t.get("in", 0), t.get("cached", 0)
-        cache_pct = min(100, int(round(100 * tok_c / tok_in))) if tok_in and tok_c else 0
-        pol = a.policy
-        if pol is not None:
-            if getattr(pol, "is_remote", False):
-                cname = "E2B" if pol.provider == "e2b" else "Daytona"
-                sid = getattr(a.session, "sandbox_id", "")
-                tmpl = f" · {pol.template}" if pol.template else ""
-                sb_desc = f"{cname} cloud sandbox{tmpl}" + (f" · {sid[:12]}" if sid else "")
-            else:
-                net = "network allowed" if pol.network else "no network"
-                dirs = ", ".join(tilde(p) for p in pol.write) or "temp only"
-                sb_desc = f"sandboxed · writes in {dirs} and temp · {net}"
-        else:
-            sb_desc = "not sandboxed (full host permissions)"
         try:
             skills_list = list(getattr(a, "active_skills", {}).keys())
         except RuntimeError:
             skills_list = []
+        with self._perm_lock:
+            perm = self.permission
+        sb_label, sb_desc, sb_active = sandbox_description(a, perm)
         return {
             "version": __version__,
             "model": model_label(a.model),
             "effort": effort_of(a.model) or "",
-            "used": a.used,
-            "budget": a.budget,
             "ctxPct": min(100, int(round(100 * a.used / a.budget))) if a.budget > 0 else 0,
             "tools": len(a.session.made),
             "toolsHome": tilde(a.session.home),
-            "in": k(tok_in),
-            "cached": k(tok_c) if tok_c else "",
-            "cachePct": cache_pct,
-            "out": k(t.get("out", 0)),
-            "sandbox": sandbox_label(a),
+            "sandbox": sb_label,
             "sandboxDesc": sb_desc,
-            "sandboxed": pol is not None,
-            "permission": self.permission,
-            "fold": self.fold,
-            "theme": self.theme.name,
+            "sandboxed": sb_active,
+            "permission": perm,
             "themeLabel": self.theme.label,
             "palette": self.theme.hex_palette(),
             "skills": skills_list,
+            "goalActive": bool(a.goal is not None and not getattr(a.goal, "met", False)),
             "cwd": tilde(Path.cwd()),
             "updateLatest": self._update_latest,
             "updateCommand": self._update_command,
@@ -468,11 +535,13 @@ class RpcUi:
         latest = str(info.get("latest") or "") if isinstance(info, dict) else ""
         cmd = str(info.get("command_display") or "") if isinstance(info, dict) and latest else ""
         notes = str(info.get("notes") or "") if isinstance(info, dict) and latest else ""
-        changed = (latest, cmd, notes) != (self._update_latest, self._update_command, self._update_notes)
+        with self._status_lock:
+            changed = (latest, cmd, notes) != (self._update_latest, self._update_command, self._update_notes)
+            if changed:
+                self._update_latest = latest
+                self._update_command = cmd
+                self._update_notes = notes
         if changed:
-            self._update_latest = latest
-            self._update_command = cmd
-            self._update_notes = notes
             self.push_status()
         if latest and not silent:
             self.server.send({"type": "toast", "text": f"new release v{latest} ready", "tone": "warn", "ms": 4500})
@@ -490,15 +559,47 @@ class RpcUi:
             self._last_status = payload
             self.server.send({"type": "status", **payload})
 
+    def _drain_queued_inputs(self) -> int:
+        cleared = 0
+        had_eof = False
+        while True:
+            try:
+                queued = self._inputs.get_nowait()
+            except queue.Empty:
+                break
+            if queued is None:
+                had_eof = True
+            else:
+                cleared += 1
+        if had_eof:
+            self._inputs.put(None)
+        return cleared
+
     def handle_client_message(self, msg):
         mtype = msg.get("type")
         if mtype == "submit":
-            self._inputs.put(str(msg.get("text") or ""))
+            text = str(msg.get("text") or "")
+            low = " ".join(text.strip().lower().split())
+            with self._busy_lock:
+                is_busy = self._busy
+            if is_busy and low in ("/goal clear", "/stop", "/cancel"):
+                self._drain_queued_inputs()
+                had_goal = bool(self.agent is not None and self.agent.goal is not None)
+                if self.agent is not None:
+                    self.agent._goal_abort = True
+                if low == "/goal clear" or had_goal:
+                    self._inputs.put("/goal clear")
+                self.server.send({"type": "queue_cleared"})
+                self._interrupt_main()
+                return
+            self._inputs.put(text)
         elif mtype in ("quit", "disconnected"):
             with self._pending_lock:
                 already = self._disconnected
                 self._disconnected = True
                 pending_pairs = list(self._pending.values())
+                self._pending.clear()
+                self._pending_confirm_id = None
             with self._stream_cv:
                 self._stream_closed = True
                 self._stream_deadline = 0.0
@@ -509,7 +610,9 @@ class RpcUi:
             for ev, box in pending_pairs:
                 box.append(None)
                 ev.set()
-            if not already and self._busy:
+            with self._busy_lock:
+                is_busy = self._busy
+            if not already and is_busy:
                 self._interrupt_main()
         elif mtype in ("confirm_res", "pick_res", "line_res"):
             req_id = str(msg.get("reqId") or "")
@@ -526,45 +629,32 @@ class RpcUi:
                 idx = PERMISSIONS.index(prev) if prev in PERMISSIONS else 0
                 nxt = PERMISSIONS[(idx + 1) % len(PERMISSIONS)]
                 self.permission = nxt
-                if self.always:
-                    pair = None
-                    with self._pending_lock:
-                        cid = self._pending_confirm_id
-                        pair = self._pending.pop(cid, None) if cid else None
-                        if pair is not None:
-                            self._pending_confirm_id = None
-                            ev, box = pair
-                            box.append({"decision": "y", "cycled": True, "prev": prev})
-                            ev.set()
+                is_always = self.permission in ("auto", "bypass")
+            if is_always:
+                pair = None
+                with self._pending_lock:
+                    cid = self._pending_confirm_id
+                    pair = self._pending.pop(cid, None) if cid else None
                     if pair is not None:
-                        self.server.send({"type": "confirm_close"})
-                self.push_status()
+                        self._pending_confirm_id = None
+                        ev, box = pair
+                        box.append({"decision": "y", "cycled": True, "prev": prev})
+                        ev.set()
+                if pair is not None:
+                    self.server.send({"type": "confirm_close"})
+            self.push_status()
         elif mtype == "expand_latest_code":
-            if self.code_blocks:
-                self.show_code(len(self.code_blocks))
+            with self._blocks_lock:
+                n_blocks = len(self.code_blocks)
+            if n_blocks:
+                self.show_code(n_blocks)
             else:
                 self.server.send({"type": "toast", "text": "no python code blocks yet", "tone": "dim", "ms": 2200})
         elif mtype == "copy_latest_answer":
-            text = ""
             a = self.agent
-            if a is not None:
-                text = (getattr(a, "last_answer", "") or "").strip()
-                if not text:
-                    from .compact import text_of
-
-                    for m in reversed(getattr(a, "messages", ()) or ()):
-                        if m.get("role") == "assistant":
-                            cand = text_of(m.get("content", "")).strip()
-                            if cand and not extract(cand):
-                                text = cand
-                                break
+            text = ((getattr(a, "last_answer", "") or "") or a._find_last_answer()).strip() if a is not None else ""
             if text:
-                prev_async = getattr(self, "_copy_async", False)
-                self._copy_async = True
-                try:
-                    self.copy(text)
-                finally:
-                    self._copy_async = prev_async
+                self.copy(text, async_=True)
                 self.server.send({"type": "toast", "text": f"✓ copied answer ({len(text)} chars)", "tone": "success", "ms": 1800})
             else:
                 self.server.send({"type": "toast", "text": "no answer to copy yet", "tone": "warn", "ms": 2000})
@@ -575,52 +665,100 @@ class RpcUi:
 
                 threading.Thread(target=_copy_to_clipboard, args=(text,), daemon=True).start()
         elif mtype == "clear_queue":
-            cleared = 0
-            eof = False
-            while True:
-                try:
-                    item = self._inputs.get_nowait()
-                except queue.Empty:
-                    break
-                if item is None:
-                    eof = True
-                else:
-                    cleared += 1
-            if eof:
-                self._inputs.put(None)
+            cleared = self._drain_queued_inputs()
             if cleared:
                 noun = "prompt" if cleared == 1 else "prompts"
                 self.server.send({"type": "toast", "text": f"cleared {cleared} queued {noun}", "tone": "dim", "ms": 2000})
         elif mtype == "enable_net_and_retry":
             self._inputs.put("/sandbox net on")
             self._inputs.put("/retry")
+        elif mtype == "paste_image":
+            def _do_paste():
+                from .cli import _MAX_ATTACH_IMAGES, _read_clipboard_paste
+
+                kind, val, err = _read_clipboard_paste()
+                if kind == "image" and isinstance(val, dict):
+                    with self._images_lock:
+                        if len(self._staged_images) >= _MAX_ATTACH_IMAGES:
+                            self.server.send(
+                                {"type": "toast", "text": f"max {_MAX_ATTACH_IMAGES} images per prompt", "tone": "warn", "ms": 2000}
+                            )
+                            return
+                        self._image_seq += 1
+                        iid = self._image_seq
+                        blk = {**val, "_label": f"Image #{iid}"}
+                        self._staged_images.append((iid, blk))
+                    kb = max(1, int(blk.get("_bytes") or 0) // 1024)
+                    self._push_staged_images()
+                    self.server.send({"type": "toast", "text": f"attached Image #{iid} ({kb} KB)", "tone": "success", "ms": 1800})
+                elif kind == "text" and isinstance(val, str) and val:
+                    self.server.send({"type": "paste_text", "text": val})
+                else:
+                    self.server.send({"type": "toast", "text": err or "clipboard is empty", "tone": "dim", "ms": 2000})
+
+            threading.Thread(target=_do_paste, name="waza-paste-image", daemon=True).start()
+        elif mtype == "remove_staged_image":
+            try:
+                target_id = int(msg.get("id") or 0)
+            except (TypeError, ValueError):
+                target_id = 0
+            with self._images_lock:
+                self._staged_images = [(iid, blk) for iid, blk in self._staged_images if iid != target_id]
+            self._push_staged_images()
+        elif mtype == "clear_staged_images":
+            with self._images_lock:
+                self._staged_images.clear()
+            self._push_staged_images()
         elif mtype == "interrupt":
-            if not self._busy:
+            self._drain_queued_inputs()
+            self.server.send({"type": "queue_cleared"})
+            if self.agent is not None:
+                self.agent._goal_abort = True
+            with self._busy_lock:
+                is_busy = self._busy
+            if not is_busy:
                 return
             self._interrupt_main()
 
     def set_busy(self, flag: bool):
-        self._busy = bool(flag)
-        if self._busy:
+        with self._busy_lock:
+            if flag:
+                self._busy_depth += 1
+            else:
+                self._busy_depth = max(0, self._busy_depth - 1)
+            now_busy = self._busy_depth > 0
+            changed = now_busy != self._busy
+            self._busy = now_busy
+        if flag:
             self._net_hint_shown = False
-        else:
+        elif not now_busy:
             self._flush_stream(consumed=True)
-        self.server.send({"type": "busy", "busy": self._busy})
+        if changed:
+            self.server.send({"type": "busy", "busy": now_busy})
 
-    def copy(self, text: str) -> str | None:
+    def copy(self, text: str, *, async_: bool = False) -> str | None:
         """Copy text via BOTH the nsh host (OSC 52) and local OS clipboard (pbcopy/wl-copy/xclip)."""
         from .cli import _copy_to_clipboard
 
         sent = self.server.send({"type": "copy", "text": text})
-        if getattr(self, "_copy_async", False):
+        if async_:
             threading.Thread(target=_copy_to_clipboard, args=(text,), daemon=True).start()
             return "nsh clipboard" if sent else "clipboard"
         via = _copy_to_clipboard(text)
         return via or ("nsh clipboard" if sent else None)
 
+    def _stream_interval(self) -> float:
+        # Adaptive single-stage coalescing keeps short replies at 30fps and bounds long Markdown re-parse CPU.
+        n = self._stream_chars
+        if n < 4000:
+            return 0.033
+        if n < 12000:
+            return 0.050
+        return 0.066
+
     def _stream_flush_loop(self):
-        with self._stream_cv:
-            while not self._stream_closed:
+        while True:
+            with self._stream_cv:
                 while not self._stream_closed and (not self._stream_pending or self._stream_deadline == 0.0):
                     self._stream_cv.wait()
                 if self._stream_closed:
@@ -629,41 +767,63 @@ class RpcUi:
                 if rem > 0:
                     self._stream_cv.wait(timeout=rem)
                     continue
-                chunk = "".join(self._stream_pending)
-                self._stream_pending.clear()
-                self._stream_deadline = 0.0
-                self.server.send({"type": "stream", "text": chunk})
+            # Acquire _stream_send_lock outer -> _stream_cv inner so stream chunks stay strictly ordered
+            # and never race past _flush_stream() before an answer/action frame.
+            chunk = ""
+            with self._stream_send_lock:
+                with self._stream_cv:
+                    if not self._stream_closed and self._stream_pending and time.monotonic() >= self._stream_deadline:
+                        chunk = "".join(self._stream_pending)
+                        self._stream_pending.clear()
+                        self._stream_deadline = 0.0
+                        self._stream_last_sent = time.monotonic()
+                if chunk:
+                    self.server.send({"type": "stream", "text": chunk})
 
     def _emit_stream_chunk(self, chunk: str):
         if not chunk:
             return
-        with self._stream_cv:
-            if not self._stream_started:
-                self._stream_started = True
-                self._stream_visible = True
-                self.server.send({"type": "stream", "text": chunk})
-            else:
-                self._stream_pending.append(chunk)
-                if self._stream_deadline == 0.0:
-                    self._stream_deadline = time.monotonic() + 0.033
-                    if self._stream_worker is None and not self._stream_closed:
-                        t = threading.Thread(target=self._stream_flush_loop, name="waza-stream-flush", daemon=True)
-                        self._stream_worker = t
-                        t.start()
-                    self._stream_cv.notify()
+        send_now = ""
+        now = time.monotonic()
+        with self._stream_send_lock:
+            with self._stream_cv:
+                self._stream_chars += len(chunk)
+                interval = self._stream_interval()
+                if not self._stream_started or (not self._stream_pending and now - self._stream_last_sent >= interval):
+                    self._stream_started = True
+                    self._stream_visible = True
+                    self._stream_last_sent = now
+                    send_now = chunk
+                else:
+                    self._stream_pending.append(chunk)
+                    if self._stream_deadline == 0.0:
+                        self._stream_deadline = max(now, self._stream_last_sent + interval)
+                        if self._stream_worker is None and not self._stream_closed:
+                            t = threading.Thread(target=self._stream_flush_loop, name="waza-stream-flush", daemon=True)
+                            self._stream_worker = t
+                            t.start()
+                        self._stream_cv.notify()
+            if send_now:
+                self.server.send({"type": "stream", "text": send_now})
 
     def _flush_stream(self, clear: bool = False, consumed: bool = False):
-        with self._stream_cv:
-            self._stream_deadline = 0.0
-            pending = "".join(self._stream_pending) if not clear else ""
-            self._stream_pending.clear()
-            was_visible = self._stream_visible
-            self._stream_started = False
-            if clear or consumed:
-                self._stream_visible = False
+        pending = ""
+        send_clear = False
+        with self._stream_send_lock:
+            with self._stream_cv:
+                self._stream_deadline = 0.0
+                pending = "".join(self._stream_pending) if not clear else ""
+                self._stream_pending.clear()
+                was_visible = self._stream_visible
+                self._stream_started = False
+                if clear or consumed:
+                    self._stream_visible = False
+                    self._stream_chars = 0
+                    self._stream_last_sent = 0.0
+                send_clear = bool(clear and was_visible)
             if pending:
                 self.server.send({"type": "stream", "text": pending})
-            if clear and was_visible:
+            if send_clear:
                 self.server.send({"type": "stream_clear"})
 
     def refresh_files(self):
@@ -681,40 +841,65 @@ class RpcUi:
         threading.Thread(target=_send_files, daemon=True).start()
 
     def refresh_subs(self):
-        """Push updated dynamic subcommands (e.g. after /connect or /disconnect changes saved providers)."""
-        from . import keys, models
+        """Push updated dynamic subcommands (providers, models, skills, sessions)."""
+        from . import keys, sessions, skills
 
         disconnect_subs = [[name, keys.info(name)["label"]] for name in keys.load()]
         model_subs = [[lv, "reasoning effort"] for lv in models.LEVELS]
         for spec in models.cached_listings():
             model_subs.append([spec, ""])
+        skill_subs = [["list", "list all discovered skills"], ["off", "deactivate active skills"], ["show", "show active skill body"]]
+        try:
+            for sk in skills.discover():
+                skill_subs.append([sk.name, sk.description[:52]])
+        except Exception:
+            pass
+        resume_subs = [["last", "resume the most recent saved session"]]
+        try:
+            if self.agent is not None:
+                for r in sessions.list_sessions(self.agent.session.home, limit=50):
+                    if r.get("id"):
+                        resume_subs.append([str(r["id"]), str(r.get("title") or r["id"])[:56]])
+        except Exception:
+            pass
         self.server.send(
             {
                 "type": "dynamic_subs",
                 "dynamicSubs": {
                     "/disconnect": disconnect_subs,
                     "/model": model_subs,
+                    "/skills": skill_subs,
+                    "/skill": skill_subs,
+                    "/resume": resume_subs,
                 },
             }
         )
 
-    def _roundtrip(self, payload, close_type: str | None = None):
+    def _roundtrip(self, payload, close_type: str | None = None, *, is_confirm: bool = False):
         with self._pending_lock:
+            if self._disconnected:
+                return None
             self._req_counter += 1
             req_id = str(self._req_counter)
             ev = threading.Event()
             box: list[Any] = []
             self._pending[req_id] = (ev, box)
+            if is_confirm:
+                self._pending_confirm_id = req_id
         payload["reqId"] = req_id
         if not self.server.send(payload):
             with self._pending_lock:
                 self._pending.pop(req_id, None)
+                if is_confirm and self._pending_confirm_id == req_id:
+                    self._pending_confirm_id = None
             return None
         try:
             ev.wait()
         finally:
             with self._pending_lock:
                 stale = self._pending.pop(req_id, None) is not None
+                if is_confirm and self._pending_confirm_id == req_id:
+                    self._pending_confirm_id = None
             if stale and close_type:
                 self.server.send({"type": close_type})
         return box[0] if box else None
@@ -749,7 +934,7 @@ class RpcUi:
         )
 
         def _send_async_init():
-            from . import models, sessions
+            from . import sessions
 
             try:
                 history = _load_history(self._history_path)
@@ -797,7 +982,6 @@ class RpcUi:
                             "id": str(chosen.get("id") or ""),
                             "title": str(chosen.get("title") or chosen.get("id") or "")[:56],
                             "age": age,
-                            "tasks": int(chosen.get("tasks_count") or 0),
                         }
             except Exception:
                 recent_session = None
@@ -816,6 +1000,13 @@ class RpcUi:
                     "recentSession": recent_session,
                 }
             )
+            # Warm lazy SDK imports (anthropic/openai) only AFTER init_extra lands so startup paints with zero GIL stall.
+            warm = getattr(getattr(agent, "model", None), "warm", None)
+            if callable(warm):
+                try:
+                    warm()
+                except Exception:
+                    pass
 
         threading.Thread(target=_send_async_init, name="waza-tui-init", daemon=True).start()
 
@@ -824,7 +1015,8 @@ class RpcUi:
         item = self._inputs.get()
         if item is None:
             raise EOFError
-        if item.strip():
+        stripped = item.strip()
+        if stripped and stripped.lower() not in ("/exit", "/quit"):
             _append_history(self._history_path, item)
             self.server.send({"type": "user", "text": masked(item)})
         return item
@@ -843,9 +1035,29 @@ class RpcUi:
         self.server.send({"type": "footer", "text": str(text)})
         self.push_status()
 
+    def _push_staged_images(self):
+        with self._images_lock:
+            payload = [
+                {"id": iid, "label": str(blk.get("_label") or f"Image #{iid}"), "kb": max(1, int(blk.get("_bytes") or 0) // 1024)}
+                for iid, blk in self._staged_images
+            ]
+        self.server.send({"type": "staged_images", "images": payload})
+
+    def take_staged_images(self) -> list[dict[str, Any]]:
+        with self._images_lock:
+            if not self._staged_images:
+                return []
+            out = [blk for _, blk in self._staged_images]
+            self._staged_images.clear()
+        self.server.send({"type": "staged_images", "images": []})
+        return out
+
     def clear(self, agent):
-        self.code_blocks = []
-        self._last_code = ""
+        with self._blocks_lock:
+            self.code_blocks = []
+            self._last_code = ""
+        with self._images_lock:
+            self._staged_images.clear()
         self.clear_prediction()
         self.server.send({"type": "clear", "status": self._status_payload()})
 
@@ -864,15 +1076,17 @@ class RpcUi:
 
     def show_code(self, index=None, src=None):
         if src is None:
-            if not self.code_blocks:
+            with self._blocks_lock:
+                blocks = list(self.code_blocks)
+            if not blocks:
                 return self.dim("no python code blocks yet")
             if index is None:
-                index = len(self.code_blocks)
+                index = len(blocks)
             elif index < 0:
-                index = len(self.code_blocks) + index + 1
-            if not (1 <= index <= len(self.code_blocks)):
-                return self.warn(f"no python block #{index} (1..{len(self.code_blocks)})")
-            src = self.code_blocks[index - 1]
+                index = len(blocks) + index + 1
+            if not (1 <= index <= len(blocks)):
+                return self.warn(f"no python block #{index} (1..{len(blocks)})")
+            src = blocks[index - 1]
         self.server.send(
             {
                 "type": "expand_code",
@@ -886,17 +1100,29 @@ class RpcUi:
     def sync_code_blocks(self, messages):
         from .compact import text_of
 
-        self.code_blocks = []
-        self._last_code = ""
+        blocks: list[str] = []
         for m in messages or ():
             if m.get("role") != "assistant":
                 continue
-            for block in BLOCK.findall(text_of(m.get("content", ""))):
-                src = block.strip("\n")
-                if src:
-                    self.code_blocks.append(src)
-                    self._last_code = src
+            src = extract(text_of(m.get("content", "")))
+            if src:
+                blocks.append(src)
+        with self._blocks_lock:
+            self.code_blocks = blocks
+            self._last_code = blocks[-1] if blocks else ""
         self.server.send({"type": "sync_state"})
+
+    def replay_messages(self, messages, *, header: str = "", warn: str = ""):
+        """Hydrate the full conversation timeline into the nsh TUI in one atomic batch."""
+        entries, blocks = timeline_entries_from_messages(messages, fold=self.fold)
+        with self._blocks_lock:
+            self.code_blocks = blocks
+            self._last_code = blocks[-1] if blocks else ""
+        if header:
+            entries.append({"kind": "dim", "text": header})
+        if warn:
+            entries.append({"kind": "warn", "text": warn})
+        self.server.send({"type": "hydrate", "items": entries, "status": self._status_payload()})
 
     def clear_prediction(self):
         with self._predict_lock:
@@ -956,12 +1182,15 @@ class RpcUi:
             self._flush_stream(clear=True)
             return
         if kind == "stream_code":
-            self._flush_stream(clear=False)
+            if self._stream_pending or self._stream_started:
+                self._flush_stream(clear=False)
             now = time.monotonic()
             lines = data.get("lines", 1) if isinstance(data, dict) else 1
             if lines <= 1 or now - self._last_code_status_at >= 0.12:
                 self._last_code_status_at = now
-                self.server.send({"type": "working", "verb": "Writing", "detail": f"python #{len(self.code_blocks) + 1} ({lines}L)"})
+                with self._blocks_lock:
+                    next_idx = len(self.code_blocks) + 1
+                self.server.send({"type": "working", "verb": "Writing", "detail": f"python #{next_idx} ({lines}L)"})
             return
         if kind == "stream_end":
             self._flush_stream(clear=False)
@@ -981,9 +1210,10 @@ class RpcUi:
             self._flush_stream(consumed=True)
             prose = BLOCK.sub("", data).strip()
             src = extract(data)
-            self._last_code = src
-            self.code_blocks.append(src)
-            idx = len(self.code_blocks)
+            with self._blocks_lock:
+                self._last_code = src
+                self.code_blocks.append(src)
+                idx = len(self.code_blocks)
             self.server.send(
                 {
                     "type": "action",
@@ -1021,6 +1251,7 @@ class RpcUi:
         elif kind == "goal":
             line, _ = goal_line(data)
             self.server.send({"type": "say", "text": line})
+            self.push_status()
         elif kind == "compacting":
             self.server.send({"type": "working", "verb": "Compacting", "detail": "conversation"})
         elif kind == "compact":
@@ -1031,41 +1262,29 @@ class RpcUi:
         while True:
             if self.always:
                 return True
-            with self._pending_lock:
-                self._req_counter += 1
-                req_id = str(self._req_counter)
-                ev = threading.Event()
-                box: list[Any] = []
-                self._pending[req_id] = (ev, box)
-                self._pending_confirm_id = req_id
-            payload = {"type": "confirm_req", "reqId": req_id, "index": len(self.code_blocks) or 1, "code": code, "folded": self.fold}
-            if not self.server.send(payload):
-                with self._pending_lock:
-                    self._pending.pop(req_id, None)
-                    if self._pending_confirm_id == req_id:
-                        self._pending_confirm_id = None
-                return False
-            try:
-                ev.wait()
-            finally:
-                with self._pending_lock:
-                    stale = self._pending.pop(req_id, None) is not None
-                    if self._pending_confirm_id == req_id:
-                        self._pending_confirm_id = None
-                if stale:
-                    self.server.send({"type": "confirm_close"})
-            res = box[0] if box else None
+            with self._blocks_lock:
+                idx = len(self.code_blocks) or 1
+            res = self._roundtrip(
+                {"type": "confirm_req", "index": idx, "code": code, "folded": self.fold},
+                close_type="confirm_close",
+                is_confirm=True,
+            )
             if not res:
                 return False
             if res.get("cycled") and self.agent is not None:
                 from .cli import sync_permission
 
                 if not sync_permission(self.agent, self):
-                    self.permission = str(res.get("prev") or "ask")
+                    with self._perm_lock:
+                        self.permission = str(res.get("prev") or "ask")
                     self.push_status()
                     continue
                 self.push_status()
             dec = str(res.get("decision") or "n").lower()
+            if dec == "cancel":
+                if self.agent is not None:
+                    self.agent._goal_abort = True
+                raise KeyboardInterrupt
             if dec == "a":
                 self.always = True
                 self.push_status()
@@ -1113,8 +1332,11 @@ class RpcUi:
             return action, picked
         return None
 
-    def line(self, prompt):
-        res = self._roundtrip({"type": "line_req", "prompt": prompt, "secret": False}, close_type="line_close")
+    def line(self, prompt, *, default: str = ""):
+        res = self._roundtrip(
+            {"type": "line_req", "prompt": prompt, "secret": False, "default": default},
+            close_type="line_close",
+        )
         if res is None or res.get("cancelled"):
             return None
         return str(res.get("text") or "")

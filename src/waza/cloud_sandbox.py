@@ -692,7 +692,7 @@ def __waza_inventory():
         r = repr(v)
         if len(r) > 100:
             r = r[:97] + "..."
-        rows.append(f"  {k}: {type(v).__name__} = {r}")
+        rows.append(f"- {k}: {type(v).__name__} = {r}")
     return "\n".join(rows)
 
 
@@ -870,7 +870,7 @@ class CloudSession:
         chunks = []
         for name in names:
             try:
-                src = self.toolbox.path(name).read_text(encoding="utf-8")
+                src = self.toolbox.read_tool(name)
             except OSError:
                 continue
             b64 = base64.b64encode(src.encode("utf-8")).decode("ascii")
@@ -1048,14 +1048,15 @@ class CloudSession:
         out: list[tuple[str, str | None]] = []
         for name in self.toolbox.names():
             try:
-                src = self.toolbox.path(name).read_text(encoding="utf-8")
+                src = self.toolbox.read_tool(name)
             except OSError as e:
                 out.append((name, str(e)))
                 continue
             b64 = base64.b64encode(src.encode("utf-8")).decode("ascii")
+            seed_names = ("sh", "read", "edit", "read_many", "find_files", "grep", "edit_many", *self.made)
             code = (
                 f"import base64 as _ub64\n"
-                f"_uns = {{'__builtins__': __builtins__}}\n"
+                f"_uns = {{'__builtins__': __builtins__, **{{k: globals()[k] for k in {seed_names!r} if k in globals()}}}}\n"
                 f"exec(compile(_ub64.b64decode({b64!r}).decode('utf-8'), {name + '.py'!r}, 'exec'), _uns)\n"
                 f"assert callable(_uns.get({name!r})), 'not callable'\n"
                 f"_utest = _uns.get({'test_' + name!r})\n"
@@ -1104,7 +1105,10 @@ class CloudSession:
             self._ensure_ready()
             drv = self._driver
             assert drv is not None
-            src = Path(local_path).resolve()
+            raw_src = Path(local_path)
+            if raw_src.is_symlink():
+                return 0, [f"{raw_src.name} (symlink)"]
+            src = raw_src.resolve()
             if not src.exists():
                 raise FileNotFoundError(f"no such file or directory: {local_path}")
             dest_root = (remote_root or self.remote_workdir).rstrip("/")
@@ -1174,11 +1178,19 @@ class CloudSession:
             assert self._driver is not None
             data = self._driver.download_bytes(remote_path)
             cwd = Path.cwd().resolve()
-            target = Path(local_path).resolve() if local_path else (cwd / Path(remote_path).name).resolve()
+            raw_target = Path(local_path) if local_path else (cwd / Path(remote_path).name)
+            if raw_target.is_symlink():
+                raise ValueError(f"refusing to overwrite symlink: {raw_target}")
+            target = raw_target.resolve()
             try:
                 target.relative_to(cwd)
             except ValueError as e:
                 raise ValueError(f"refusing to write outside current directory: {target}") from e
+            from .sandbox import PROTECTED
+
+            rel_str = str(target.relative_to(cwd)).replace("\\", "/")
+            if any(rel_str == p or rel_str.startswith(p + "/") for p in PROTECTED):
+                raise ValueError(f"refusing to overwrite protected path: {rel_str}")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
             return target

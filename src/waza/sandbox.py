@@ -37,7 +37,18 @@ CREDENTIALS = (
 )
 from .handoff import SECRET
 
-PROTECTED = (".git/hooks", ".git/config", ".envrc", ".waza/sessions", ".waza/.import", ".waza/log.jsonl", ".waza/history", ".waza/.gitignore")  # inside a writable directory, still read-only
+PROTECTED = (
+    ".git/hooks",
+    ".git/config",
+    ".envrc",
+    ".waza/sessions",
+    ".waza/.import",
+    ".waza/log.jsonl",
+    ".waza/history",
+    ".waza/.gitignore",
+    ".waza/memory.json",
+    ".waza/mcp.json",
+)  # inside a writable directory, still read-only
 SAFE_GIT_FLAGS = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.pager=cat")
 
 
@@ -193,6 +204,35 @@ def _real(p):
     return Path(os.path.realpath(Path(p).expanduser()))
 
 
+def _git_protected_subpaths(rp: Path) -> list[Path]:
+    """Resolve config/ and hooks/ under a linked git worktree's gitdir and commondir."""
+    git_p = rp / ".git"
+    if not (git_p.is_file() and not git_p.is_symlink()):
+        return []
+    out: list[Path] = []
+    try:
+        first = git_p.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+        if first.lower().startswith("gitdir:"):
+            gd = Path(first[7:].strip())
+            gd = (rp / gd).resolve() if not gd.is_absolute() else gd.resolve()
+            git_dirs = [gd]
+            commondir_f = gd / "commondir"
+            if commondir_f.is_file() and not commondir_f.is_symlink():
+                try:
+                    cd_txt = commondir_f.read_text(encoding="utf-8", errors="replace").strip()
+                    if cd_txt:
+                        cd = Path(cd_txt)
+                        git_dirs.append((gd / cd).resolve() if not cd.is_absolute() else cd.resolve())
+                except OSError:
+                    pass
+            for d in git_dirs:
+                for sub in ("config", "hooks"):
+                    out.append(d / sub)
+    except (OSError, IndexError):
+        pass
+    return out
+
+
 @dataclass
 class Policy:
     """What sandboxed code may do.
@@ -317,19 +357,11 @@ class Policy:
             git_p = rp / ".git"
             if git_p.is_file() and not git_p.is_symlink():
                 git_files.append(git_p)
-                try:
-                    first = git_p.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
-                    if first.lower().startswith("gitdir:"):
-                        gd = Path(first[7:].strip())
-                        if not gd.is_absolute():
-                            gd = (rp / gd).resolve()
-                        for sub in ("config", "hooks"):
-                            for cand in (gd / sub, _real(gd / sub)):
-                                if cand not in seen_prot:
-                                    seen_prot.add(cand)
-                                    protected.append(cand)
-                except (OSError, IndexError):
-                    pass
+                for target_sub in _git_protected_subpaths(rp):
+                    for cand in (target_sub, _real(target_sub)):
+                        if cand not in seen_prot:
+                            seen_prot.add(cand)
+                            protected.append(cand)
         anchored_dirs = [p for rp in self.write for p in (rp / ".git", rp / ".waza")]
         services = MACH + (MACH_NETWORK if self.network else ())
         rules = [
@@ -376,16 +408,14 @@ class Policy:
             args.append("--unshare-net")
         for rp in self.write:
             args += ["--bind", str(rp), str(rp)]
-            # Ensure .waza/sessions and .waza/.import exist before binding so bwrap can mount them read-only.
             waza_dir = rp / ".waza"
             if waza_dir.is_dir() and not waza_dir.is_symlink():
-                for sub in ("sessions", ".import"):
-                    sp = waza_dir / sub
-                    if not sp.exists() and not sp.is_symlink():
-                        try:
-                            sp.mkdir(mode=0o700, exist_ok=True)
-                        except OSError:
-                            pass
+                # Mount .waza/ read-only so sandboxed code cannot create .waza/mcp.json (host RCE) or .waza/memory.json,
+                # then selectively re-bind .waza/tools writable when present.
+                args += ["--ro-bind", str(waza_dir), str(waza_dir)]
+                tools_dir = waza_dir / "tools"
+                if tools_dir.is_dir() and not tools_dir.is_symlink():
+                    args += ["--bind", str(tools_dir), str(tools_dir)]
         for rp in self.write:
             for name in PROTECTED:
                 if (rp / name).exists() and not (rp / name).is_symlink():
@@ -393,17 +423,9 @@ class Policy:
             git_p = rp / ".git"
             if git_p.is_file() and not git_p.is_symlink():
                 args += ["--ro-bind", str(git_p), str(git_p)]
-                try:
-                    first = git_p.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
-                    if first.lower().startswith("gitdir:"):
-                        gd = Path(first[7:].strip())
-                        gd = (rp / gd).resolve() if not gd.is_absolute() else gd.resolve()
-                        for sub in ("config", "hooks"):
-                            target_sub = gd / sub
-                            if target_sub.exists() and not target_sub.is_symlink():
-                                args += ["--ro-bind", str(target_sub), str(target_sub)]
-                except (OSError, IndexError):
-                    pass
+                for target_sub in _git_protected_subpaths(rp):
+                    if target_sub.exists() and not target_sub.is_symlink():
+                        args += ["--ro-bind", str(target_sub), str(target_sub)]
         for target in credential_paths():
             if target.is_symlink():
                 continue  # its resolved target is also in credential_paths()

@@ -165,7 +165,13 @@ def serialize_content(content):
         out = []
         for item in content:
             if isinstance(item, dict):
-                out.append(item)
+                if item.get("type") == "image":
+                    label = str(item.get("_label") or "image")
+                    nbytes = int(item.get("_bytes") or 0)
+                    sz = f" · {max(1, nbytes // 1024)}KB" if nbytes else ""
+                    out.append({"type": "text", "text": f"[attached image: {label}{sz}]"})
+                else:
+                    out.append(item)
             elif hasattr(item, "model_dump"):
                 try:
                     out.append(item.model_dump(exclude_none=True))

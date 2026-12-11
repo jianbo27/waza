@@ -7,7 +7,7 @@
       "hosts": ["127.0.0.1"]
     },
     "process": {
-      "env": ["WAZA_TUI_WS"],
+      "env": ["WAZA_TUI_WS", "WAZA_TUI_INIT"],
       "exit": true
     },
     "clipboard": true

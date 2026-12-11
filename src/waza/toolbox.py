@@ -17,6 +17,7 @@ import io
 import json
 import os
 import re
+import stat
 import time
 import types
 import weakref
@@ -193,9 +194,13 @@ class Toolbox:
     def names(self):
         try:
             with os.scandir(self.root) as it:
-                return sorted(e.name[:-3] for e in it if e.name.endswith(".py") and e.is_file())
+                return sorted(e.name[:-3] for e in it if e.name.endswith(".py") and e.is_file(follow_symlinks=False))
         except OSError:
             return []
+
+    def read_tool(self, name: str) -> str:
+        """Read a tool file without following symlinks so sandbox-created links cannot read host secrets."""
+        return self._read_no_follow(self.path(name))
 
     @staticmethod
     def _read_no_follow(path: Path) -> str:
@@ -304,8 +309,13 @@ class Toolbox:
         if not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == name for n in nodes):
             return False, f"the test never calls {name}()"
         old = self.path(name)
+        if old.is_symlink():
+            return False, f"refusing to overwrite symlink {old.name}"
         if old.exists() and not force:  # earlier tests must still pass
-            previous = split(old.read_text(), name)[1]
+            try:
+                previous = split(self._read_no_follow(old), name)[1]
+            except OSError:
+                previous = ""
             if previous and previous not in test:
                 test = f"{previous}\n{test}"
         text = render(name, source, test)
@@ -344,13 +354,15 @@ class Toolbox:
 
     def _compiled(self, name):
         p = self.path(name)
-        st = os.stat(p)
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(f"refusing symlink tool {p}")
         sig = (st.st_mtime_ns, st.st_size, st.st_ino)
         key = str(p)
         cached = _GLOBAL_CODE_CACHE.get(key)
         if cached is not None and cached[0] == sig:
             return cached[1], cached[2], cached[3], cached[4]
-        code = p.read_text()
+        code = self._read_no_follow(p)
         filename = f"<tool {name}>"
         co = compile(code, filename, "exec")
         refs, dynamic = _code_refs(co)
@@ -585,8 +597,12 @@ class Toolbox:
             for item in reversed(seen):
                 if not isinstance(item, dict):
                     continue
-                if overlap(found, set(item["marks"])) >= SIMILAR:
-                    earlier = item["task"]
+                marks_raw = item.get("marks")
+                task_raw = item.get("task")
+                if not isinstance(marks_raw, list) or not isinstance(task_raw, str):
+                    continue
+                if overlap(found, set(marks_raw)) >= SIMILAR:
+                    earlier = task_raw
                     break
             seen.append({"marks": sorted(found), "task": task[:200]})
             del seen[:-SEEN]

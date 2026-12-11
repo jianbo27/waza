@@ -78,6 +78,30 @@ GOAL_CHECK = (
 )
 GOAL_VERDICT = "Which is it? Reply with a first line that starts with GOAL MET or NOT MET, and one sentence of why."
 GOAL_NEXT = "Keep working toward the goal:\n{goal}\n\nWhat your last check found left to do:\n{left}"
+GOAL_CLEARED = (
+    "[waza: The user cleared and cancelled the previous goal. Stop working on that goal immediately and do NOT "
+    "resume or continue any steps from it. Wait for and answer ONLY the user's new messages.]"
+)
+GOAL_CLEARED_ACK = "Understood — the previous goal has been cleared. I will not continue it and will only respond to your next message."
+_GOAL_MSG_PREFIXES = (
+    "Your goal, which may take several rounds:\n",
+    "Keep working toward the goal:\n",
+    "Check the goal against the actual state now",
+)
+SYNTHETIC_USER_PREFIXES = (
+    "Output:\n",
+    "Output: ",
+    "Is the task finished",
+    "Nothing ran because",
+    "Before the next task:",
+    "That tool call didn't run:",
+    "Your ```python block has no closing fence",
+    "Your reply was empty.",
+    "Go ahead and run the Python block",
+    "Which is it? Reply with a first line",
+    "[waza: ",
+    "[The conversation was compacted",
+)
 VERDICT = re.compile(r"(?i)^[\W_]*(goal\s+met|(?:goal\s+)?not\s+met)\b[\s:.,*_\-\u2013\u2014]*")
 
 
@@ -183,14 +207,26 @@ _PREAMBLE_ASKS_USER = re.compile(
     r"|顺手告诉我|请告诉我|请确认|请先|请运行|你可以|需要你|/sandbox\b|/connect\b|/permission\b"
 )
 _STRUCTURED_BLOCK = re.compile(r"(?m)^\s*(?:[-*+]|\d+[.)]|#|\|)\s")
+_PREAMBLE_FINISHED = re.compile(
+    r"(?i:\b(?:(?<!already\s)done|finished|completed|verified|confirmed|no\s+changes|nothing\s+(?:changed|written|modified)|"
+    r"all\s+(?:good|set|done|passed))\b)"
+    r"|没有[。，,！!]|已经(?:完成|修好|核对|确认|处理|清理)|完毕|完成了|做好了|改好了|结论[：:]|结果[：:]|没有修改|没有改动"
+)
+_PREAMBLE_ALREADY = re.compile(r"(?i:\balready\s+(?:done|fixed|clean)\b)")
+_PREAMBLE_COND = re.compile(r"(?i:\b(?:if|whether)\b|是否|是不是)")
+_PREAMBLE_OPEN_END = re.compile(r"(?:[:：…]|\.\.\.)\s*$")
 
 
-def is_preamble(text):
+def is_preamble(text, *, acted=False):
     """Whether a short code-free reply only announces work the model is about to do, instead of answering or asking."""
     s = text.strip()
     if not s or len(s) > 500 or "```" in s or s.count("\n") > 2:
         return False
-    if _PREAMBLE_ASKS_USER.search(s) or _STRUCTURED_BLOCK.search(s):
+    if _PREAMBLE_ASKS_USER.search(s) or _STRUCTURED_BLOCK.search(s) or _PREAMBLE_FINISHED.search(s):
+        return False
+    if (m_al := _PREAMBLE_ALREADY.search(s)) and not _PREAMBLE_COND.search(s[: m_al.start()]):
+        return False
+    if acted and not _PREAMBLE_OPEN_END.search(s):
         return False
     return bool(_PREAMBLE_START.search(s))
 
@@ -342,27 +378,36 @@ def project_instructions(start=None, limit=20_000):
                 if not resolved.is_relative_to(boundary) or any(resolved.is_relative_to(cp) for cp in cred_roots):
                     continue
                 found.append(f"{cand}:\n{cand.read_text(encoding='utf-8', errors='replace').strip()}")
+                break
             except OSError:
-                pass
-            break
+                continue
     text = "\n\n".join(found)
     return text if len(text) <= limit else f"[the start was cut to keep {limit} characters]\n" + text[-limit:]
 
 
 PRIVATE = (
     "# personal to each user, kept out of git by waza\n"
-    "history\nlog.jsonl\nsessions/\ntools/index.json\ntools/.index.lock\ntools/retired/\n.import/\n"
+    "history\nlog.jsonl\nsessions/\nmemory.json\nworktrees/\ntools/index.json\ntools/.index.lock\ntools/retired/\n.import/\n"
 )
 
 
 def keep_private(home):
-    """In a project's .waza/, keep personal files (what you typed, the task log, use counts) out of git."""
+    """In a project's .waza/, keep personal files (history, log, memory, worktrees, use counts) out of git."""
     gi = home / ".gitignore"
-    if home.name == ".waza" and home != Path.home() / ".waza" and home.is_dir() and not gi.exists() and not gi.is_symlink():
-        try:
+    if not (home.name == ".waza" and home != Path.home() / ".waza" and home.is_dir() and not gi.is_symlink()):
+        return
+    try:
+        if not gi.exists():
             gi.write_text(PRIVATE, encoding="utf-8")
-        except OSError:
-            pass
+            return
+        existing = gi.read_text(encoding="utf-8", errors="replace")
+        have = {ln.strip() for ln in existing.splitlines() if ln.strip()}
+        missing = [ln for ln in PRIVATE.splitlines() if ln and not ln.startswith("#") and ln not in have]
+        if missing:
+            sep = "" if (not existing or existing.endswith("\n")) else "\n"
+            gi.write_text(existing + sep + "\n".join(missing) + "\n", encoding="utf-8")
+    except OSError:
+        pass
 
 
 def open_session(home, tools, timeout, policy, python=None, defer_worker=False):
@@ -609,6 +654,11 @@ class Agent:
 
             sandbox = Policy.default(home)
         self.policy = sandbox or None  # a sandbox.Policy, or None to run code in this process
+        from .mcp_client import McpHub
+
+        self._mcp_hub = McpHub(home)
+        from . import memory as _memory
+
         if tools is None:  # the default host tools
             swarm = make_swarm(
                 lambda: getattr(self.model, "spec", None),
@@ -616,14 +666,54 @@ class Agent:
                 self._sub_flags,
                 lambda: self.model.env() if hasattr(self.model, "env") else {},
             )
-            tools = {**BUILTIN, "swarm": swarm}
+
+            def remember(note: str, scope: str = "project") -> str:
+                """Persist a concise fact, convention, or preference across future waza sessions (scope: 'project' or 'global')."""
+                # When sandboxed, keep in-code remember() scoped to the project so untrusted code cannot poison global ~/.config/waza.
+                eff_scope = "global" if (scope == "global" and self.policy is None) else "project"
+                entry, created = _memory.add(home, note, scope=eff_scope)
+                prefix = "g" if entry["scope"] == "global" else "p"
+                self._memory = _memory.format_for_prompt(home)
+                return (
+                    f"remembered [{prefix}{entry['id']}] ({entry['scope']}): {entry['text']}"
+                    if created
+                    else f"already remembered [{prefix}{entry['id']}]: {entry['text']}"
+                )
+
+            def recall(query: str = "") -> str:
+                """Search saved cross-session memories."""
+                eff_scope = "project" if self.policy is not None else None
+                hits = _memory.search(home, query, scope=eff_scope)
+                if not hits:
+                    return "(no matching memories)"
+                return "\n".join(f"[{'g' if h['scope'] == 'global' else 'p'}{h['id']}] {h['text']}" for h in hits)
+
+            def mcp_tools(server: str = "") -> str:
+                """List configured external MCP servers and their tools (optional server name filter)."""
+                return self._mcp_hub.list_tools(server)
+
+            def mcp_call(server: str, tool: str, args: dict[str, Any] | None = None, timeout: float = 60.0) -> str:
+                """Call a tool on a configured external stdio MCP server and return its output."""
+                return self._mcp_hub.call(server, tool, args or {}, timeout=timeout)
+
+            tools = {
+                **BUILTIN,
+                "swarm": swarm,
+                "remember": remember,
+                "recall": recall,
+                "mcp_tools": mcp_tools,
+                "mcp_call": mcp_call,
+            }
         self.timeout, self.python = timeout, python
         self._instructions = instructions or ""
+        self._memory = _memory.format_for_prompt(home)
         self._saved_policy = None
         self.active_skills: dict[str, Any] = {}
         self.pins: list[str] = []
         self.checkpoints: list[dict[str, Any]] = []
         self.active_plan: dict[str, str] | None = None
+        self.last_task: str = ""
+        self._last_task_recorded: bool = False
         self.last_failure: dict[str, Any] | None = None
         self._sig_cache: tuple[int, bool, bool] | None = None
         self._say_count = 0
@@ -674,6 +764,7 @@ class Agent:
         self.blocks = []  # the code the current task ran
         self.tasks, self.task, self.last_said, self.outputs = [], "", "", []
         self.goal = None  # the Goal being pursued; it survives compaction
+        self._goal_abort = False
         self.session_id: str | None = None
         self.session_title: str | None = None
         self._created_at: str | None = None
@@ -698,6 +789,16 @@ class Agent:
         sections = []
         if self._instructions.strip():
             sections.append(f"\nProject instructions\n{self._instructions.strip()}\n")
+        if getattr(self, "_memory", "").strip():
+            sections.append(f"\nPersistent memory (saved across sessions)\n{self._memory.strip()}\n")
+        mcp_hub = getattr(self, "_mcp_hub", None)
+        if mcp_hub is not None and not getattr(self.policy, "is_remote", False):
+            mcp_names = sorted(mcp_hub.configured())
+            if mcp_names:
+                sections.append(
+                    f"\nConfigured external MCP servers: {', '.join(mcp_names)}\n"
+                    "Inspect their tools with mcp_tools(server) and call them with mcp_call(server, tool, args).\n"
+                )
         if self.active_skills:
             blocks = [f"### Skill: {sk.name}\n{sk.body()}" for sk in self.active_skills.values()]
             sections.append("\nActive skills\n" + "\n\n".join(blocks) + "\n")
@@ -707,6 +808,38 @@ class Agent:
         out = SYSTEM.format(tools=self.session.tools_text(), limits=limits, timeout=self.timeout, project="".join(sections))
         self._system_dirty = False
         return out
+
+    def _find_last_answer(self) -> str:
+        for m in reversed(self.messages):
+            if m.get("role") == "assistant":
+                t = text_of(m.get("content", "")).strip()
+                if t and t not in (GOAL_CLEARED_ACK, "Paused.") and not extract(t):
+                    return t
+        return ""
+
+    def refresh_system(self, notice: str = ""):
+        """Rebuild the system prompt before turn 1, or inject a cache-safe notice mid-session."""
+        if not self.messages:
+            self.system = self._build_system()
+            self.used = len(self.system) // 4
+        elif notice:
+            self._say(f"[waza: {notice}]")
+
+    @property
+    def speculative_exec_enabled(self) -> bool:
+        auto_confirm = self.confirm is None or bool(getattr(getattr(self.confirm, "__self__", None), "always", False))
+        return bool(
+            auto_confirm
+            and getattr(self.session, "thread_safe_run", False)
+            and os.environ.get("WAZA_SPECULATIVE_EXEC", "1").strip().lower() not in ("0", "false", "no", "off")
+        )
+
+    def reload_memory(self, notice: str = ""):
+        """Reload saved project & global memories into this agent without breaking prompt cache mid-session."""
+        from . import memory as _mem_mod
+
+        self._memory = _mem_mod.format_for_prompt(self.session.home)
+        self.refresh_system(notice=notice)
 
     def pin(self, note: str):
         """Pin persistent context/rules that survive /compact, /resume, and /fork without busting prompt cache."""
@@ -885,15 +1018,16 @@ class Agent:
             if m.get("role") == "user" and isinstance(m.get("content"), str) and m["content"].startswith("Output:\n")
         ]
         self.pending_learn = None
-        self.last_answer = ""
+        self.active_plan = None
+        self.last_task = ""
+        self._last_task_recorded = False
+        self._goal_abort = False
+        self.last_answer = self._find_last_answer()
         self.last_said = ""
         for m in reversed(self.messages):
-            if m.get("role") == "assistant" and not self.last_answer:
-                t = text_of(m.get("content", "")).strip()
-                if t and not extract(t):
-                    self.last_answer = t
-            elif m.get("role") == "user" and not self.last_said:
+            if m.get("role") == "user":
                 self.last_said = text_of(m.get("content", ""))
+                break
         gd = cp.get("goal")
         self.goal = (
             Goal(gd["text"], gd.get("met", False), gd.get("rounds", 0), gd.get("evidence", ""), gd.get("left", ""))
@@ -901,7 +1035,6 @@ class Agent:
             else None
         )
         self.system = self._build_system()
-        self._ensure_system()
         self.used = (len(self.system) + sum(len(text_of(m.get("content", ""))) for m in self.messages)) // 4
         files_restored = False
         if restore_files and cp.get("git_ref"):
@@ -987,9 +1120,13 @@ class Agent:
                 break
         self.outputs = []
         self.goal = None
+        self._goal_abort = False
         self.compactions = 0
         self.pending_learn = None
-        self.last_answer = ""
+        self.active_plan = None
+        self.last_task = ""
+        self._last_task_recorded = False
+        self.last_answer = self._find_last_answer()
         self.pins = []
         self.checkpoints = []
         self.last_failure = None
@@ -998,7 +1135,6 @@ class Agent:
         self.session_title = parsed.get("title") or None
         self._created_at = time.strftime("%Y-%m-%dT%H:%M:%S")
         self.system = self._build_system()
-        self._ensure_system()
         self.used = (len(self.system) + sum(len(text_of(m.get("content", ""))) for m in self.messages)) // 4
         if hasattr(self.model, "new_session"):
             try:
@@ -1062,8 +1198,11 @@ class Agent:
         return lost
 
     def close(self):
-        """Flush any queued background session saves and stop the worker process."""
+        """Flush any queued background session saves and stop the worker and MCP processes."""
         self.flush_saves()
+        hub = getattr(self, "_mcp_hub", None)
+        if hub is not None:
+            hub.close_all()
         self.session.close()
 
     def switch_model(self, spec):
@@ -1084,8 +1223,11 @@ class Agent:
         self.task = ""
         self.last_said = ""
         self.goal = None
+        self._goal_abort = False
         self.checkpoints = []
         self.active_plan = None
+        self.last_task = ""
+        self._last_task_recorded = False
         self.compactions = 0
         self.last_failure = None
         self.pending_learn = None
@@ -1119,6 +1261,10 @@ class Agent:
                         return
                 h, sid, payload = item
                 try:
+                    raw_msgs = payload.get("_raw_messages")
+                    if raw_msgs is not None:
+                        payload = {**payload, "messages": sessions.serialize_messages(raw_msgs)}
+                        payload.pop("_raw_messages", None)
                     sessions.save(h, sid, payload)
                 except OSError:
                     pass
@@ -1189,7 +1335,20 @@ class Agent:
             "title": title,
             "custom_title": self.session_title,
             "tasks": list(self.tasks),
-            "messages": sessions.serialize_messages(self.messages),
+            "messages": [] if background else sessions.serialize_messages(self.messages),
+            **(
+                {
+                    "_raw_messages": [
+                        {
+                            "role": m.get("role", "user"),
+                            "content": list(m["content"]) if isinstance(m.get("content"), list) else m.get("content", ""),
+                        }
+                        for m in self.messages
+                    ]
+                }
+                if background
+                else {}
+            ),
             "transcript": list(self.transcript),
             "used": self.used,
             "compactions": self.compactions,
@@ -1268,17 +1427,15 @@ class Agent:
         self.tasks = list(data.get("tasks") or [])
         self.pins = [str(p) for p in (data.get("pins") or []) if str(p).strip()]
         self.checkpoints = []
+        self.active_plan = None
+        self.last_task = ""
+        self._last_task_recorded = False
+        self._goal_abort = False
         self.last_failure = None
         self.system = self._build_system()
         self.task = self.tasks[-1] if self.tasks else ""
         self.pending_learn = None
-        self.last_answer = ""
-        for m in reversed(self.messages):
-            if m.get("role") == "assistant":
-                t = text_of(m.get("content", ""))
-                if t and not BLOCK.search(t):
-                    self.last_answer = t
-                    break
+        self.last_answer = self._find_last_answer()
         self.last_said = ""
         for m in reversed(self.messages):
             if m.get("role") == "user":
@@ -1348,44 +1505,99 @@ class Agent:
         self.save_session(include_namespace=True, force=True)
         return {"parent": parent_id, "id": self.session_id, "title": new_title}
 
+    def clear_goal(self):
+        """Clear any active goal, inject an explicit cancellation notice into messages, and persist."""
+        had = self.goal is not None
+        self._goal_abort = True
+        self.goal = None
+        last_goal_idx = next(
+            (
+                i
+                for i in range(len(self.messages) - 1, -1, -1)
+                if self.messages[i].get("role") == "user"
+                and text_of(self.messages[i].get("content", "")).startswith(_GOAL_MSG_PREFIXES)
+            ),
+            None,
+        )
+        had_in_msgs = False
+        if last_goal_idx is not None:
+            tail = self.messages[last_goal_idx + 1 :]
+            met_after = any(
+                m.get("role") == "assistant" and verdict(text_of(m.get("content", "")))[0] is True for m in tail
+            )
+            already_cleared = any(
+                m.get("role") == "user"
+                and text_of(m.get("content", "")).startswith("[waza: The user cleared and cancelled the previous goal.")
+                for m in tail
+            )
+            had_in_msgs = not met_after and not already_cleared
+        if self.messages and (had or had_in_msgs):
+            tail = self.messages[last_goal_idx + 1 :] if last_goal_idx is not None else self.messages[-4:]
+            already_cleared = any(
+                m.get("role") == "user"
+                and text_of(m.get("content", "")).startswith("[waza: The user cleared and cancelled the previous goal.")
+                for m in tail
+            )
+            if not already_cleared:
+                if self.messages[-1].get("role") == "user":
+                    self.messages.append({"role": "assistant", "content": "Paused."})
+                self.messages.append({"role": "user", "content": GOAL_CLEARED})
+                self.messages.append({"role": "assistant", "content": GOAL_CLEARED_ACK})
+                self._say_count += 1
+        if had or had_in_msgs:
+            self.save_session(include_namespace=False)
+        return bool(had or had_in_msgs)
+
     def pursue(self, goal=None, rounds=10):
         """Work toward a goal in rounds until a check shows it is met, or `rounds` more rounds have run.
 
         Each round is a task. After it the model checks the goal by running code and replies GOAL MET or NOT MET;
         what is left becomes the next round's task. With no goal, the current one carries on. Returns the Goal."""
+        self._goal_abort = False
         if goal is not None:
             self.goal = Goal(goal)
         g = self.goal
         if g is None:
             raise ValueError("no goal to pursue")
-        for _ in range(rounds if not g.met else 0):
-            g.rounds += 1
-            self.emit("goal", {"round": g.rounds, "status": "working"})
-            task = (
-                GOAL_START.format(goal=g.text)
-                if g.rounds == 1
-                else GOAL_NEXT.format(goal=g.text, left=g.left or "(nothing recorded)")
-            )
-            g.results.append(self.run(task))
-            self.emit("goal", {"round": g.rounds, "status": "checking"})
-            check = self.run(GOAL_CHECK.format(goal=g.text), learn=False)
-            met, rest = verdict(self._text(check.answer))
-            if met is None and check.completed:  # a check with no verdict gets one short follow-up, not a round
-                check = self.run(GOAL_VERDICT, learn=False)
+        try:
+            for _ in range(rounds if not g.met else 0):
+                if self._goal_abort or self.goal is not g:
+                    break
+                g.rounds += 1
+                self.emit("goal", {"round": g.rounds, "status": "working"})
+                task = (
+                    GOAL_START.format(goal=g.text)
+                    if g.rounds == 1
+                    else GOAL_NEXT.format(goal=g.text, left=g.left or "(nothing recorded)")
+                )
+                g.results.append(self.run(task))
+                if self._goal_abort or self.goal is not g:
+                    break
+                self.emit("goal", {"round": g.rounds, "status": "checking"})
+                check = self.run(GOAL_CHECK.format(goal=g.text), learn=False)
+                if self._goal_abort or self.goal is not g:
+                    break
                 met, rest = verdict(self._text(check.answer))
-            if met and check.completed:
-                g.met, g.evidence = True, rest or "the check says the goal is met"
-                self.emit("goal", {"round": g.rounds, "status": "met", "detail": g.evidence})
-                break
-            g.left = rest or "the check gave no answer"
-            self.emit("goal", {"round": g.rounds, "status": "not met", "detail": g.left})
+                if met is None and check.completed:  # a check with no verdict gets one short follow-up, not a round
+                    check = self.run(GOAL_VERDICT, learn=False)
+                    if self._goal_abort or self.goal is not g:
+                        break
+                    met, rest = verdict(self._text(check.answer))
+                if met and check.completed:
+                    g.met, g.evidence = True, rest or "the check says the goal is met"
+                    self.emit("goal", {"round": g.rounds, "status": "met", "detail": g.evidence})
+                    break
+                g.left = rest or "the check gave no answer"
+                self.emit("goal", {"round": g.rounds, "status": "not met", "detail": g.left})
+        finally:
+            self.save_session(include_namespace=False)
         return g
 
     @staticmethod
     def _text(answer):
         return answer if isinstance(answer, str) or answer is None else json.dumps(answer, default=repr)
 
-    def run(self, task, learn=None):
+    def run(self, task, learn=None, *, images=None):
         usage = {}
         learn = self.learn if learn is None else learn
         made_before = len(self.session.new)
@@ -1393,7 +1605,10 @@ class Agent:
         self._compact_past(SOFT, usage, in_progress=False)  # the cheapest moment: nothing is in flight
         self.task = task
         self.tasks.append(task)
-        self._say(task)
+        if images:
+            self._say([{"type": "text", "text": task}, *images])
+        else:
+            self._say(task)
         try:
             result = self._loop(usage, self.max_turns, final=True)
         except BaseException:
@@ -1455,23 +1670,13 @@ class Agent:
         """Rewind the last user prompt and its follow-up turns/outputs, keeping earlier cache prefix intact."""
         if not self.messages:
             return None
-        internal_prefixes = (
-            "Output:\n",
-            "Is the task finished",
-            "Nothing ran because",
-            "Before the next task:",
-            "That tool call didn't run:",
-            "Your ```python block has no closing fence",
-            "[waza: ",
-            "[The conversation was compacted",
-        )
         idx = None
         for i in range(len(self.messages) - 1, -1, -1):
             m = self.messages[i]
             if m.get("role") != "user":
                 continue
             txt = text_of(m.get("content", ""))
-            if not txt.startswith(internal_prefixes):
+            if not txt.startswith(SYNTHETIC_USER_PREFIXES):
                 idx = i
                 break
         merged_hit = None
@@ -1488,8 +1693,9 @@ class Agent:
         if merged_hit is not None:
             m_pos, cand_msg, cand_off, cand_txt = merged_hit
             removed_tail = len(self.messages) - (m_pos + 1)
-            if isinstance(cand_msg.get("content"), str):
-                cand_msg["content"] = cand_msg["content"][:cand_off]
+            cur_content = cand_msg.get("content")
+            if isinstance(cur_content, (str, list)):
+                cand_msg["content"] = cur_content[:cand_off]
             self.messages = self.messages[: m_pos + 1]
             prompt_text = cand_txt.strip()
             removed_count = removed_tail + 1
@@ -1512,15 +1718,11 @@ class Agent:
                 self.last_said = text_of(m.get("content", ""))
                 break
         self.pending_learn = None
+        self.last_task = prompt_text
+        self._last_task_recorded = False
         self._ensure_system()
         self.used = (len(self.system) + sum(len(text_of(m.get("content", ""))) for m in self.messages)) // 4
-        self.last_answer = ""
-        for m in reversed(self.messages):
-            if m.get("role") == "assistant":
-                t = text_of(m.get("content", ""))
-                if not extract(t):
-                    self.last_answer = t.strip()
-                    break
+        self.last_answer = self._find_last_answer()
         if self.messages or self.tasks:
             self.save_session(include_namespace=False)
         elif self.session_id:
@@ -1610,12 +1812,7 @@ class Agent:
         task_exec_s = 0.0
         task_early_cuts = 0
         task_spec_saved = 0.0
-        allow_spec = bool(
-            final
-            and self.confirm is None
-            and getattr(self.session, "thread_safe_run", False)
-            and os.environ.get("WAZA_SPECULATIVE_EXEC", "1").strip().lower() not in ("0", "false", "no", "off")
-        )
+        allow_spec = bool(final and self.speculative_exec_enabled)
 
         def _make_result(answer, completed, turns):
             tok_s = (task_out_tok / task_gen_s) if (task_out_tok >= 4 and task_gen_s >= 0.05) else None
@@ -1689,8 +1886,7 @@ class Agent:
                                 kill()
                             except Exception:
                                 pass
-                        ev.wait(2.0)
-                        if getattr(self.session, "proc", None) is None:
+                        if ev.wait(2.0) and getattr(self.session, "proc", None) is None:
                             restart = getattr(self.session, "_restart", None)
                             if callable(restart):
                                 try:
@@ -1765,7 +1961,7 @@ class Agent:
                     acted, pending = False, answer
                     self._say(CHECK_DONE)
                     continue
-                elif final and not self.check_done and nudged < 2 and turn < max_turns and is_preamble(answer):
+                elif final and not self.check_done and nudged < 2 and turn < max_turns and is_preamble(answer, acted=acted):
                     nudged += 1
                     self.emit("note", answer)
                     self._say(PREAMBLE)
@@ -1859,9 +2055,13 @@ class Agent:
             return self.model(self.system, self.messages)
 
         ok = False
+        interrupted = False
         try:
             try:
                 reply = _invoke()
+            except KeyboardInterrupt:
+                interrupted = True
+                raise
             except Exception as e:
                 if not (self.auto_compact and too_long(e) and len(self.messages) > 1):
                     raise
@@ -1873,7 +2073,7 @@ class Agent:
             ok = True
         finally:
             if tracker is not None:
-                if ok:
+                if ok or interrupted:
                     tracker.finish()
                 else:
                     tracker.reset()
@@ -1999,18 +2199,31 @@ class Agent:
         if self.messages:
             self.session.archive([{"role": m["role"], "text": text_of(m["content"])} for m in self.messages])
 
-    def _say(self, text):
-        """Add a user turn. Returns the message it went into."""
+    def _say(self, content):
+        """Add a user turn (str or multimodal block list). Returns the message it went into."""
+        if isinstance(content, list):
+            text = text_of(content)
+            n_img = sum(1 for b in content if isinstance(b, dict) and b.get("type") == "image")
+            est_tok = len(text) // 4 + n_img * 1200
+        else:
+            text = str(content)
+            est_tok = len(text) // 4
         self.last_said = text
-        self.used += len(text) // 4
+        self.used += est_tok
         self._say_count += 1
         last = self.messages[-1] if self.messages else None
         if last and last["role"] == "user":  # e.g. after a turn cap or a compaction: never two user turns in a row
-            if isinstance(last.get("content"), str):
-                self._merged_user_turns.append((last, len(last["content"]), text))
-            last["content"] += f"\n\n{text}"
+            prev = last.get("content")
+            if isinstance(prev, str) and isinstance(content, str):
+                self._merged_user_turns.append((last, len(prev), content))
+                last["content"] = f"{prev}\n\n{content}"
+            else:
+                prev_blocks = [{"type": "text", "text": prev}] if isinstance(prev, str) else list(prev or [])
+                new_blocks = [{"type": "text", "text": f"\n\n{content}"}] if isinstance(content, str) else list(content)
+                self._merged_user_turns.append((last, len(prev_blocks), text))
+                last["content"] = prev_blocks + new_blocks
             return last
-        self.messages.append({"role": "user", "content": text})
+        self.messages.append({"role": "user", "content": content})
         return self.messages[-1]
 
     def _log(self, r):

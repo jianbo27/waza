@@ -206,6 +206,12 @@ nav a:hover {
   text-decoration: underline;
 }
 
+nav a[aria-current="page"] {
+  color: var(--signal);
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+}
+
 /* --- hero --- */
 
 .hero {
@@ -577,6 +583,21 @@ nav a:hover {
   color: var(--chalk-dim);
 }
 
+.commands-more {
+  margin-top: 18px;
+  font-size: 16px;
+}
+
+.commands-more a {
+  color: var(--signal);
+  text-decoration: none;
+  border-bottom: 1px solid rgba(255, 194, 14, 0.4);
+}
+
+.commands-more a:hover {
+  border-bottom-color: var(--signal);
+}
+
 .recording {
   margin: 0;
 }
@@ -587,189 +608,104 @@ nav a:hover {
   color: var(--chalk-dim);
 }
 
-/* --- workshop ASCII workbench stage --- */
+/* --- terminal transcript card --- */
 
-.ascii-stage {
-  position: relative;
-  min-height: 520px;
-  padding: 68px 26px 32px;
+.term-card {
   border-radius: 6px;
   overflow: hidden;
   background: #17231d;
-  border: 1px solid rgba(237, 239, 230, 0.14);
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  gap: 56px;
-  isolation: isolate;
+  border: 1px solid rgba(237, 239, 230, 0.16);
 }
 
-.ascii-beam {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-  z-index: 0;
-}
-
-.ascii-card {
-  position: relative;
-  z-index: 1;
-  border-radius: 6px;
-  overflow: hidden;
-  background: rgba(20, 30, 25, 0.95);
-  border: 1px solid rgba(237, 239, 230, 0.14);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
-}
-
-.ascii-banner {
+.term-bar {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 11px 16px;
-  font-size: 13.5px;
-  line-height: 1.35;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  font-family: var(--mono);
+  font-size: 12.5px;
   color: var(--chalk-dim);
-  background: rgba(46, 72, 59, 0.45);
+  background: rgba(255, 255, 255, 0.03);
   border-bottom: 1px solid rgba(237, 239, 230, 0.1);
 }
 
-.ascii-banner strong {
-  color: var(--chalk);
-  font-weight: 600;
-}
-
-.ascii-check {
-  color: #a9d86c;
-  font-weight: 700;
-}
-
-.ascii-meta {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 9px 16px;
-  font-family: var(--mono);
-  font-size: 12px;
-  color: rgba(237, 239, 230, 0.56);
-  border-bottom: 1px solid rgba(237, 239, 230, 0.06);
-}
-
-.ascii-meta-icon {
-  color: rgba(237, 239, 230, 0.42);
-}
-
-.ascii-code {
-  list-style: none;
-  margin: 0;
-  padding: 16px 16px 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  font-family: var(--mono);
-  font-size: 12.5px;
-  line-height: 1.55;
-  color: #dfe4da;
-}
-
-.ascii-line {
-  display: flex;
-  align-items: baseline;
-  gap: 12px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.ascii-line code {
-  flex: 1 1 auto;
-  min-width: 0;
-  font-size: 12.5px;
-  color: inherit;
-  background: none;
-  padding: 0;
-  white-space: pre;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.ascii-tick {
-  flex: 0 0 auto;
-  color: rgba(169, 216, 108, 0.25);
-  transition: color 240ms ease-out;
-}
-
-.ascii-line.lit .ascii-tick {
-  color: #b4e27a;
-}
-
-.ascii-line .tok-prompt {
-  color: #8fd6c8;
-  font-weight: 600;
-}
-
-.ascii-line .tok-dim {
-  color: rgba(237, 239, 230, 0.54);
-}
-
-.ascii-line .tok-made {
+.term-title {
   color: var(--signal);
   font-weight: 500;
 }
 
-.ascii-glyphs {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-  mix-blend-mode: screen;
-  z-index: 2;
+.term-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.ascii-footer {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 16px;
-}
-
-.ascii-tagline {
+.term-card pre {
   margin: 0;
-  font: 500 22px/1.22 var(--text);
-  letter-spacing: -0.02em;
+  padding: 16px;
+  font-family: var(--mono);
+  font-size: 13px;
+  line-height: 1.68;
+  color: var(--chalk);
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.term-card .you {
+  color: #8fd6c8;
+  font-weight: 500;
+}
+
+.term-card b {
+  font-weight: 500;
+  color: var(--chalk-dim);
+}
+
+.term-card .out {
+  color: rgba(237, 239, 230, 0.62);
+}
+
+.term-card .made {
+  color: var(--signal);
+}
+
+.term-card .answer {
   color: var(--chalk);
 }
 
-.ascii-beacon {
-  position: relative;
-  width: 44px;
-  height: 44px;
+.term-composer {
   display: flex;
-  flex-direction: column;
   align-items: center;
-  justify-content: flex-end;
+  gap: 8px;
+  padding: 8px 16px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  border-top: 1px solid rgba(237, 239, 230, 0.14);
+  border-bottom: 1px solid rgba(237, 239, 230, 0.14);
+}
+
+.term-prompt {
+  color: #8fd6c8;
+  font-weight: 600;
   flex-shrink: 0;
 }
 
-.ascii-beacon-core {
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: var(--signal);
+.term-hint {
+  color: rgba(237, 239, 230, 0.56);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.ascii-beacon-base {
-  margin-top: 3px;
-  width: 24px;
-  height: 16px;
-  border: 1px solid rgba(237, 239, 230, 0.35);
-  border-top: 2px solid rgba(237, 239, 230, 0.65);
-  border-radius: 3px 3px 2px 2px;
-  background: linear-gradient(180deg, rgba(237, 239, 230, 0.14), rgba(18, 22, 19, 0.85));
+.term-rail {
+  padding: 7px 16px;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: rgba(237, 239, 230, 0.52);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* --- comparison --- */
@@ -912,12 +848,6 @@ nav a:hover {
   line-height: 0.95;
 }
 
-nav a[aria-current="page"] {
-  color: var(--signal);
-  text-decoration: underline;
-  text-decoration-thickness: 2px;
-}
-
 .release-ver a {
   text-decoration: none;
 }
@@ -1028,22 +958,8 @@ nav a[aria-current="page"] {
     display: none;
   }
 
-  .ascii-stage {
-    min-height: 400px;
-    padding: 36px 16px 24px;
-    gap: 32px;
-  }
-
-  .ascii-code {
+  .term-card pre {
     padding: 12px;
-    font-size: 11.5px;
-  }
-
-  .ascii-line {
-    gap: 8px;
-  }
-
-  .ascii-line code {
     font-size: 11.5px;
   }
 

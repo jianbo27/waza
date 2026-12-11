@@ -187,6 +187,7 @@ def _scan_workspace_files(root, limit=2000, *, force=False):
 USAGE = """\
 waza                      open the terminal UI
   waza --resume [ID]        resume the last (or a specific) saved session
+  waza --worktree [NAME]    work in an isolated git worktree (.waza/worktrees/NAME)
   waza -p "task"            run one task; the answer goes to stdout
   waza --goal "goal"        work in rounds until a check shows the goal is met
   waza tools                the tools waza has made, most used first
@@ -213,6 +214,9 @@ COMMANDS = {
     "/review": "/review [BASE|--staged|PATH]  code review current git changes for bugs, edge cases, and security",
     "/commit": "/commit [-a|--all] [HINT]  draft a conventional commit message from git diff and commit on approval",
     "/init": "/init [--force] [WAZA.md|AGENTS.md]  inspect this repository and write project instructions",
+    "/memory": "/memory [add|global|search|rm|clear]  persistent project & global memory across sessions (0 tokens)",
+    "/mcp": "/mcp [list|tools [SERVER]|add NAME CMD...|rm NAME|reload]  external MCP servers callable from Python (0 tokens)",
+    "/worktree": "/worktree [list|new [NAME]|switch NAME|rm NAME]  isolate work in a git worktree & branch (0 tokens)",
     "/usage": "tokens this session and all time, and how much code tasks take over time",
     "/cost": "estimated USD cost this session and all time, including prompt-cache savings",
     "/compact": "/compact [focus]  replace the conversation with a short note to free context; variables stay",
@@ -226,16 +230,16 @@ COMMANDS = {
     "/disconnect": "/disconnect NAME  forget a provider you connected",
     "/sandbox": "/sandbox [on|off|net|e2b|daytona|sync|pull]  manage local OS or cloud (E2B / Daytona) sandbox",
     "/permission": "/permission [ask|auto|bypass]  ask before code, auto-run, or bypass all checks; Shift+Tab cycles",
-    "/code": "/code [N|fold|expand|list]  expand or fold Python code blocks (Ctrl-O expands latest)",
+    "/code": "/code [N|fold|expand|list]  expand or fold Python code blocks (Ctrl+O expands latest)",
     "/theme": "/theme [NAME]  choose a color theme for the terminal UI (live preview in picker)",
     "/resume": "/resume [ID|last]  resume a saved session (messages, goal and Python namespace)",
     "/fork": "/fork [TITLE]  branch this conversation + live Python namespace into a new session",
     "/rename": "/rename TITLE  give this session a custom title for /resume and /search",
-    "/search": "/search QUERY  full-text search across saved sessions and jump straight in",
+    "/search": "/search QUERY  full-text search across saved sessions and resume one",
     "/skills": "/skills [NAME|show NAME|off|list]  discover and activate SKILL.md agent skills",
     "/import": "/import [claude|codex|last|PATH]  import a Claude Code or Codex CLI session",
-    "/learn": "/learn [now|auto on|auto off]  extract a tested tool on demand without blocking input",
-    "/copy": "/copy [answer|code|#N]  copy latest answer or Python block to clipboard (Ctrl-Y copies answer)",
+    "/learn": "/learn [now|auto on|auto off]  extract a tested tool on demand, or toggle automatic reflection",
+    "/copy": "/copy [answer|code|#N]  copy latest answer or Python block to clipboard (Ctrl+Y copies answer)",
     "/share": "/share [answer|html [PATH]|gist]  copy shareable Q&A card, export standalone HTML, or create secret Gist",
     "/export": "/export [PATH]  export this conversation and code blocks to Markdown",
     "/pin": "/pin [NOTE|@file|rm N|clear]  pin context that survives /compact, /resume, and /fork",
@@ -243,13 +247,13 @@ COMMANDS = {
     "/rewind": "/rewind [NAME|#N] [--files]  rewind conversation and namespace (and optionally git files) to a checkpoint",
     "/test": "/test [ARGS|--fix]  auto-detect and run project tests locally (0 tokens)",
     "/fix": "/fix [HINT]  send the last failed /test or !<cmd> output to waza to diagnose and fix",
-    "/diff": "/diff [args]  show workspace git status and diff without using tokens",
+    "/diff": "/diff [args]  show workspace git status and diff (0 tokens)",
     "/context": "inspect token breakdown across system, skills, messages, outputs and cache",
     "/perf": "live speed telemetry: TTFT, tok/s, prompt-cache hit rate, early cuts and speculative exec (0 tokens)",
     "/doctor": "diagnose TUI, sandbox, Python, providers, tools, skills, sessions and git (0 tokens)",
     "/update": "/update [check|now]  check for new waza releases and upgrade",
     "/retry": "/retry [NUDGE]  re-run the last prompt cleanly (optional extra instruction)",
-    "/undo": "rewind the last user prompt and reply, keeping earlier cache prefix",
+    "/undo": "rewind the last user prompt and reply, keeping the earlier cache prefix",
     "/clear": "start a new conversation; variables and tools stay",
     "/exit": "quit",
 }
@@ -295,92 +299,362 @@ def _is_sensitive_path(path: Path) -> bool:
         return False
 
 
+_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+_MAX_IMAGE_BYTES = 5 * 1024 * 1024
+_MAX_ATTACH_IMAGES = 4
+
+
+def _sniff_image_media_type(data: bytes) -> str | None:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _load_image_block(path: Path, label: str = "") -> tuple[dict | None, str | None]:
+    """Read an image file safely (no symlinks, no secret dirs, magic-byte verified) into a canonical image block."""
+    import base64
+
+    if path.is_symlink():
+        return None, f"refused symlink image {label or path.name}"
+    if not path.is_file():
+        return None, f"image not found: {label or path}"
+    if _is_sensitive_path(path):
+        return None, f"skipped sensitive file {label or path.name}"
+    try:
+        st = path.stat()
+        if st.st_size == 0:
+            return None, f"image is empty: {label or path.name}"
+        if st.st_size > _MAX_IMAGE_BYTES:
+            mb = st.st_size / (1024 * 1024)
+            return None, f"image too large ({mb:.1f} MB > 5 MB limit): {label or path.name}"
+        raw = path.read_bytes()
+    except OSError as e:
+        return None, f"could not read image {label or path.name}: {e}"
+    mt = _sniff_image_media_type(raw)
+    if mt is None:
+        return None, f"unsupported or corrupt image file: {label or path.name} (supported: png, jpg, webp, gif)"
+    return {
+        "type": "image",
+        "source": {"type": "base64", "media_type": mt, "data": base64.b64encode(raw).decode("ascii")},
+        "_label": label or path.name,
+        "_bytes": len(raw),
+    }, None
+
+
+def _read_clipboard_image() -> tuple[dict | None, str | None]:
+    """Read a PNG image from the OS clipboard (macOS pngpaste/osascript or Linux wl-paste/xclip)."""
+    import base64
+    import shutil
+    import subprocess
+    import tempfile
+
+    raw: bytes | None = None
+    if sys.platform == "darwin":
+        if shutil.which("pngpaste"):
+            try:
+                cp = subprocess.run(["pngpaste", "-"], capture_output=True, timeout=5)
+                if cp.returncode == 0 and cp.stdout:
+                    raw = cp.stdout
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if raw is None and shutil.which("osascript"):
+            with tempfile.TemporaryDirectory(prefix="waza-clip-") as td:
+                tmp = Path(td) / "clip.png"
+                script = (
+                    f'set f to open for access POSIX file "{tmp}" with write permission\n'
+                    "try\n"
+                    "  set d to the clipboard as «class PNGf»\n"
+                    "  write d to f\n"
+                    "  close access f\n"
+                    "on error\n"
+                    "  close access f\n"
+                    "  error number -1\n"
+                    "end try"
+                )
+                try:
+                    cp = subprocess.run(["osascript", "-e", script], capture_output=True, timeout=5)
+                    if cp.returncode == 0 and tmp.is_file():
+                        raw = tmp.read_bytes()
+                except (OSError, subprocess.SubprocessError):
+                    pass
+    else:
+        for cmd in (["wl-paste", "--no-newline", "--type", "image/png"], ["xclip", "-selection", "clipboard", "-t", "image/png", "-o"]):
+            if shutil.which(cmd[0]):
+                try:
+                    cp = subprocess.run(cmd, capture_output=True, timeout=5)
+                    if cp.returncode == 0 and cp.stdout:
+                        raw = cp.stdout
+                        break
+                except (OSError, subprocess.SubprocessError):
+                    pass
+    if not raw:
+        return None, "no image found in clipboard (copy a screenshot first, drag an image path, or use @image.png)"
+    if len(raw) > _MAX_IMAGE_BYTES:
+        return None, f"clipboard image too large ({len(raw) / (1024 * 1024):.1f} MB > 5 MB limit)"
+    mt = _sniff_image_media_type(raw)
+    if mt is None:
+        return None, "clipboard data is not a recognized PNG/JPEG/WEBP/GIF image"
+    return {
+        "type": "image",
+        "source": {"type": "base64", "media_type": mt, "data": base64.b64encode(raw).decode("ascii")},
+        "_label": "clipboard.png",
+        "_bytes": len(raw),
+    }, None
+
+
+def _read_clipboard_text() -> str | None:
+    """Read plain text from the OS clipboard (used when Ctrl+V has text instead of an image)."""
+    import shutil
+    import subprocess
+
+    cmds = (
+        [["pbpaste"]]
+        if sys.platform == "darwin"
+        else [["wl-paste", "--no-newline"], ["xclip", "-selection", "clipboard", "-o"], ["xsel", "--clipboard", "--output"]]
+    )
+    for cmd in cmds:
+        if shutil.which(cmd[0]):
+            try:
+                cp = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3)
+                if cp.returncode == 0 and cp.stdout:
+                    return cp.stdout
+            except (OSError, subprocess.SubprocessError):
+                pass
+    return None
+
+
+def _read_clipboard_paste() -> tuple[str, dict | str | None, str | None]:
+    """Read an image or text from the clipboard without spawning pbpaste twice.
+
+    Returns ("image", block, None), ("text", text, None), or ("empty", None, error_message).
+    """
+    import shutil
+
+    checked_text = False
+    if sys.platform == "darwin" and not shutil.which("pngpaste"):
+        checked_text = True
+        clip_text = _read_clipboard_text()
+        if clip_text:
+            return "text", clip_text, None
+    blk, err = _read_clipboard_image()
+    if blk is not None:
+        return "image", blk, None
+    if not checked_text:
+        clip_text = _read_clipboard_text()
+        if clip_text:
+            return "text", clip_text, None
+    return "empty", None, err
+
+
+_DRAGGED_IMAGE_RE = re.compile(
+    r"""(?P<quoted>['"]([^'"]+\.(?:png|jpe?g|webp|gif))['"])"""
+    r"""|(?P<uri>file://[^\s'"]+\.(?:png|jpe?g|webp|gif))"""
+    r"""|(?P<bare>(?:~/|/|(?:\.\.?/)|(?:[^\s'"\\@]|\\.)+/)(?:[^\s'"\\@]|\\.)+\.(?:png|jpe?g|webp|gif))""",
+    re.IGNORECASE,
+)
+
+
+def _extract_pasted_image_paths(
+    text: str,
+    cwd: Path,
+    *,
+    existing_count: int = 0,
+    seen_paths: set[str] | None = None,
+) -> tuple[str, list[dict], list[str], list[str]]:
+    """Detect dragged or pasted image file paths (quoted, backslash-escaped, file://, or path-prefixed) in prompt text."""
+    from urllib.parse import unquote, urlparse
+
+    if not text:
+        return text, [], [], []
+    images: list[dict] = []
+    labels: list[str] = []
+    warnings: list[str] = []
+    seen = set(seen_paths) if seen_paths else set()
+    spans_to_strip: list[tuple[int, int]] = []
+
+    for m in _DRAGGED_IMAGE_RE.finditer(text):
+        start, end = m.span()
+        # Skip @mention tokens already handled by the @file scanner.
+        if start > 0 and text[start - 1] == "@":
+            continue
+        if m.group("quoted"):
+            raw_path = m.group(2)
+        elif m.group("uri"):
+            raw_path = unquote(urlparse(m.group("uri")).path)
+        else:
+            raw_path = re.sub(r"\\(.)", r"\1", m.group("bare"))
+        if not raw_path:
+            continue
+        p = Path(raw_path).expanduser()
+        if not p.is_absolute():
+            p = cwd / p
+        if not p.exists() and not p.is_symlink():
+            continue
+        try:
+            norm_key = str(p.resolve())
+        except OSError:
+            norm_key = str(p)
+        if norm_key in seen:
+            spans_to_strip.append((start, end))
+            continue
+        seen.add(norm_key)
+        if existing_count + len(images) >= _MAX_ATTACH_IMAGES:
+            warnings.append(f"image limit ({_MAX_ATTACH_IMAGES}) reached; skipped {p.name}")
+            continue
+        blk, err = _load_image_block(p, label=p.name)
+        if err:
+            warnings.append(err)
+            continue
+        if blk is not None:
+            images.append(blk)
+            labels.append(f"{p.name} (image)")
+            spans_to_strip.append((start, end))
+
+    if not images:
+        return text, [], [], warnings
+    # Keep surrounding user prose clean; if only paths were dropped, supply a clear default instruction.
+    out_parts: list[str] = []
+    cursor = 0
+    for s, e in spans_to_strip:
+        out_parts.append(text[cursor:s])
+        cursor = e
+    out_parts.append(text[cursor:])
+    cleaned = " ".join("".join(out_parts).split()).strip()
+    if not cleaned:
+        cleaned = "Inspect the attached image." if len(images) == 1 else "Inspect the attached images."
+    return cleaned, images, labels, warnings
+
+
+def expand_at_mentions_full(text, cwd=None, *, existing_images: int = 0):
+    """Resolve workspace `@path`, `@path:start-end`, `@image.png`, and dragged/pasted image paths.
+
+    Returns (expanded_text, attached_labels, warnings, image_blocks).
+    """
+    if not text:
+        return text, [], [], []
+    root = Path(cwd or Path.cwd()).resolve()
+    attached: list[tuple[str, str]] = []
+    attached_images: list[dict] = []
+    seen_image_paths: set[str] = set()
+    image_labels: list[str] = []
+    warnings: list[str] = []
+    seen: set[tuple[str, tuple[int, int] | None]] = set()
+    budget_left = _MAX_ATTACH_TOTAL
+
+    if "@" in text:
+        for m in _AT_MENTION_RE.finditer(text):
+            raw = m.group(1)
+            cand = raw
+            line_range: tuple[int, int] | None = None
+
+            def _resolve_candidate(tok):
+                rm = _AT_RANGE_RE.match(tok)
+                if rm:
+                    p_str = rm.group(1)
+                    s = max(1, int(rm.group(2)))
+                    e = max(s, int(rm.group(3))) if rm.group(3) else s
+                    return p_str, (s, e)
+                return tok, None
+
+            rel_str, line_range = _resolve_candidate(cand)
+            raw_target = root / rel_str
+            target = raw_target.resolve()
+            if not target.is_file():
+                trimmed = cand.rstrip(",.;:)]?!")
+                if trimmed and trimmed != cand:
+                    rel_str, line_range = _resolve_candidate(trimmed)
+                    raw_target = root / rel_str
+                    target = raw_target.resolve()
+            if not target.is_file():
+                continue
+            if raw_target.is_symlink() and raw_target.suffix.lower() in _IMAGE_EXTS:
+                warnings.append(f"refused symlink image @{rel_str}")
+                continue
+            try:
+                rel_path = target.relative_to(root).as_posix()
+            except ValueError:
+                continue
+            key = (rel_path, line_range)
+            if key in seen:
+                continue
+            seen.add(key)
+            if _is_sensitive_path(target):
+                warnings.append(f"skipped sensitive file @{rel_path} (use read() in Python explicitly if needed)")
+                continue
+            if line_range is None and target.suffix.lower() in _IMAGE_EXTS:
+                if existing_images + len(attached_images) >= _MAX_ATTACH_IMAGES:
+                    warnings.append(f"image limit ({_MAX_ATTACH_IMAGES}) reached; skipped @{rel_path}")
+                    continue
+                blk, err = _load_image_block(raw_target, label=rel_path)
+                if err:
+                    warnings.append(err)
+                elif blk is not None:
+                    attached_images.append(blk)
+                    seen_image_paths.add(str(target))
+                    image_labels.append(f"{rel_path} (image)")
+                continue
+            cap = min(_MAX_ATTACH_FILE, budget_left)
+            if cap <= 0:
+                warnings.append(f"attachment budget full; skipped @{rel_path}")
+                continue
+            try:
+                with open(target, "rb") as f:
+                    head = f.read(8192)
+                    if b"\x00" in head:
+                        warnings.append(f"skipped binary file @{rel_path}")
+                        continue
+                    if line_range is None:
+                        max_bytes = cap * 4 + 1
+                        rest = f.read(max(0, max_bytes - len(head)))
+                        raw_bytes = head + rest
+                    else:
+                        # Stream-bounded read for @file:start-end so multi-GB files never exhaust RAM.
+                        rest = f.read(max(0, 2_000_000 - len(head)))
+                        raw_bytes = head + rest
+            except OSError:
+                continue
+            content = raw_bytes.decode("utf-8", errors="replace")
+            header = rel_path
+            if line_range is not None:
+                s, e = line_range
+                lines = content.splitlines()
+                sliced = lines[s - 1 : e]
+                content = "\n".join(sliced)
+                header = f"{rel_path} (lines {s}-{min(e, len(lines))})"
+            if len(content) > cap:
+                content = content[:cap].rstrip() + f"\n... [truncated at {cap} chars]"
+            budget_left -= len(content)
+            attached.append((header, content))
+
+    text_after_imgs, dragged_imgs, dragged_labels, dragged_warns = _extract_pasted_image_paths(
+        text, root, existing_count=existing_images + len(attached_images), seen_paths=seen_image_paths
+    )
+    attached_images.extend(dragged_imgs)
+    image_labels.extend(dragged_labels)
+    warnings.extend(dragged_warns)
+
+    labels = [hdr for hdr, _ in attached] + image_labels
+    if not attached:
+        return text_after_imgs, labels, warnings, attached_images
+    blocks = [f"--- {hdr} ---\n{body}" for hdr, body in attached]
+    expanded = f"{text_after_imgs}\n\n<attached_files>\n" + "\n\n".join(blocks) + "\n</attached_files>"
+    return expanded, labels, warnings, attached_images
+
+
 def expand_at_mentions(text, cwd=None):
     """Resolve workspace `@path` and `@path:start-end` mentions into an `<attached_files>` block.
 
     Returns (expanded_text, attached_labels, warnings). Skips missing paths, paths outside cwd,
     binary files, and sensitive secret files (.env, private keys).
     """
-    if not text or "@" not in text:
-        return text, [], []
-    root = Path(cwd or Path.cwd()).resolve()
-    attached: list[tuple[str, str]] = []
-    warnings: list[str] = []
-    seen: set[tuple[str, tuple[int, int] | None]] = set()
-    budget_left = _MAX_ATTACH_TOTAL
-
-    for m in _AT_MENTION_RE.finditer(text):
-        raw = m.group(1)
-        cand = raw
-        line_range: tuple[int, int] | None = None
-
-        def _resolve_candidate(tok):
-            rm = _AT_RANGE_RE.match(tok)
-            if rm:
-                p_str = rm.group(1)
-                s = max(1, int(rm.group(2)))
-                e = max(s, int(rm.group(3))) if rm.group(3) else s
-                return p_str, (s, e)
-            return tok, None
-
-        rel_str, line_range = _resolve_candidate(cand)
-        target = (root / rel_str).resolve()
-        if not target.is_file():
-            trimmed = cand.rstrip(",.;:)]?!")
-            if trimmed and trimmed != cand:
-                rel_str, line_range = _resolve_candidate(trimmed)
-                target = (root / rel_str).resolve()
-        if not target.is_file():
-            continue
-        try:
-            rel_path = target.relative_to(root).as_posix()
-        except ValueError:
-            continue
-        key = (rel_path, line_range)
-        if key in seen:
-            continue
-        seen.add(key)
-        if _is_sensitive_path(target):
-            warnings.append(f"skipped sensitive file @{rel_path} (use read() in Python explicitly if needed)")
-            continue
-        cap = min(_MAX_ATTACH_FILE, budget_left)
-        if cap <= 0:
-            warnings.append(f"attachment budget full; skipped @{rel_path}")
-            continue
-        try:
-            with open(target, "rb") as f:
-                head = f.read(8192)
-                if b"\x00" in head:
-                    warnings.append(f"skipped binary file @{rel_path}")
-                    continue
-                if line_range is None:
-                    max_bytes = cap * 4 + 1
-                    rest = f.read(max(0, max_bytes - len(head)))
-                    raw_bytes = head + rest
-                else:
-                    # Stream-bounded read for @file:start-end so multi-GB files never exhaust RAM.
-                    rest = f.read(max(0, 2_000_000 - len(head)))
-                    raw_bytes = head + rest
-        except OSError:
-            continue
-        content = raw_bytes.decode("utf-8", errors="replace")
-        header = rel_path
-        if line_range is not None:
-            s, e = line_range
-            lines = content.splitlines()
-            sliced = lines[s - 1 : e]
-            content = "\n".join(sliced)
-            header = f"{rel_path} (lines {s}-{min(e, len(lines))})"
-        if len(content) > cap:
-            content = content[:cap].rstrip() + f"\n... [truncated at {cap} chars]"
-        budget_left -= len(content)
-        attached.append((header, content))
-
-    if not attached:
-        return text, [], warnings
-    blocks = [f"--- {hdr} ---\n{body}" for hdr, body in attached]
-    expanded = f"{text}\n\n<attached_files>\n" + "\n\n".join(blocks) + "\n</attached_files>"
-    return expanded, [hdr for hdr, _ in attached], warnings
+    expanded, labels, warnings, _ = expand_at_mentions_full(text, cwd=cwd)
+    return expanded, labels, warnings
 
 SWARM = (
     "{task}\n\n"
@@ -529,10 +803,11 @@ class Ui:
                 return ""
         return self.line(prompt)
 
-    def line(self, prompt):
+    def line(self, prompt, *, default: str = ""):
         self.f.write(prompt)
         self.f.flush()
-        return sys.stdin.readline().strip()
+        raw = sys.stdin.readline().strip()
+        return raw if raw else default
 
     def event(self, kind, data):
         if kind == "action":
@@ -656,16 +931,105 @@ def looks_like_sandbox_net_block(text: str) -> bool:
     return bool(_NET_BLOCK_PERM_RE.search(s) and _NET_BLOCK_CTX_RE.search(s))
 
 
-def run_task(agent, ui, task):
+_READONLY_MUTATING_FUNCS = frozenset({"write", "edit", "edit_many", "make_tool"})
+_READONLY_MUTATING_ATTRS = frozenset({"write_text", "write_bytes", "unlink", "rmdir", "rmtree", "rename", "mkdir", "makedirs", "touch"})
+_READONLY_OS_SHUTIL_MUTATING = frozenset(
+    {"remove", "replace", "unlink", "rename", "renames", "mkdir", "makedirs", "rmdir", "removedirs", "chmod", "chown", "truncate", "symlink", "link", "copy", "copy2", "copyfile", "copytree", "move", "rmtree"}
+)
+_READONLY_SH_QUOTES_RE = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
+_READONLY_MUTATING_SH_RE = re.compile(
+    r"(?:^|[;&|]\s*)"
+    r"(?:rm|mv|cp|touch|mkdir|rmdir|chmod|chown|install|tee|truncate|dd|"
+    r"sed\s+-i|perl\s+-[^\n]*i|"
+    r"git(?:\s+-C\s+\S+|\s+--git-dir(?:=\S+|\s+\S+))*\s+"
+    r"(?:add|commit|checkout|switch|reset|clean|apply|rm|mv|push|merge|rebase|cherry-pick|stash(?:\s+(?:push|pop|drop|apply))?))\b"
+    r"|(?:[0-9]*)(?:>>?)\s*(?!&\d+\b|/dev/null\b)",
+    re.I | re.M,
+)
+
+
+def _code_looks_mutating(code: str) -> bool:
+    """AST + shell check blocking workspace writes during read-only /plan and /review without restarting the worker."""
+    import ast
+
+    def _mode_is_write(node: ast.Call, pos_idx: int) -> bool:
+        mode_node = node.args[pos_idx] if len(node.args) > pos_idx else next(
+            (kw.value for kw in node.keywords if kw.arg == "mode"), None
+        )
+        return isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str) and any(
+            ch in mode_node.value for ch in ("w", "a", "x", "+")
+        )
+
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Name):
+                if fn.id in _READONLY_MUTATING_FUNCS:
+                    return True
+                if fn.id == "sh":
+                    arg0 = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "cmd"), None)
+                    if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                        unquoted = _READONLY_SH_QUOTES_RE.sub(" ", arg0.value)
+                        if _READONLY_MUTATING_SH_RE.search(unquoted):
+                            return True
+                if fn.id == "open" and _mode_is_write(node, 1):
+                    return True
+            elif isinstance(fn, ast.Attribute):
+                if fn.attr in _READONLY_MUTATING_ATTRS:
+                    return True
+                if fn.attr == "open":
+                    if _mode_is_write(node, 0) or _mode_is_write(node, 1):
+                        return True
+                    if isinstance(fn.value, ast.Name) and fn.value.id == "os":
+                        return True
+                if isinstance(fn.value, ast.Name) and fn.value.id in ("os", "shutil", "pathlib") and fn.attr in _READONLY_OS_SHUTIL_MUTATING:
+                    return True
+                if isinstance(fn.value, ast.Name) and fn.value.id == "subprocess" and fn.attr in ("run", "Popen", "call", "check_call", "check_output"):
+                    return True
+    return False
+
+
+def sandbox_description(agent, permission: str = "ask") -> tuple[str, str, bool]:
+    """Return (short_label, long_description, is_sandboxed) consistently across nsh and Classic TUI."""
+    if permission == "bypass":
+        return "no sandbox", "not sandboxed (bypass mode — full host permissions)", False
+    pol = agent.policy if agent.policy is not None else getattr(agent, "_saved_policy", None)
+    if pol is None:
+        return "no sandbox", "not sandboxed (full host permissions)", False
+    if getattr(pol, "is_remote", False):
+        cname = "E2B" if pol.provider == "e2b" else "Daytona"
+        sid = getattr(agent.session, "sandbox_id", "")
+        tmpl = f" · {pol.template}" if pol.template else ""
+        desc = f"{cname} cloud sandbox{tmpl}" + (f" · {sid[:12]}" if sid else "")
+    else:
+        net = "network allowed" if pol.network else "no network"
+        dirs = ", ".join(tilde(p) for p in pol.write) or "temp only"
+        desc = f"sandboxed · writes in {dirs} and temp · {net}"
+    label = pol.label() if agent.policy is None else sandbox_label(agent)
+    return label, desc, True
+
+
+def run_task(agent, ui, task, *, readonly: bool = False, images: list[dict] | None = None):
     if isinstance(agent.model, models.Unconnected):  # nothing to ask yet: say how to get a model
         ui.warn(waiting_line(agent.model))
-        return
+        return None
     if hasattr(ui, "clear_prediction"):
         ui.clear_prediction()
     if not sync_permission(agent, ui):
-        return
+        return None
     agent.last_task = task
-    prompt, attached, warnings = expand_at_mentions(task)
+    agent._last_task_readonly = bool(readonly)
+    taker = getattr(ui, "take_staged_images", None)
+    staged_images = taker() if callable(taker) else []
+    pre_count = len(staged_images) + len(images or ())
+    prompt, attached, warnings, mention_images = expand_at_mentions_full(task, existing_images=pre_count)
+    all_images = [*staged_images, *(images or []), *mention_images][:_MAX_ATTACH_IMAGES]
+    if staged_images:
+        attached = [*(f"{img.get('_label', 'image')} (image)" for img in staged_images), *attached]
     for w in warnings:
         ui.warn(w)
     if attached:
@@ -673,17 +1037,30 @@ def run_task(agent, ui, task):
     before_msgs = len(agent.messages)
     before_say = getattr(agent, "_say_count", 0)
     start = time.monotonic()
+    orig_confirm = agent.confirm
+    if readonly:
+        # Enforce read-only without restarting the sandbox worker (preserving live variables & prompt cache).
+        def _ro_confirm(code, _orig=orig_confirm):
+            if _code_looks_mutating(code):
+                ui.warn("blocked workspace write in read-only mode")
+                return False
+            return _orig(code) if callable(_orig) else True
+
+        agent.confirm = _ro_confirm
     try:
         with _busy(ui):
-            r = agent.run(prompt)
+            r = agent.run(prompt, images=all_images or None)
     except KeyboardInterrupt:
         agent._last_task_recorded = len(agent.messages) > before_msgs or getattr(agent, "_say_count", 0) > before_say
         ui.warn("interrupted — run /retry to try again")
-        return
+        return None
     except Exception as e:
         agent._last_task_recorded = len(agent.messages) > before_msgs or getattr(agent, "_say_count", 0) > before_say
         ui.warn(f"error: {type(e).__name__}: {e}{connect_hint(agent.model, e)}")
-        return
+        return None
+    finally:
+        if readonly:
+            agent.confirm = orig_confirm
     agent._last_task_recorded = len(agent.messages) > before_msgs or getattr(agent, "_say_count", 0) > before_say
     if r.actions > 0:
         refresh = getattr(ui, "refresh_files", None)
@@ -694,6 +1071,7 @@ def run_task(agent, ui, task):
     getattr(ui, "footer", ui.dim)(footer(r, time.monotonic() - start))
     if r.completed and r.answer and hasattr(ui, "start_predict"):
         ui.start_predict(agent, task, r.answer)
+    return r
 
 
 def help_text():
@@ -707,9 +1085,11 @@ def help_text():
 
 def goal_cmd(agent, ui, arg):
     g = agent.goal
-    if arg == "clear":
-        agent.goal = None
-        return ui.say("goal cleared" if g else "no goal to clear")
+    if arg.strip().lower() == "clear":
+        cleared = agent.clear_goal()
+        if hasattr(ui, "push_status"):
+            ui.push_status()
+        return ui.say("goal cleared" if cleared else "no goal to clear")
     if not arg and g is None:
         return ui.say("no goal yet; /goal GOAL sets one and starts on it")
     if not arg and g.met:
@@ -722,10 +1102,16 @@ def goal_cmd(agent, ui, arg):
         with _busy(ui):
             g = agent.pursue(arg or None, rounds=GOAL_ROUNDS)
     except KeyboardInterrupt:
+        if hasattr(ui, "push_status"):
+            ui.push_status()
         return ui.warn("goal paused; /goal carries on, /goal clear drops it")
     except Exception as e:
+        if hasattr(ui, "push_status"):
+            ui.push_status()
         return ui.warn(f"goal stopped: {type(e).__name__}: {e}")
-    if not g.met:
+    if hasattr(ui, "push_status"):
+        ui.push_status()
+    if not g.met and agent.goal is not None:
         ui.warn(f"goal not met after {g.rounds} rounds; /goal carries on, /goal clear drops it")
 
 
@@ -993,23 +1379,62 @@ def theme_picker(ui):
         theme_apply(ui, picked[1]["value"])
 
 
+def _replay_history_messages(agent) -> list[dict]:
+    """Return full chronological messages for UI replay, including pre-compaction transcript when compacted."""
+    msgs = list(getattr(agent, "messages", None) or [])
+    if getattr(agent, "compactions", 0) <= 0:
+        return msgs
+    tr = list(getattr(agent, "transcript", None) or [])
+    if not tr:
+        return msgs
+    referenced: set[int] = set()
+    for m in msgs:
+        txt = m.get("content", "")
+        if isinstance(txt, str) and "moved to transcript[" in txt:
+            for hit in re.findall(r"moved to transcript\[(\d+)\]", txt):
+                referenced.add(int(hit))
+    archived = [
+        {"role": item["role"], "content": item.get("text", item.get("content", ""))}
+        for idx, item in enumerate(tr)
+        if isinstance(item, dict) and item.get("role") in ("user", "assistant") and idx not in referenced
+    ]
+    return archived + msgs
+
+
+def _replay_or_sync(agent, ui, *, header: str = "", warns: list[str] | tuple[str, ...] = (), preview=(), messages=None, dim_header: bool = False):
+    """Replay full timeline in rich UIs (nsh) or sync code blocks + print summary in plain/classic UIs."""
+    warn_text = "; ".join(w for w in warns if w)
+    replayer = getattr(ui, "replay_messages", None)
+    if callable(replayer):
+        replayer(_replay_history_messages(agent) if messages is None else messages, header=header, warn=warn_text)
+        return
+    sync_blocks = getattr(ui, "sync_code_blocks", None)
+    if callable(sync_blocks):
+        sync_blocks(agent.messages)
+    if header:
+        (ui.dim if dim_header else ui.say)(header)
+    for w in warns:
+        if w:
+            ui.warn(w)
+    for role, text in preview:
+        ui.dim(f"  {role}: {text}")
+
+
 def resume_apply(agent, ui, query):
     """Restore a saved session into agent and tell the user what came back."""
-    info = agent.resume(query)
+    with _busy(ui):
+        ui.event("working", ("Resuming", str(query)))
+        info = agent.resume(query)
     if info is None:
         ui.warn(f"no saved session matching {query!r}")
         return False
-    if hasattr(ui, "sync_code_blocks"):
-        ui.sync_code_blocks(agent.messages)
     if hasattr(ui, "clear_prediction"):
         ui.clear_prediction()
     t_label = f"{info['tasks']} task{'s' if info['tasks'] != 1 else ''}"
     m_label = f"{info['messages']} message{'s' if info['messages'] != 1 else ''}"
-    ui.say(f"resumed {info['id']} · {t_label} · {m_label} · {k(info['used'])} tokens")
-    if info["lost"]:
-        ui.warn("these variables couldn't be restored: " + ", ".join(info["lost"]))
-    for role, text in info["preview"]:
-        ui.dim(f"  {role}: {text}")
+    summary = f"resumed {info['id']} · {t_label} · {m_label} · {k(info['used'])} tokens"
+    lost_warn = ("these variables couldn't be restored: " + ", ".join(info["lost"])) if info["lost"] else ""
+    _replay_or_sync(agent, ui, header=summary, warns=[lost_warn] if lost_warn else [], preview=info["preview"])
     return True
 
 
@@ -1058,7 +1483,7 @@ def resume_picker(agent, ui):
             "note": " · ".join(note_parts),
         }
         if mixed_dirs:
-            opt["group"] = "this directory" if s.get("cwd") == cwd else "other directories"
+            opt["group"] = "here" if s.get("cwd") == cwd else "other"
         options.append(opt)
     picked = ui.pick(
         "resume",
@@ -1180,16 +1605,13 @@ def _import_apply(agent, ui, path, source=None):
         ui.warn(f"couldn't read a Claude/Codex conversation from {path}")
         return False
     info = agent.import_conversation(parsed)
-    if hasattr(ui, "sync_code_blocks"):
-        ui.sync_code_blocks(agent.messages)
     if hasattr(ui, "clear_prediction"):
         ui.clear_prediction()
-    ui.say(
+    summary = (
         f"imported {info['source']} session {info['source_id']} -> {info['id']} · "
         f"{info['messages']} messages · ~{k(info['used'])} tokens"
     )
-    for role, text in info["preview"]:
-        ui.dim(f"  {role}: {text}")
+    _replay_or_sync(agent, ui, header=summary, preview=info["preview"], messages=agent.messages)
     return True
 
 
@@ -1412,33 +1834,22 @@ def _all_code_blocks(agent, ui):
     blocks = list(getattr(ui, "code_blocks", ()) or ())
     if blocks:
         return blocks
-    from .agent import BLOCK
+    from .agent import extract
     from .compact import text_of
 
     out = []
     for m in agent.messages:
         if m.get("role") == "assistant":
-            for b in BLOCK.findall(text_of(m.get("content", ""))):
-                s = b.strip("\n")
-                if s:
-                    out.append(s)
+            src = extract(text_of(m.get("content", "")))
+            if src:
+                out.append(src)
     return out
 
 
 def copy_cmd(agent, ui, arg):
     norm = arg.strip().lower()
     if norm in ("", "answer", "last"):
-        text = getattr(agent, "last_answer", "") or ""
-        if not text:
-            from .agent import extract
-            from .compact import text_of
-
-            for m in reversed(agent.messages):
-                if m.get("role") == "assistant":
-                    t = text_of(m.get("content", "")).strip()
-                    if t and not extract(t):
-                        text = t
-                        break
+        text = getattr(agent, "last_answer", "") or agent._find_last_answer()
         if not text:
             return ui.dim("no answer to copy yet")
         what = "latest answer"
@@ -1466,17 +1877,9 @@ def copy_cmd(agent, ui, arg):
 
 def _latest_qa(agent):
     """Return (last_prompt, last_answer) from agent state/messages."""
-    from .agent import extract
     from .compact import text_of
 
-    answer = getattr(agent, "last_answer", "") or ""
-    if not answer:
-        for m in reversed(agent.messages):
-            if m.get("role") == "assistant":
-                t = text_of(m.get("content", "")).strip()
-                if t and not extract(t):
-                    answer = t
-                    break
+    answer = getattr(agent, "last_answer", "") or agent._find_last_answer()
     prompt = ""
     if getattr(agent, "tasks", None):
         prompt = str(agent.tasks[-1]).strip()
@@ -1679,18 +2082,18 @@ def rewind_cmd(agent, ui, arg):
     info = agent.rewind(query or "last", restore_files=restore_files)
     if info is None:
         return ui.warn(f"no checkpoint matching {query!r}")
-    if hasattr(ui, "sync_code_blocks"):
-        ui.sync_code_blocks(agent.messages)
     if hasattr(ui, "clear_prediction"):
         ui.clear_prediction()
     file_note = " · restored git files" if info["files_restored"] else ""
-    ui.say(f"rewound to checkpoint #{info['index']} {info['name']!r} ({info['messages']} msgs{file_note})")
+    summary = f"rewound to checkpoint #{info['index']} {info['name']!r} ({info['messages']} msgs{file_note})"
+    warns = []
     if restore_files and not info["has_git_ref"]:
-        ui.warn("no git snapshot was stored for this checkpoint (outside a git repo)")
+        warns.append("no git snapshot was stored for this checkpoint (outside a git repo)")
     elif restore_files and not info["files_restored"]:
-        ui.warn("git checkout failed; tracked files were not restored")
+        warns.append("git checkout failed; tracked files were not restored")
     if info["lost"]:
-        ui.warn("variables not restored: " + ", ".join(info["lost"]))
+        warns.append("variables not restored: " + ", ".join(info["lost"]))
+    _replay_or_sync(agent, ui, header=summary, warns=warns)
 
 
 def rewind_picker(agent, ui):
@@ -1959,6 +2362,15 @@ def diff_cmd(ui, arg):
         ui.say(shown)
 
 
+def _unquote_diff_path(raw: str) -> str:
+    s = raw.strip().split("\t", 1)[0].strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        s = s[1:-1]
+    if s.startswith(("a/", "b/")):
+        s = s[2:]
+    return s
+
+
 def _strip_sensitive_diff(diff_text: str) -> tuple[str, list[str]]:
     """Drop diff sections touching sensitive credential files so /review and /commit never leak secrets."""
     if not diff_text:
@@ -1966,29 +2378,55 @@ def _strip_sensitive_diff(diff_text: str) -> tuple[str, list[str]]:
     kept: list[str] = []
     skipped: list[str] = []
     cur_lines: list[str] = []
-    cur_skip = False
+    cur_paths: list[str] = []
 
     def _flush():
-        if cur_lines and not cur_skip:
-            kept.append("".join(cur_lines))
+        if not cur_lines:
+            return
+        for p in cur_paths:
+            if p and p != "/dev/null" and _is_sensitive_path(Path(p)):
+                if p not in skipped:
+                    skipped.append(p)
+                return
+        kept.append("".join(cur_lines))
 
+    in_header = True
     for ln in diff_text.splitlines(keepends=True):
         if ln.startswith("diff --git "):
             _flush()
+            in_header = True
             cur_lines = [ln]
-            cur_skip = False
-            parts = ln.split()
-            paths = []
-            if len(parts) >= 4:
-                paths = [parts[2][2:] if parts[2].startswith("a/") else parts[2], parts[3][2:] if parts[3].startswith("b/") else parts[3]]
-            for p in paths:
-                if _is_sensitive_path(Path(p)):
-                    cur_skip = True
-                    if p not in skipped:
-                        skipped.append(p)
-                    break
+            cur_paths = []
+            # Fallback parse from `diff --git a/... b/...` (handles spaces via ` b/` split).
+            body = ln[len("diff --git ") :].strip()
+            if ' "' in body or body.startswith('"'):
+                import shlex
+
+                try:
+                    toks = shlex.split(body)
+                except ValueError:
+                    toks = body.split()
+                for tok in toks[:2]:
+                    cur_paths.append(_unquote_diff_path(tok))
+            elif " b/" in body:
+                left, _, right = body.partition(" b/")
+                cur_paths.append(_unquote_diff_path(left))
+                cur_paths.append(_unquote_diff_path("b/" + right))
+            else:
+                parts = body.split()
+                for tok in parts[:2]:
+                    cur_paths.append(_unquote_diff_path(tok))
         else:
             cur_lines.append(ln)
+            if ln.startswith("@@ "):
+                in_header = False
+            elif in_header:
+                for prefix in ("--- ", "+++ ", "rename from ", "rename to ", "copy from ", "copy to "):
+                    if ln.startswith(prefix):
+                        cand = _unquote_diff_path(ln[len(prefix) :])
+                        if cand and cand != "/dev/null":
+                            cur_paths.append(cand)
+                        break
     _flush()
     return "".join(kept), skipped
 
@@ -2012,7 +2450,19 @@ def _collect_git_diff(diff_args: list[str], *, max_chars: int = 18_000) -> tuple
         if st.returncode != 0:
             return "", "", [], (st.stderr or "not a git repository").strip()
         diff = subprocess.run(
-            ["git", *SAFE_GIT_FLAGS, "diff", "--no-ext-diff", *diff_args],
+            [
+                "git",
+                *SAFE_GIT_FLAGS,
+                "-c",
+                "core.quotepath=false",
+                "-c",
+                "diff.mnemonicPrefix=false",
+                "-c",
+                "diff.noprefix=false",
+                "diff",
+                "--no-ext-diff",
+                *diff_args,
+            ],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -2068,30 +2518,35 @@ def _parse_portable_tool(text: str, filename_stem: str = "") -> tuple[str, str, 
 
     if not test_node.body:
         raise ValueError(f"`test_{name}` has an empty body")
-    tb_start = test_node.body[0].lineno - 1
-    tb_end = test_node.end_lineno or len(lines)
-    test_body = textwrap.dedent("\n".join(lines[tb_start:tb_end])).strip()
+    if test_node.body[0].lineno == test_node.lineno:
+        # Single-line suite: `def test_foo(): assert foo(1) == 2`
+        test_body = "\n".join(ast.unparse(stmt) for stmt in test_node.body).strip()
+    else:
+        tb_start = test_node.body[0].lineno - 1
+        tb_end = test_node.end_lineno or len(lines)
+        test_body = textwrap.dedent("\n".join(lines[tb_start:tb_end])).strip()
     return name, fn_source, test_body
 
 
 def tools_export_file(tb, name: str, target: str = "") -> Path:
     if not name or not name.isidentifier():
         raise ValueError(f"{name!r} is not a valid tool name")
-    src_path = tb.path(name)
-    if not src_path.is_file():
-        raise FileNotFoundError(f"no tool named {name}")
+    try:
+        content = tb.read_tool(name)
+    except OSError:
+        raise FileNotFoundError(f"no tool named {name}") from None
     out_path = Path(target).expanduser() if target else Path(f"{name}.py")
     if out_path.exists() and out_path.is_dir():
         out_path = out_path / f"{name}.py"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(src_path.read_text(encoding="utf-8"), encoding="utf-8")
+    out_path.write_text(content, encoding="utf-8")
     return out_path
 
 
 def tools_import_file(session, source_path: str) -> tuple[bool, str, str]:
     """Parse a .py tool file and verify+install it inside the sandboxed session via make_tool."""
     p = Path(source_path).expanduser()
-    if not p.is_file():
+    if p.is_symlink() or not p.is_file():
         return False, "", f"file not found: {source_path}"
     if _is_sensitive_path(p):
         return False, "", f"refused sensitive file: {p.name}"
@@ -2103,15 +2558,25 @@ def tools_import_file(session, source_path: str) -> tuple[bool, str, str]:
         name, fn_source, test_body = _parse_portable_tool(raw, p.stem)
     except ValueError as e:
         return False, "", str(e)
-    code = f"{fn_source}\n\n_waza_import_res = make_tool({name}, {test_body!r})\nprint(_waza_import_res)\n"
+    before_new = len(getattr(session, "new", ()))
+    code = (
+        f"{fn_source}\n\n"
+        "_waza_import_res = None\n"
+        "try:\n"
+        f"    _waza_import_res = make_tool({name}, {test_body!r})\n"
+        "    if isinstance(_waza_import_res, str) and _waza_import_res:\n"
+        "        print(_waza_import_res)\n"
+        "finally:\n"
+        "    globals().pop('_waza_import_res', None)\n"
+    )
     res = session.run(code)
     out = res[0] if isinstance(res, tuple) and len(res) >= 1 else ""
-    failed = bool(res[1]) if isinstance(res, tuple) and len(res) >= 2 else False
     msg = (out or "").strip()
-    if failed:
-        return False, name, msg or "import failed"
-    if msg.startswith("kept "):
-        return True, name, msg
+    if getattr(session, "error", None):
+        return False, name, msg or str(session.error)
+    added = list(getattr(session, "new", ()))[before_new:]
+    if name in added:
+        return True, name, msg or f"kept {name}"
     return False, name, msg or f"tool {name} was not kept"
 
 
@@ -2144,10 +2609,11 @@ def tools_slash_cmd(agent, ui, arg: str):
     if sub == "show":
         if not rest or not rest[0].isidentifier():
             return ui.warn("usage: /tools show NAME")
-        p = tb.path(rest[0])
-        if not p.is_file():
+        try:
+            text = tb.read_tool(rest[0])
+        except OSError:
             return ui.warn(f"no tool named {rest[0]}")
-        return ui.say(p.read_text(encoding="utf-8").rstrip())
+        return ui.say(text.rstrip())
 
     if sub == "rm":
         if not rest or not rest[0].isidentifier():
@@ -2158,6 +2624,11 @@ def tools_slash_cmd(agent, ui, arg: str):
                 agent.session.made.pop(rest[0], None)
             if hasattr(agent.session, "_listing_cache"):
                 agent.session._listing_cache = None
+            try:
+                agent.session.run(f"globals().pop({rest[0]!r}, None)")
+            except Exception:
+                pass
+            agent.refresh_system()
             ui.say(f"retired tool `{rest[0]}`")
         else:
             ui.warn(f"no tool named {rest[0]}")
@@ -2253,8 +2724,9 @@ def plan_cmd(agent, ui, arg: str):
             f"Approved plan:\n{active['plan']}"
             f"{extra_note}"
         )
-        agent.active_plan = None
-        run_task(agent, ui, prompt)
+        r = run_task(agent, ui, prompt)
+        if r is not None and r.completed:
+            agent.active_plan = None
         return
 
     prompt = (
@@ -2266,10 +2738,9 @@ def plan_cmd(agent, ui, arg: str):
         "4. Verification commands/tests\n\n"
         f"Task to plan:\n{raw}"
     )
-    prev_answer = getattr(agent, "last_answer", "")
-    run_task(agent, ui, prompt)
-    new_answer = getattr(agent, "last_answer", "")
-    if new_answer and new_answer != prev_answer:
+    r = run_task(agent, ui, prompt, readonly=True)
+    new_answer = (r.answer if r is not None and r.completed and r.answer else "").strip()
+    if new_answer:
         agent.active_plan = {"task": raw, "plan": new_answer}
         ui.dim("plan saved — review above, then run `/plan go` to execute or `/plan clear` to drop")
 
@@ -2289,24 +2760,35 @@ def review_cmd(agent, ui, arg: str):
         diff_args = ["--cached", *extra]
         scope = "staged changes" + (f" ({' '.join(extra)})" if extra else "")
     elif extra:
-        diff_args = extra
+        # If the first arg looks like an existing workspace path rather than a git ref, diff vs HEAD.
+        if len(extra) == 1 and not extra[0].startswith("-") and Path(extra[0]).exists():
+            diff_args = ["HEAD", "--", extra[0]]
+        else:
+            diff_args = extra
         scope = " ".join(extra)
     else:
         diff_args = ["HEAD"]
         scope = "uncommitted changes vs HEAD"
 
     status_text, diff_text, skipped, err = _collect_git_diff(diff_args)
-    if err and diff_args == ["HEAD"]:
-        # Repo with no commits yet: fall back to unstaged + staged diff.
-        status_text, diff_text, skipped, err = _collect_git_diff(["--cached"])
+    if err and (diff_args == ["HEAD"] or (len(diff_args) == 3 and diff_args[:2] == ["HEAD", "--"])):
+        # Repo with no commits yet: fall back to staged/unstaged diff.
+        fallback_tail = diff_args[2:] if len(diff_args) == 3 else []
+        status_text, diff_text, skipped, err = _collect_git_diff(["--cached", "--", *fallback_tail] if fallback_tail else ["--cached"])
         if not err and not diff_text:
-            status_text, diff_text, skipped, err = _collect_git_diff([])
+            status_text, diff_text, skipped, err = _collect_git_diff(["--", *fallback_tail] if fallback_tail else [])
     if err:
         return ui.warn(err)
     if skipped:
         ui.dim(f"skipped sensitive file(s) from diff: {', '.join(skipped)}")
-    if not diff_text:
+    untracked = [ln[3:].strip() for ln in status_text.splitlines() if ln.startswith("?? ")] if (not staged and not extra) else []
+    if not diff_text and not untracked:
         return ui.dim(f"nothing to review ({scope} is clean)")
+    untracked_note = (
+        "\n\nUntracked files (inspect with read() if relevant):\n" + "\n".join(f"- {u}" for u in untracked[:30])
+        if untracked
+        else ""
+    )
 
     prompt = (
         f"Perform a rigorous code review of {scope}. Do NOT modify any files.\n"
@@ -2314,9 +2796,10 @@ def review_cmd(agent, ui, arg: str):
         "impact, and specific fix. Focus on correctness bugs, edge cases, regressions, concurrency/resource leaks, "
         "and security/sandbox risks. If the diff looks solid, say so concisely without filler.\n\n"
         f"Git status:\n```text\n{status_text[:2000]}\n```\n\n"
-        f"Git diff:\n```diff\n{diff_text}\n```"
+        f"Git diff:\n```diff\n{diff_text or '(no tracked diff)'}\n```"
+        f"{untracked_note}"
     )
-    run_task(agent, ui, prompt)
+    run_task(agent, ui, prompt, readonly=True)
 
 
 def _draft_commit_message(agent, diff_text: str, status_text: str, hint: str = "") -> str:
@@ -2333,6 +2816,15 @@ def _draft_commit_message(agent, diff_text: str, status_text: str, hint: str = "
     hint_line = f"\nUser hint: {hint}\n" if hint else ""
     user_msg = f"{hint_line}Git status:\n{status_text[:1500]}\n\nStaged diff:\n{diff_text}"
     reply = agent.model(system, [{"role": "user", "content": user_msg}])
+    reply_usage = getattr(reply, "usage", None)
+    if isinstance(reply_usage, dict) and reply_usage:
+        for uk, uv in reply_usage.items():
+            if isinstance(uv, (int, float)):
+                agent.total[uk] = agent.total.get(uk, 0) + uv
+        try:
+            agent.emit("usage", reply_usage)
+        except Exception:
+            pass
     text = (getattr(reply, "text", None) or str(reply or "")).strip()
     if text.startswith("```"):
         body_lines = text.splitlines()
@@ -2348,7 +2840,7 @@ def commit_cmd(agent, ui, arg: str):
     """/commit [-a|--all] [HINT]: draft a commit message from git diff and commit only on explicit approval."""
     import shlex
     import subprocess
-    from .sandbox import SAFE_GIT_FLAGS, clean_env
+    from .sandbox import clean_env
 
     if isinstance(agent.model, models.Unconnected):
         return ui.warn(waiting_line(agent.model))
@@ -2370,7 +2862,10 @@ def commit_cmd(agent, ui, arg: str):
     diff_args = ["HEAD"] if stage_all else ["--cached"]
     status_text, diff_text, skipped, err = _collect_git_diff(diff_args, max_chars=14_000)
     if err and stage_all:
-        status_text, diff_text, skipped, err = _collect_git_diff([], max_chars=14_000)
+        # Unborn repository (no HEAD yet): inspect staged changes first, then unstaged.
+        status_text, diff_text, skipped, err = _collect_git_diff(["--cached"], max_chars=14_000)
+        if not err and not diff_text:
+            status_text, diff_text, skipped, err = _collect_git_diff([], max_chars=14_000)
     if err:
         return ui.warn(err)
     if skipped:
@@ -2419,7 +2914,7 @@ def commit_cmd(agent, ui, arg: str):
         return ui.dim("non-interactive UI: copy the message above and run `git commit` manually")
 
     if action == "edit":
-        edited = (ui.line("Commit message: ") or "").strip() if hasattr(ui, "line") else ""
+        edited = (ui.line("Commit message: ", default=msg.splitlines()[0]) or "").strip() if hasattr(ui, "line") else ""
         if not edited:
             return ui.dim("commit cancelled")
         msg = edited
@@ -2436,31 +2931,29 @@ def commit_cmd(agent, ui, arg: str):
             "GIT_COMMITTER_NAME",
             "GIT_COMMITTER_EMAIL",
             "GIT_COMMITTER_DATE",
+            "SSH_AUTH_SOCK",
+            "GPG_TTY",
         )
     )
     try:
+        commit_args = ["git", "-c", "core.fsmonitor=false", "-c", "core.pager=cat", "commit"]
         if stage_all:
-            add_p = subprocess.run(
-                ["git", *SAFE_GIT_FLAGS, "add", "-u"],
+            commit_args.append("-a")
+        commit_args.extend(["-F", "-"])
+        with _busy(ui):
+            ui.event("working", ("Committing", msg.splitlines()[0][:48]))
+            cp = subprocess.run(
+                commit_args,
+                input=msg + "\n",
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 env=git_env,
-                timeout=10,
+                timeout=30,
             )
-            if add_p.returncode != 0:
-                return ui.warn((add_p.stderr or "git add -u failed").strip())
-        cp = subprocess.run(
-            ["git", *SAFE_GIT_FLAGS, "commit", "-F", "-"],
-            input=msg + "\n",
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=git_env,
-            timeout=15,
-        )
+    except KeyboardInterrupt:
+        return ui.warn("git commit interrupted")
     except (OSError, subprocess.SubprocessError) as e:
         return ui.warn(f"git commit failed: {e}")
 
@@ -2486,6 +2979,8 @@ def init_cmd(agent, ui, arg: str):
         return ui.warn("target must be WAZA.md, AGENTS.md, or CLAUDE.md in the workspace root")
 
     target = Path.cwd() / target_name
+    if target.is_symlink():
+        return ui.warn(f"refused to overwrite symlink {target_name}")
     if target.exists() and not force:
         return ui.warn(f"{target_name} already exists — pass `/init --force {target_name}` to regenerate")
 
@@ -2504,9 +2999,461 @@ def init_cmd(agent, ui, arg: str):
         f"Detected test runner: {test_hint}"
     )
     run_task(agent, ui, prompt)
-    if target.is_file():
-        agent._system_dirty = True
-        ui.dim(f"{target_name} ready — waza will load it automatically in this repo")
+    if target.is_file() and not target.is_symlink():
+        from .agent import project_instructions
+
+        fresh = project_instructions()
+        agent._instructions = fresh
+        agent.refresh_system(notice=f"reloaded project instructions from {target_name}\n{fresh.strip()}" if fresh.strip() else "")
+        ui.dim(f"{target_name} ready and loaded into this session")
+
+
+def memory_cmd(agent, ui, arg: str):
+    """/memory [list|add TEXT|global TEXT|search QUERY|rm ID|clear [project|global|all]]: persistent cross-session memory (0 tokens)."""
+    from . import memory
+
+    raw = arg.strip()
+    home = agent.session.home
+    if not raw or raw.lower() == "list":
+        proj, glob = memory.load_all(home)
+        if not proj and not glob:
+            return ui.dim("no saved memories yet — use `/memory add <fact>` or `/memory global <preference>`")
+        lines: list[str] = []
+        if proj:
+            lines.append(f"project memories ({tilde(memory.project_path(home))}):")
+            for it in proj:
+                lines.append(f"  [p{it['id']}] {it['text']}")
+        if glob:
+            lines.append(f"global memories ({tilde(memory.global_path())}):")
+            for it in glob:
+                lines.append(f"  [g{it['id']}] {it['text']}")
+        ui.say("\n".join(lines))
+        ui.dim("/memory add TEXT · /memory global TEXT · /memory rm p1|g1 · /memory search QUERY")
+        return
+
+    parts = raw.split(None, 1)
+    sub = parts[0].lower()
+    rest = parts[1].strip() if len(parts) > 1 else ""
+
+    def _add_note(scope: str, text: str):
+        entry, created = memory.add(home, text, scope=scope)
+        pref = "g" if scope == "global" else "p"
+        agent.reload_memory(f"remembered [{pref}{entry['id']}]: {entry['text']}" if created else "")
+        return ui.say(
+            f"remembered [{pref}{entry['id']}] ({scope}): {entry['text']}"
+            if created
+            else f"already remembered [{pref}{entry['id']}]: {entry['text']}"
+        )
+
+    if sub in ("add", "project"):
+        if not rest:
+            return ui.warn("usage: /memory add <fact or rule>")
+        return _add_note("project", rest)
+
+    if sub == "global":
+        if not rest:
+            return ui.warn("usage: /memory global <preference or fact>")
+        return _add_note("global", rest)
+
+    if sub in ("rm", "remove", "del", "delete"):
+        if not rest:
+            return ui.warn("usage: /memory rm <p1|g1|ID|text>")
+        removed = memory.remove(home, rest)
+        if removed is None:
+            return ui.warn(f"no memory matching {rest!r}")
+        prefix = "g" if removed["scope"] == "global" else "p"
+        agent.reload_memory(f"forgot [{prefix}{removed['id']}]: {removed['text']}")
+        return ui.say(f"forgot [{prefix}{removed['id']}] ({removed['scope']}): {removed['text']}")
+
+    if sub in ("search", "find"):
+        hits = memory.search(home, rest)
+        if not hits:
+            return ui.dim(f"no memories matching {rest!r}")
+        return ui.say("\n".join(f"[{'g' if h['scope'] == 'global' else 'p'}{h['id']}] ({h['scope']}) {h['text']}" for h in hits))
+
+    if sub == "clear":
+        if rest and rest.lower() not in ("project", "global", "all"):
+            return ui.warn("usage: /memory clear [project|global|all]")
+        scope = rest.lower() if rest else "project"
+        n = memory.clear(home, scope=scope)
+        if n:
+            agent.reload_memory(f"cleared {n} {scope} memories")
+            return ui.say(f"cleared {n} {scope} memor{'y' if n == 1 else 'ies'}")
+        return ui.dim(f"no {scope} memories to clear")
+
+    # Shorthand: `/memory <text>` adds directly to project memory.
+    _add_note("project", raw)
+
+
+def mcp_slash_cmd(agent, ui, arg: str):
+    """/mcp [list|tools [SERVER]|add [--global] NAME CMD [ARGS...]|rm NAME|reload]: manage external MCP servers (0 tokens)."""
+    import shlex
+    from . import mcp_client
+
+    raw = arg.strip()
+    home = agent.session.home
+    hub = getattr(agent, "_mcp_hub", None)
+    if not raw or raw.lower() == "list":
+        configs = mcp_client.load_servers(home)
+        if not configs:
+            return ui.dim(
+                "no external MCP servers configured — run `/mcp add <name> <command> [args...]` "
+                "or edit .waza/mcp.json / ~/.config/waza/mcp.json"
+            )
+        lines = [f"{len(configs)} external MCP server{'s' if len(configs) != 1 else ''}:"]
+        for name in sorted(configs):
+            c = configs[name]
+            cmd_s = " ".join([c["command"], *c["args"]])
+            lines.append(f"  {name} ({c['scope']})  {cmd_s}")
+        ui.say("\n".join(lines))
+        ui.dim("/mcp tools [SERVER] inspects tools · call from Python via mcp_call(server, tool, args)")
+        return
+
+    try:
+        toks = shlex.split(raw)
+    except ValueError as e:
+        return ui.warn(f"invalid /mcp arguments: {e}")
+    sub, rest = toks[0].lower(), toks[1:]
+
+    if sub == "tools":
+        target = rest[0] if rest else ""
+        if hub is None:
+            return ui.warn("MCP client hub is not attached to this agent")
+        try:
+            with _busy(ui):
+                ui.event("working", ("Querying MCP", target or "all servers"))
+                out = hub.list_tools(target)
+        except Exception as e:
+            return ui.warn(f"MCP error: {e}")
+        return ui.say(out)
+
+    if sub == "add":
+        scope = "project"
+        args_list = list(rest)
+        if args_list and args_list[0] in ("--global", "-g"):
+            scope = "global"
+            args_list = args_list[1:]
+        if len(args_list) < 2:
+            return ui.warn("usage: /mcp add [--global] NAME COMMAND [ARGS...]")
+        sname, cmd_bin, cmd_args = args_list[0], args_list[1], args_list[2:]
+        try:
+            cfg_path = mcp_client.add_server(home, sname, cmd_bin, cmd_args, scope=scope)
+        except (ValueError, OSError) as e:
+            return ui.warn(f"could not add MCP server: {e}")
+        if hub is not None:
+            hub.reload()
+        agent.refresh_system(notice=f"added MCP server '{sname}'; inspect with mcp_tools('{sname}') and call with mcp_call('{sname}', tool, args)")
+        return ui.say(f"added MCP server `{sname}` ({scope}) in {tilde(cfg_path)}; run `/mcp tools {sname}` to inspect")
+
+    if sub in ("rm", "remove", "del"):
+        if not rest:
+            return ui.warn("usage: /mcp rm NAME")
+        removed_scope = mcp_client.remove_server(home, rest[0])
+        if removed_scope is None:
+            return ui.warn(f"no MCP server named {rest[0]!r}")
+        if hub is not None:
+            hub.reload()
+        agent.refresh_system(notice=f"removed MCP server '{rest[0]}'")
+        return ui.say(f"removed MCP server `{rest[0]}` ({removed_scope})")
+
+    if sub == "reload":
+        names = hub.reload() if hub is not None else sorted(mcp_client.load_servers(home))
+        agent.refresh_system()
+        return ui.say("reloaded MCP servers: " + (", ".join(names) if names else "(none)"))
+
+    ui.warn("usage: /mcp [list | tools [SERVER] | add [--global] NAME CMD [ARGS...] | rm NAME | reload]")
+
+
+def _git_primary_root() -> tuple[Path | None, str | None]:
+    """Return the primary git repository root (works even from inside a linked worktree)."""
+    import subprocess
+    from .sandbox import SAFE_GIT_FLAGS, clean_env
+
+    git_env = clean_env()
+    try:
+        top = subprocess.run(
+            ["git", *SAFE_GIT_FLAGS, "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=git_env,
+            timeout=5,
+        )
+        if top.returncode != 0:
+            return None, (top.stderr or "not inside a git repository").strip()
+        common = subprocess.run(
+            ["git", *SAFE_GIT_FLAGS, "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=git_env,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, f"git unavailable: {e}"
+    top_path = Path(top.stdout.strip()).resolve()
+    if common.returncode == 0 and common.stdout.strip():
+        cd = Path(common.stdout.strip())
+        if not cd.is_absolute():
+            cd = (Path.cwd() / cd).resolve()
+        else:
+            cd = cd.resolve()
+        if cd.name == ".git":
+            return cd.parent, None
+    return top_path, None
+
+
+def _list_git_worktrees() -> tuple[list[dict], str | None]:
+    import subprocess
+    from .sandbox import SAFE_GIT_FLAGS, clean_env
+
+    try:
+        cp = subprocess.run(
+            ["git", *SAFE_GIT_FLAGS, "worktree", "list", "--porcelain"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=clean_env(),
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        return [], f"git unavailable: {e}"
+    if cp.returncode != 0:
+        return [], (cp.stderr or "not inside a git repository").strip()
+    items: list[dict] = []
+    cur: dict = {}
+    for ln in cp.stdout.splitlines():
+        if not ln.strip():
+            if cur.get("path"):
+                items.append(cur)
+            cur = {}
+        elif ln.startswith("worktree "):
+            cur["path"] = Path(ln[len("worktree ") :].strip()).resolve()
+        elif ln.startswith("HEAD "):
+            cur["head"] = ln[len("HEAD ") :].strip()[:8]
+        elif ln.startswith("branch "):
+            ref = ln[len("branch ") :].strip()
+            cur["branch"] = ref.removeprefix("refs/heads/")
+        elif ln.strip() == "bare":
+            cur["bare"] = True
+        elif ln.strip() == "detached":
+            cur["branch"] = "(detached)"
+    if cur.get("path"):
+        items.append(cur)
+    return items, None
+
+
+def _create_or_open_worktree(name: str = "") -> tuple[Path | None, str, bool, str | None]:
+    """Create (or reuse) an isolated git worktree under `<primary>/.waza/worktrees/<slug>`.
+
+    Returns (wt_path, branch, created, error).
+    """
+    import subprocess
+    from .sandbox import SAFE_GIT_FLAGS, clean_env
+
+    primary, err = _git_primary_root()
+    if err or primary is None:
+        return None, "", False, err or "not inside a git repository"
+    raw = name.strip()
+    if raw:
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", raw).strip("-.")[:48]
+        if not slug:
+            return None, "", False, f"invalid worktree name {name!r}"
+    else:
+        slug = time.strftime("wt-%Y%m%d-%H%M%S")
+    branch = f"waza/{slug}"
+    wt_root = primary / ".waza" / "worktrees"
+    wt_path = (wt_root / slug).resolve()
+    existing, _ = _list_git_worktrees()
+    for item in existing:
+        if item["path"] == wt_path:
+            return wt_path, item.get("branch") or branch, False, None
+    wt_root.mkdir(parents=True, exist_ok=True)
+    from .agent import keep_private
+
+    keep_private(primary / ".waza")
+    git_env = clean_env()
+    try:
+        # Check if branch already exists.
+        chk = subprocess.run(
+            ["git", *SAFE_GIT_FLAGS, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+            cwd=primary,
+            env=git_env,
+            timeout=5,
+        )
+        cmd = (
+            ["git", *SAFE_GIT_FLAGS, "worktree", "add", str(wt_path), branch]
+            if chk.returncode == 0
+            else ["git", *SAFE_GIT_FLAGS, "worktree", "add", "-b", branch, str(wt_path)]
+        )
+        cp = subprocess.run(
+            cmd,
+            cwd=primary,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=git_env,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, "", False, f"git worktree failed: {e}"
+    if cp.returncode != 0:
+        return None, "", False, (cp.stderr or cp.stdout or "git worktree add failed").strip()
+    return wt_path, branch, True, None
+
+
+def _rebind_local_policy(pol, old_cwd: Path, new_cwd: Path):
+    """Replace only the old workspace dir in a local Policy.write list, keeping custom writable dirs intact."""
+    from dataclasses import replace
+
+    old_res = old_cwd.resolve()
+    new_res = new_cwd.resolve()
+    new_write = [new_res if p.resolve() == old_res else p for p in pol.write]
+    if new_res not in [p.resolve() for p in new_write]:
+        new_write.insert(0, new_res)
+    return replace(pol, write=new_write)
+
+
+def _switch_workspace_dir(agent, ui, target: Path) -> str | None:
+    """Switch cwd and rebind local OS sandbox write permissions to target worktree (leaving cloud sandboxes intact)."""
+    from .agent import project_instructions
+    from .sandbox import Policy
+
+    old_cwd = Path.cwd()
+    os.chdir(target)
+    if isinstance(agent.policy, Policy) and not agent.policy.is_remote:
+        try:
+            with _busy(ui):
+                ui.event("working", ("Switching worktree", target.name))
+                new_pol = _rebind_local_policy(agent.policy, old_cwd, target)
+                lost = agent.set_sandbox(new_pol)
+            if lost:
+                ui.warn("these variables couldn't move to the new worktree sandbox: " + ", ".join(lost))
+        except Exception as e:
+            return f"switched directory, but could not rebind sandbox: {e}"
+    saved_pol = getattr(agent, "_saved_policy", None)
+    if isinstance(saved_pol, Policy) and not saved_pol.is_remote:
+        agent._saved_policy = _rebind_local_policy(saved_pol, old_cwd, target)
+    agent._instructions = project_instructions()
+    agent.refresh_system()
+    refresh = getattr(ui, "refresh_files", None)
+    if callable(refresh):
+        refresh()
+    push = getattr(ui, "push_status", None)
+    if callable(push):
+        push(force=True)
+    return None
+
+
+def worktree_cmd(agent, ui, arg: str):
+    """/worktree [list|new [NAME]|switch NAME|rm NAME [--force]]: isolate changes in a git worktree (0 tokens)."""
+    import shlex
+    import subprocess
+    from .sandbox import SAFE_GIT_FLAGS, clean_env
+
+    raw = arg.strip()
+    if not raw or raw.lower() == "list":
+        items, err = _list_git_worktrees()
+        if err:
+            return ui.warn(err)
+        if not items:
+            return ui.dim("no git worktrees found")
+        cur = Path.cwd().resolve()
+        lines = [f"{len(items)} git worktree{'s' if len(items) != 1 else ''}:"]
+        for i, it in enumerate(items):
+            mark = "●" if it["path"] == cur else " "
+            tag = " (main)" if i == 0 else ""
+            lines.append(f"  {mark} {it.get('branch', '?'):24} {tilde(it['path'])}{tag}")
+        ui.say("\n".join(lines))
+        ui.dim("/worktree new [NAME] · /worktree switch NAME|main · /worktree rm NAME [--force]")
+        return
+
+    try:
+        toks = shlex.split(raw)
+    except ValueError as e:
+        return ui.warn(f"invalid /worktree arguments: {e}")
+    sub, rest = toks[0].lower(), toks[1:]
+
+    if sub in ("new", "add", "create"):
+        name = rest[0] if rest else ""
+        wt_path, branch, created, err = _create_or_open_worktree(name)
+        if err or wt_path is None:
+            return ui.warn(err or "could not create worktree")
+        sb_err = _switch_workspace_dir(agent, ui, wt_path)
+        if sb_err:
+            ui.warn(sb_err)
+        verb = "created and switched to" if created else "switched to existing"
+        return ui.say(f"{verb} worktree `{branch}` at {tilde(wt_path)}")
+
+    def _find_worktree(items: list[dict], query: str) -> tuple[int, dict] | None:
+        ql = query.strip().lower()
+        for i, it in enumerate(items):
+            br = (it.get("branch") or "").lower()
+            if br == ql or br == f"waza/{ql}" or it["path"].name.lower() == ql:
+                return i, it
+        return None
+
+    if sub in ("switch", "use", "cd"):
+        if not rest:
+            return ui.warn("usage: /worktree switch <NAME|main>")
+        q = rest[0].strip()
+        items, err = _list_git_worktrees()
+        if err:
+            return ui.warn(err)
+        if q.lower() in ("main", "root", "primary") and items:
+            chosen = items[0]
+        else:
+            hit = _find_worktree(items, q)
+            chosen = hit[1] if hit else None
+        if chosen is None:
+            return ui.warn(f"no worktree matching {q!r}; run `/worktree list`")
+        sb_err = _switch_workspace_dir(agent, ui, chosen["path"])
+        if sb_err:
+            ui.warn(sb_err)
+        return ui.say(f"switched to worktree `{chosen.get('branch', '?')}` at {tilde(chosen['path'])}")
+
+    if sub in ("rm", "remove", "delete"):
+        force = "--force" in rest or "-f" in rest
+        names = [t for t in rest if t not in ("--force", "-f")]
+        if not names:
+            return ui.warn("usage: /worktree rm NAME [--force]")
+        items, err = _list_git_worktrees()
+        if err:
+            return ui.warn(err)
+        cur = Path.cwd().resolve()
+        hit = _find_worktree(items, names[0])
+        if hit is None:
+            return ui.warn(f"no worktree matching {names[0]!r}")
+        idx, target = hit
+        if idx == 0:
+            return ui.warn("refused to remove the primary repository worktree")
+        if target["path"] == cur:
+            return ui.warn("switch away first (`/worktree switch main`) before removing the active worktree")
+        cmd = ["git", *SAFE_GIT_FLAGS, "worktree", "remove"]
+        if force:
+            cmd.append("--force")
+        cmd.append(str(target["path"]))
+        try:
+            cp = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=clean_env(),
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError) as e:
+            return ui.warn(f"git worktree remove failed: {e}")
+        if cp.returncode != 0:
+            return ui.warn((cp.stderr or cp.stdout or "git worktree remove failed").strip())
+        return ui.say(f"removed worktree `{target.get('branch', target['path'].name)}`")
+
+    ui.warn("usage: /worktree [list | new [NAME] | switch NAME|main | rm NAME [--force]]")
 
 
 def context_cmd(agent, ui):
@@ -2533,13 +3480,11 @@ def undo_cmd(agent, ui):
     info = agent.undo()
     if info is None:
         return ui.dim("nothing to undo")
-    sync_blocks = getattr(ui, "sync_code_blocks", None)
-    if callable(sync_blocks):
-        sync_blocks(agent.messages)
     if hasattr(ui, "clear_prediction"):
         ui.clear_prediction()
     preview = info["prompt"].splitlines()[0][:64] if info["prompt"] else ""
-    ui.say(f"undid last turn ({preview!r} · removed {info['removed']} messages)")
+    summary = f"undid last turn ({preview!r} · removed {info['removed']} messages)"
+    _replay_or_sync(agent, ui, header=summary)
 
 
 def retry_cmd(agent, ui, arg=""):
@@ -2550,10 +3495,13 @@ def retry_cmd(agent, ui, arg=""):
     recorded = bool(getattr(agent, "_last_task_recorded", False))
     if not task:
         # Support /retry right after /resume by reading the latest user prompt from conversation history.
+        from .agent import SYNTHETIC_USER_PREFIXES, _GOAL_MSG_PREFIXES
+
+        _skip_prefixes = ("[", *SYNTHETIC_USER_PREFIXES, *_GOAL_MSG_PREFIXES)
         for m in reversed(getattr(agent, "messages", ()) or ()):
             if m.get("role") == "user":
                 cand = text_of(m.get("content", "")).strip()
-                if cand and not cand.startswith("["):
+                if cand and not cand.startswith(_skip_prefixes):
                     task = cand
                     recorded = True
                     break
@@ -2566,7 +3514,7 @@ def retry_cmd(agent, ui, arg=""):
             sync_blocks(agent.messages)
     nudge = (arg or "").strip()
     retry_prompt = f"{task}\n\n{nudge}" if nudge else task
-    run_task(agent, ui, retry_prompt)
+    run_task(agent, ui, retry_prompt, readonly=bool(getattr(agent, "_last_task_readonly", False)))
 
 
 def learn_cmd(agent, ui, arg):
@@ -2677,7 +3625,7 @@ def py_cmd(agent, ui, code):
         ui.dim("(no output)")
     agent._ns_dirty = True
     if agent.session_id:
-        agent.save_session(include_namespace=True)
+        agent.save_session(include_namespace=True, background=bool(getattr(agent, "async_save", False)))
     ui.dim(f"py · {dt_ms}ms · 0 tokens · {sandbox_label(agent)}")
 
 
@@ -3038,11 +3986,7 @@ def perf_text(agent):
         else "0 blocks"
     )
     early_on = os.environ.get("WAZA_EARLY_CUT", "1").strip().lower() not in ("0", "false", "no", "off")
-    spec_on = bool(
-        getattr(agent.session, "thread_safe_run", False)
-        and agent.confirm is None
-        and os.environ.get("WAZA_SPECULATIVE_EXEC", "1").strip().lower() not in ("0", "false", "no", "off")
-    )
+    spec_on = agent.speculative_exec_enabled
     fast_m = models.fast_model_for(agent.model) if isinstance(agent.model, (models.Anthropic, models.OpenAI)) else "—"
     spec_detail = f"on ({spec_runs} overlapped, {spec_saved * 1000:.0f}ms saved)" if spec_runs else ("on" if spec_on else "off (in-proc or ask mode)")
     rows = [
@@ -3153,6 +4097,15 @@ def command(agent, ui, line):
     arg = parts[1].strip() if len(parts) > 1 else ""
     if name in ("/exit", "/quit"):
         return False
+    if name in ("/stop", "/cancel"):
+        if agent.goal is not None:
+            agent.clear_goal()
+            if hasattr(ui, "push_status"):
+                ui.push_status()
+            ui.say("stopped and cleared active goal")
+        else:
+            ui.dim("nothing running")
+        return True
     if name == "/help":
         ui.help() if hasattr(ui, "help") else ui.say(help_text())
     elif name == "/tools":
@@ -3165,6 +4118,12 @@ def command(agent, ui, line):
         commit_cmd(agent, ui, arg)
     elif name == "/init":
         init_cmd(agent, ui, arg)
+    elif name in ("/memory", "/mem"):
+        memory_cmd(agent, ui, arg)
+    elif name == "/mcp":
+        mcp_slash_cmd(agent, ui, arg)
+    elif name in ("/worktree", "/wt"):
+        worktree_cmd(agent, ui, arg)
     elif name == "/usage":
         ui.say(usage_text(agent))
     elif name == "/cost":
@@ -3841,14 +4800,21 @@ def chat(agent, ui, on_start=None):
         on_start(ui)
     if isinstance(agent.model, models.Unconnected):
         ui.say(setup_hint(agent.model))
+    last_ctrl_c = 0.0
     while True:
         if getattr(ui, "_disconnected", False):
             return 0
         try:
             line = ui.read().strip()
+            last_ctrl_c = 0.0
         except KeyboardInterrupt:
             if getattr(ui, "_disconnected", False):
                 return 0
+            now = time.monotonic()
+            if now - last_ctrl_c < 1.5:
+                return 0
+            last_ctrl_c = now
+            ui.dim("press Ctrl-C again (or Ctrl-D) to exit")
             continue
         except EOFError:
             return 0
@@ -3904,9 +4870,9 @@ def goal_shot(agent, goal, rounds, as_json=False):
 
 
 def one_shot(agent, prompt, as_json=False):
-    prompt, _, _ = expand_at_mentions(prompt)
+    prompt, _, _, imgs = expand_at_mentions_full(prompt)
     try:
-        r = agent.run(prompt)
+        r = agent.run(prompt, images=imgs or None)
     except KeyboardInterrupt:
         print("waza: interrupted", file=sys.stderr)
         return 130
@@ -3929,17 +4895,22 @@ _LOG_CACHE: dict[str, tuple[int, int, int, bool, list[dict]]] = {}  # path -> (i
 
 def outline(path, name):
     """Signature and first docstring line of a tool, read without running it."""
+    import stat as _stat
+    from .toolbox import Toolbox
+
     key = str(path)
     try:
-        st = os.stat(path)
+        st = os.lstat(path)
     except OSError:
+        return f"{name}(?)", "unreadable"
+    if not _stat.S_ISREG(st.st_mode):
         return f"{name}(?)", "unreadable"
     sig = (st.st_mtime_ns, st.st_size, st.st_ino)
     cached = _OUTLINE_CACHE.get(key)
     if cached is not None and cached[0] == sig:
         return cached[1]
     try:
-        text = path.read_text()
+        text = Toolbox._read_no_follow(Path(path))
     except OSError:
         return f"{name}(?)", "unreadable"
     # Fast path for standard single-line def + plain docstring (avoids full AST parse & ast.unparse).
@@ -3976,7 +4947,7 @@ def outline(path, name):
 
         try:
             for node in ast.parse(text).body:
-                if isinstance(node, ast.FunctionDef) and node.name == name:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
                     doc = (ast.get_docstring(node) or "").split("\n")[0]
                     result = (f"{name}({ast.unparse(node.args)})", doc)
                     break
@@ -4078,10 +5049,12 @@ def tools_cmd(args, home, policy=None, python=None):
         print(f"{rest[0]!r} is not a tool name", file=sys.stderr)
         return 1
     if cmd == "show" and rest:
-        if not tb.path(rest[0]).exists():
+        try:
+            text = tb.read_tool(rest[0])
+        except OSError:
             print(f"no tool named {rest[0]}", file=sys.stderr)
             return 1
-        print(tb.path(rest[0]).read_text(), end="")
+        print(text, end="")
         return 0
     if cmd == "rm" and rest:
         ok = tb.retire(rest[0])
@@ -4136,6 +5109,7 @@ def main(argv=None, *, _handoff_done=False):
     p.add_argument("command", nargs="*", help=argparse.SUPPRESS)
     p.add_argument("-p", "--prompt", help="run one task and print the answer")
     p.add_argument("-r", "--resume", nargs="?", const="last", metavar="ID", help="resume a saved session (default: latest)")
+    p.add_argument("-w", "--worktree", nargs="?", const="", metavar="NAME", help="work in an isolated git worktree (.waza/worktrees/NAME)")
     p.add_argument("--goal", help="work in rounds until a check shows the goal is met; print the evidence")
     p.add_argument("--rounds", type=int, default=GOAL_ROUNDS, help="at most this many rounds for --goal (default 10)")
     p.add_argument("-m", "--model", help="provider/model, e.g. anthropic/claude-opus-5-5 or openai/<model>")
@@ -4175,6 +5149,14 @@ def main(argv=None, *, _handoff_done=False):
             upd_args.append("now")
         return update_cmd(cli_ui, upd_args)
     home = find_home(a.home)
+    wt_notice: str | None = None
+    if a.worktree is not None:
+        wt_path, wt_branch, wt_created, wt_err = _create_or_open_worktree(a.worktree)
+        if wt_err or wt_path is None:
+            print(f"waza: --worktree failed: {wt_err}", file=sys.stderr)
+            return 1
+        os.chdir(wt_path)
+        wt_notice = f"{'created' if wt_created else 'using'} git worktree `{wt_branch}` at {tilde(wt_path)}"
     if a.command[:1] == ["tools"] and a.command[1:2] not in (["test"], ["import"]):
         return tools_cmd(a.command[1:], home)
     policy = None
@@ -4266,7 +5248,7 @@ def main(argv=None, *, _handoff_done=False):
             instructions=project_instructions(),
             check_done=a.prompt is not None,  # nobody is there to say "keep going"; --goal has its own check
             python=python,
-            defer_worker=a.resume is None,
+            defer_worker=True,
         )
     except ImportError as e:
         print(f"waza: {e.name} is not installed; pip install {e.name}", file=sys.stderr)
@@ -4296,15 +5278,12 @@ def main(argv=None, *, _handoff_done=False):
                 on_start = lambda target_ui: target_ui.warn(f"no saved session matching {resume_query!r}")  # noqa: E731
             elif not headless:
                 def _announce_resume(target_ui, _info=info):
-                    sync_blocks = getattr(target_ui, "sync_code_blocks", None)
-                    if callable(sync_blocks):
-                        sync_blocks(agent.messages)
                     t_label = f"{_info['tasks']} task{'s' if _info['tasks'] != 1 else ''}"
-                    target_ui.dim(f"resumed {_info['id']} · {t_label} · {_info['messages']} messages")
-                    if _info["lost"]:
-                        target_ui.warn("these variables couldn't be restored: " + ", ".join(_info["lost"]))
-                    for role, text in _info["preview"]:
-                        target_ui.dim(f"  {role}: {text}")
+                    summary = f"resumed {_info['id']} · {t_label} · {_info['messages']} messages"
+                    lost_warn = ("these variables couldn't be restored: " + ", ".join(_info["lost"])) if _info["lost"] else ""
+                    _replay_or_sync(
+                        agent, target_ui, header=summary, warns=[lost_warn] if lost_warn else [], preview=_info["preview"], dim_header=True
+                    )
 
                 on_start = _announce_resume
         if interactive_tty:
@@ -4313,6 +5292,8 @@ def main(argv=None, *, _handoff_done=False):
             def _on_start(target_ui):
                 if prev_on_start is not None:
                     prev_on_start(target_ui)
+                if wt_notice:
+                    target_ui.dim(wt_notice)
                 starter = getattr(target_ui, "start_update_check", None)
                 if callable(starter):
                     starter()

@@ -159,60 +159,53 @@
   <div class="wrap split term-split">
     <div>
       <h2 id="term-title">In the terminal</h2>
-      <p class="lede">Type a task. Live-streaming answers, folded Python blocks, output, and inline copy/retry actions scroll above a double-hairline composer with the model, context share, tools, sandbox, and permission mode integrated directly below the prompt.</p>
+      <p class="lede">Type a task. Streaming answers, folded Python blocks, output, and inline copy/retry actions scroll above a multiline composer with the model, context share, tools, sandbox, and permission mode in the rail below.</p>
       <dl class="commands">
-        <dt><code>/goal goal</code></dt><dd>work in rounds until a check, run as code, shows the goal is met</dd>
-        <dt><code>/compact focus</code></dt><dd>replace the conversation with a short note now</dd>
-        <dt><code>/sandbox net on</code></dt><dd>let code use the network; <code>/sandbox</code> shows the rules</dd>
-        <dt><code>/swarm task</code></dt><dd>split a task across parallel sub-agents, each in its own sandbox</dd>
-        <dt><code>/usage</code></dt><dd>tokens this session and all time, and code blocks per task over time</dd>
-        <dt><code>/tools</code></dt><dd>inspect, test, retire, export, or sandbox-import saved tools at 0 tokens</dd>
         <dt><code>/plan</code> · <code>/init</code></dt><dd>read-only planning mode (<code>/plan go</code> to execute) and automatic <code>WAZA.md</code> setup</dd>
-        <dt><code>/review</code> · <code>/commit</code></dt><dd>code review git diffs and draft Conventional Commits with explicit approval</dd>
-        <dt><code>/model</code></dt><dd>switch to any Anthropic, OpenAI-compatible, or custom endpoint model</dd>
-        <dt><code>/connect</code></dt><dd>add a built-in provider or any custom OpenAI / Anthropic URL and API key</dd>
-        <dt><code>/resume</code> · <code>/fork</code> · <code>/search</code></dt><dd>restore, branch, or full-text search saved sessions and their namespaces</dd>
-        <dt><code>/checkpoint</code> · <code>/rewind</code></dt><dd>save named conversation, namespace, and git checkpoints and rewind anytime</dd>
-        <dt><code>!&lt;cmd&gt;</code> · <code>/py</code> · <code>/vars</code> · <code>/jobs</code></dt><dd>run shell commands, inspect live variables, or manage <code>bg()</code> jobs at 0 tokens</dd>
-        <dt><code>/test</code> · <code>/fix</code> · <code>/pin</code></dt><dd>run local tests at 0 tokens, auto-fix failures, and pin rules across compaction</dd>
-        <dt><code>/copy</code> · <code>/share</code> · <code>Ctrl-Y</code></dt><dd>one-click answer copy button, shareable Q&amp;A cards, standalone HTML, or secret Gist</dd>
-        <dt><code>/retry</code> · <code>Ctrl-R</code></dt><dd>re-run the last prompt cleanly with optional nudge, or fuzzy-search past prompts in 0ms</dd>
-        <dt><code>@file[:L1-L2]</code></dt><dd>attach workspace files or line ranges directly to your prompt</dd>
-        <dt><code>/cost</code> · <code>/perf</code> · <code>/doctor</code></dt><dd>estimate USD spend and cache savings, inspect TTFT/tok/s telemetry, or run diagnostics</dd>
-        <dt><code>/theme</code></dt><dd>pick from 8 dark and light terminal palettes</dd>
-        <dt><code>/permission</code></dt><dd>cycle <code>ask</code>, <code>auto</code>, or <code>bypass</code> (or press <code>Shift+Tab</code>)</dd>
+        <dt><code>/review</code> · <code>/commit</code></dt><dd>review git diffs for bugs and draft Conventional Commits with explicit approval</dd>
+        <dt><code>/tools</code></dt><dd>inspect, test, retire, export, or sandbox-import saved tools at 0 tokens</dd>
+        <dt><code>/goal goal</code></dt><dd>work in rounds until a check, run as code, shows the goal is met</dd>
+        <dt><code>/sandbox</code></dt><dd>toggle local network (<code>net on</code>) or switch to E2B / Daytona cloud sandboxes</dd>
+        <dt><code>/swarm task</code></dt><dd>split a task across parallel sub-agents, each in its own sandbox</dd>
+        <dt><code>/resume</code> · <code>/fork</code> · <code>/rewind</code></dt><dd>restore, branch, or checkpoint conversations together with live Python variables</dd>
+        <dt><code>!&lt;cmd&gt;</code> · <code>/py</code> · <code>/vars</code></dt><dd>run shell commands or inspect the live Python namespace at 0 tokens</dd>
+        <dt><code>/model</code> · <code>/connect</code></dt><dd>switch models or connect Anthropic, OpenAI, or custom endpoints</dd>
+        <dt><code>/compact</code> · <code>/usage</code> · <code>/cost</code></dt><dd>compact context on demand and inspect token, cache, and spend breakdowns</dd>
+        <dt><code>@file</code> · <code>Ctrl-V</code> · <code>Ctrl-R</code></dt><dd>attach files, paste or drag screenshots directly into the prompt, or search history</dd>
+        <dt><code>/memory</code> · <code>/mcp</code> · <code>/worktree</code></dt><dd>cross-session memory, external MCP servers in Python, and isolated git worktrees</dd>
+        <dt><code>/permission</code> · <code>/theme</code></dt><dd>cycle <code>ask</code> / <code>auto</code> / <code>bypass</code> (<code>Shift+Tab</code>) or switch among 8 palettes</dd>
       </dl>
+      <p class="commands-more"><a href="https://github.com/jianbo27/waza/blob/main/docs/getting-started.md#commands">Full command reference →</a></p>
     </div>
     <figure class="recording">
-      <div class="ascii-stage" id="ascii-stage" aria-label="Interactive textured gradient and ASCII beam sweeping across a waza Python workbench session">
-        <canvas class="ascii-beam" aria-hidden="true"></canvas>
-        <div class="ascii-card">
-          <div class="ascii-banner">
-            <span class="ascii-check" aria-hidden="true">●</span>
-            <span><strong>Sandboxed by default.</strong> Persistent Python namespace with prompt caching.</span>
-          </div>
-          <div class="ascii-meta">
-            <span class="ascii-meta-icon" aria-hidden="true">▤</span>
-            <span>python workbench · waza · seatbelt</span>
-          </div>
-          <ol class="ascii-code">
-            <li class="ascii-line" data-row="0"><span class="ascii-tick">▎</span><code><span class="tok-prompt">›</span> paid revenue by region in orders.csv</code></li>
-            <li class="ascii-line" data-row="1"><span class="ascii-tick">▸</span><code><span class="tok-dim">py #1</span>  rows = list(csv.DictReader(open("orders.csv")))</code></li>
-            <li class="ascii-line" data-row="2"><span class="ascii-tick">▸</span><code><span class="tok-dim">py #2</span>  def revenue_by(rows, key, status="paid"): …</code></li>
-            <li class="ascii-line" data-row="3"><span class="ascii-tick">⎿</span><code>       make_tool(revenue_by, test_revenue_by)</code></li>
-            <li class="ascii-line" data-row="4"><span class="ascii-tick">◆</span><code><span class="tok-made">kept revenue_by</span> · <span class="tok-dim">78% cached · 0.8s</span></code></li>
-          </ol>
-          <canvas class="ascii-glyphs" aria-hidden="true"></canvas>
+      <div class="term-card" aria-label="Example waza terminal session">
+        <div class="term-bar">
+          <span class="term-title">waza</span>
+          <span class="term-meta">~/project · seatbelt · auto</span>
         </div>
-        <div class="ascii-footer">
-          <p class="ascii-tagline">Tested Python tools.<br>Saved to ~/.waza/tools.</p>
-          <div class="ascii-beacon" aria-hidden="true">
-            <span class="ascii-beacon-core"></span>
-            <span class="ascii-beacon-base"></span>
-          </div>
+<pre><code><span class="you">▎ /plan add rate limiting to /api/search</span>
+<b>▸ py #1 · grep("def search", "src/")</b>
+<span class="out">  ⎿ src/api/routes.py:42: def search(req):</span>
+<span class="answer">● 1. Add token-bucket helper in src/api/limit.py
+  2. Wire middleware on /api/search in src/api/routes.py
+  3. Add unit tests in tests/test_limit.py</span>
+<span class="out">  plan saved — run /plan go to execute</span>
+
+<span class="you">▎ /tools test</span>
+<span class="made">  ok   revenue_by
+  ok   parse_nginx_log</span>
+<span class="out">  2/2 tool tests passed · 0 tokens</span>
+
+<span class="you">▎ /review --staged</span>
+<span class="answer">● P1: src/api/limit.py:18 — refill uses wall clock;
+  switch to time.monotonic() so clock jumps cannot stall tokens.</span></code></pre>
+        <div class="term-composer">
+          <span class="term-prompt">&gt;</span>
+          <span class="term-hint">Auto mode: sandboxed code auto-approved (shift+tab to cycle)</span>
         </div>
+        <div class="term-rail">claude-opus-5-5 · 12% ctx · 2 tools · ● sandbox · auto</div>
       </div>
-      <figcaption>Move pointer over the workbench card to sweep the textured ASCII scanner beam.</figcaption>
+      <figcaption>Plan in read-only mode, verify saved tools at 0 tokens, and review staged diffs inside one session.</figcaption>
     </figure>
   </div>
 </section>
@@ -231,9 +224,9 @@
           <tr><th scope="row">Across sessions</th><td>Use and failure counts per tool, ranking in the prompt, retirement, and saved sessions you can resume, fork, search, or import from Claude Code / Codex</td><td>Saved sessions you can resume, branch and clone</td></tr>
           <tr><th scope="row">Isolation</th><td>An OS sandbox by default: no network, no credential stores, writes only in the project</td><td>Runs with your account's permissions; its docs recommend a container, VM or sandbox</td></tr>
           <tr><th scope="row">Long sessions</th><td>Compaction; variables survive it and earlier turns stay searchable in <code>transcript</code></td><td>Compaction that summarizes older messages and keeps recent ones; branch summaries</td></tr>
-          <tr><th scope="row">MCP</th><td>Is a server: the namespace and every made tool</td><td>Is a client: connects to servers</td></tr>
+          <tr><th scope="row">MCP</th><td>Both a server (<code>waza mcp</code>) and a stdio client (<code>/mcp</code> + <code>mcp_call()</code> directly from Python)</td><td>Is a client: connects to servers</td></tr>
           <tr><th scope="row">Models</th><td>Anthropic, OpenAI, custom Anthropic/OpenAI endpoints, <a href="https://github.com/yetone/magpie">magpie</a>, or a Python function</td><td>Many providers and subscriptions</td></tr>
-          <tr><th scope="row">Size</th><td>About 18,500 lines of Python plus a ~2,950-line <code>nsh</code> TUI, for Python 3.10+</td><td>About 148,000 lines of TypeScript in the coding agent and the packages it uses, for Node 22.19+</td></tr>
+          <tr><th scope="row">Size</th><td>About 21,700 lines of Python plus a ~3,500-line <code>nsh</code> TUI, for Python 3.10+</td><td>About 148,000 lines of TypeScript in the coding agent and the packages it uses, for Node 22.19+</td></tr>
         </tbody>
       </table>
     </div>
@@ -250,7 +243,7 @@
     <div class="start-grid">
       <div>
         <h3>Install and run</h3>
-<pre><code>uv tool install waza       # or: pip install waza
+<pre><code>uv tool install waza       # or: pipx install waza
 brew install jianbo27/tap/waza
 waza                       # native nsh TUI
 waza -p "count TODOs"      # one task on stdout

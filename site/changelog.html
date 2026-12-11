@@ -37,7 +37,7 @@
 <section class="changelog-hero board">
   <div class="wrap">
     <h1><span>Changelog</span></h1>
-    <p class="lede narrow">Every release of <code>waza</code> on PyPI and GitHub, in semantic version order. Upgrade with <code>waza update</code> (or <code>/update</code> inside the TUI).</p>
+    <p class="lede narrow">Every release of <code>waza</code> on PyPI and GitHub, newest first. Upgrade with <code>waza update</code> (or <code>/update</code> inside the TUI).</p>
     <p class="hero-links">
       <a href="https://pypi.org/project/waza/">PyPI package</a>
       <a href="https://github.com/jianbo27/waza/releases">GitHub Releases</a>
@@ -91,10 +91,10 @@
         <div class="change-group">
           <h3>Added</h3>
           <ul>
-            <li><strong>Persistent Python Agent &amp; Self-Tested Toolbox</strong>: acts inside a persistent Python namespace, tests reusable functions in a fresh namespace (<code>make_tool</code>, <code>find_tools</code>), and carries learned tools across sessions with built-in <code>sh</code>/<code>read</code>/<code>edit</code>/<code>grep</code>/<code>glob</code>, <code>/goal</code>, <code>/swarm</code>, <code>/skills</code>, <code>/undo</code>, <code>/rewind</code>, <code>/diff</code>, <code>/test</code>, <code>/review</code>, <code>/import</code> (Claude Code &amp; Codex sessions), <code>/resume</code>, <code>/search</code>, <code>/export</code>, <code>/update</code>, and MCP server mode.</li>
-            <li><strong>Native Rust <code>nsh</code> TUI &amp; Classic Fallback</strong>: zero-lag native input with a clean two-rule mode-aware composer (<code>Auto</code> / <code>Ask</code> / <code>Bypass</code> with <code>Shift+Tab</code> cycling and zero stray background bars across dark, light, and 256-color terminals), live incremental Markdown streaming, full scrollable <code>/</code> and <code>@file</code> completion viewports, <code>Ctrl-R</code> history search, one-click answer copy, expandable long outputs, and seamless fallback to the classic <code>prompt_toolkit</code> TUI.</li>
+            <li><strong>Persistent Python agent &amp; self-tested toolbox</strong>: acts in a persistent Python namespace, tests reusable functions in a fresh namespace (<code>make_tool</code>, <code>find_tools</code>), and carries learned tools across sessions alongside built-in file/shell tools, <code>/goal</code>, <code>/swarm</code>, <code>/skills</code>, <code>/undo</code>, <code>/rewind</code>, <code>/resume</code>, <code>/import</code>, <code>/update</code>, and MCP server mode.</li>
+            <li><strong><code>nsh</code> TUI &amp; classic fallback</strong>: native input with a mode-aware composer (<code>Auto</code> / <code>Ask</code> / <code>Bypass</code> cycled with <code>Shift+Tab</code> across dark, light, and 256-color terminals), incremental Markdown streaming, scrollable <code>/</code> and <code>@file</code> completions, <code>Ctrl+R</code> history search, answer copy, expandable outputs, and automatic fallback to the classic <code>prompt_toolkit</code> TUI.</li>
             <li><strong>OS &amp; Cloud Sandboxing</strong>: macOS <code>sandbox-exec</code> and Linux <code>bwrap</code> local isolation alongside remote <strong>E2B</strong> and <strong>Daytona</strong> cloud sandboxes (<code>/sandbox e2b</code>, <code>/sandbox daytona</code>).</li>
-            <li><strong>Low-Latency Runtime &amp; Context Caching</strong>: uninterrupted streaming across Anthropic and OpenAI-compatible providers (including custom endpoints/keys via <code>/connect</code>), speculative execution and streaming early-cut on <code>```python</code> blocks, prompt-cache breakpoints, automatic context compaction, and concurrent REPL helpers.</li>
+            <li><strong>Streaming Runtime &amp; Context Caching</strong>: live streaming across Anthropic and OpenAI-compatible providers (including custom endpoints/keys via <code>/connect</code>), speculative execution and early-cut on <code>```python</code> blocks, prompt-cache breakpoints, automatic context compaction, and concurrent REPL helpers (<code>parallel</code>, <code>bg</code>, <code>jobs</code>, <code>wait</code>, <code>cancel_job</code>).</li>
           </ul>
         </div>
       </div>

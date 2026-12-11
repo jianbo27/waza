@@ -236,7 +236,6 @@ class TestV080StreamingAndCopy(unittest.TestCase):
             ui.event("answer", "Part 1 Part 2")
             self.assertIsNone(ui._stream_live)
             self.assertIsNone(ui._stream_text)
-            self.assertIsNone(ui._stream_grid)
             self.assertIn("Part 1 Part 2", buf.getvalue())
 
     def test_nsh_host_mouse_default_and_opt_out(self):
