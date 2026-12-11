@@ -1,0 +1,825 @@
+"""Lightweight Python execution Session and built-in host tools.
+
+Kept separate from `waza.agent` so sandboxed worker subprocesses (`waza.worker`) can initialize a
+Session without parsing or loading the full Agent/Goal/compaction loop (~15ms saved per worker boot).
+All public symbols are re-exported by `waza.agent`.
+"""
+
+from __future__ import annotations
+
+import itertools
+import os
+import re
+import types
+from typing import Any
+
+from .compact import inventory
+from .config import find_home
+from .repl import Repl, Submit, Text, clip
+from .toolbox import Toolbox, describe, docstring, schema, split
+
+_ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+_SEARCH_SKIP_DIRS = frozenset(
+    {".git", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".nsh", "dist", "build"}
+)
+
+
+def clean_output(text: str) -> str:
+    """Strip ANSI escapes, fold \\r progress-bar overwrites, and compress 4+ consecutive identical lines."""
+    if not text:
+        return ""
+    if "\x1b" in text:
+        text = _ANSI_ESCAPE.sub("", text)
+    has_cr = "\r" in text
+    if has_cr:
+        text = text.replace("\r\n", "\n")
+        has_cr = "\r" in text
+    if not has_cr and "\n" not in text:
+        return text
+    lines = text.split("\n")
+    if has_cr:
+        lines = [ln.rstrip("\r").rsplit("\r", 1)[-1] if "\r" in ln else ln for ln in lines]
+    collapsed: list[str] = []
+    append = collapsed.append
+    for ln, grp in itertools.groupby(lines):
+        if not ln:
+            collapsed.extend(grp)
+            continue
+        count = sum(1 for _ in grp)
+        append(ln)
+        if count >= 4:
+            append(f"… (repeated {count - 1} more times)")
+        elif count > 1:
+            collapsed.extend([ln] * (count - 1))
+    return "\n".join(collapsed)
+
+
+def sh(cmd, timeout=600, raw=False):
+    """Run a shell command and return its output (stdout, then stderr), with the exit code if it failed."""
+    import signal
+    import subprocess
+
+    p = subprocess.Popen(
+        cmd,
+        shell=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        start_new_session=(os.name != "nt"),
+    )
+
+    def _kill():
+        try:
+            if os.name != "nt":
+                os.killpg(p.pid, signal.SIGKILL)
+            else:
+                p.kill()
+        except OSError:
+            try:
+                p.kill()
+            except OSError:
+                pass
+
+    try:
+        stdout, stderr = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill()
+        try:
+            stdout, stderr = p.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            stdout, stderr = "", ""
+        partial = (stdout + stderr).rstrip()
+        if not raw:
+            partial = clean_output(partial)
+        return Text(f"{partial}\n[stopped after {timeout}s]".lstrip())
+    except BaseException:
+        _kill()
+        try:
+            p.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+    out = (stdout + stderr).rstrip()
+    if not raw:
+        out = clean_output(out)
+    return Text(out if p.returncode == 0 else f"{out}\n[exit {p.returncode}]")
+
+
+def read(path, start=1, lines=400):
+    """Lines of a text file from line start (counting from 1), numbered, at most `lines` of them."""
+    start = max(1, start)
+    want = max(0, lines)
+    skip = start - 1
+    chunk_size = 1 << 20
+    shown_chunks = []
+    collecting = skip == 0 and want > 0
+    need = want
+    total_nl = 0
+    has_bytes = False
+    last_byte = 0
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            has_bytes = True
+            last_byte = chunk[-1]
+            nl_count = chunk.count(b"\n")
+            total_nl += nl_count
+            pos = 0
+            if skip > 0:
+                if nl_count < skip:
+                    skip -= nl_count
+                    continue
+                while skip > 0:
+                    pos = chunk.find(b"\n", pos) + 1
+                    skip -= 1
+                collecting = want > 0
+            if collecting and need > 0 and pos < len(chunk):
+                rem_nl = chunk.count(b"\n", pos)
+                if rem_nl < need:
+                    shown_chunks.append(chunk[pos:])
+                    need -= rem_nl
+                else:
+                    end = pos
+                    while need > 0:
+                        end = chunk.find(b"\n", end) + 1
+                        need -= 1
+                    shown_chunks.append(chunk[pos:end])
+                    collecting = False
+    total_lines = (total_nl + (0 if last_byte == 10 else 1)) if has_bytes else 0
+    if shown_chunks:
+        raw = b"".join(shown_chunks)
+        if raw.endswith(b"\n"):
+            raw = raw[:-1]
+        text_lines = raw.decode("utf-8", errors="replace").split("\n")
+        shown = [line[:-1] if line.endswith("\r") else line for line in text_lines]
+    else:
+        shown = []
+    width = len(str(start + len(shown)))
+    body = "\n".join(f"{n:>{width}}  {line}" for n, line in enumerate(shown, start))
+    more = total_lines - (start - 1 + len(shown))
+    return Text(body + (f"\n[{more} more lines; read({path!r}, {start + len(shown)}) for the next ones]" if more > 0 else ""))
+
+
+def edit(path, old, new, count=1):
+    """Replace old with new in a file. old must occur exactly count times (count=0: every occurrence, at least one)."""
+    with open(path, encoding="utf-8", newline="") as f:  # keep the file's own line endings
+        text = f.read()
+    if not old:
+        raise ValueError(f"{path}: the text to replace was not found; read() the file and copy it exactly")
+    pos = text.find(old)
+    if pos == -1:
+        raise ValueError(f"{path}: the text to replace was not found; read() the file and copy it exactly")
+    if count == 1:
+        second = text.find(old, pos + len(old))
+        if second != -1:
+            found = 2 + text.count(old, second + len(old))
+            raise ValueError(
+                f"{path}: the text occurs {found} times, not {count}; add context to make it unique, or pass count={found}"
+            )
+        line = text.count("\n", 0, pos) + 1
+        text = text[:pos] + new + text[pos + len(old) :]
+        replaced = 1
+    else:
+        found = 1 + text.count(old, pos + len(old))
+        if count and found != count:
+            raise ValueError(
+                f"{path}: the text occurs {found} times, not {count}; add context to make it unique, or pass count={found}"
+            )
+        line = text.count("\n", 0, pos) + 1
+        text = text.replace(old, new) if not count else text.replace(old, new, count)
+        replaced = found if not count else count
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
+    return Text(f"{path}: replaced {replaced} occurrence(s), the first on line {line}")
+
+
+def read_many(paths, start=1, lines=200):
+    """Read multiple files in one call. Each item may be a path string or (path, start[, lines])."""
+    sections: list[str] = []
+    for item in paths:
+        if isinstance(item, (tuple, list)):
+            p = item[0]
+            st = int(item[1]) if len(item) >= 2 else start
+            ln = int(item[2]) if len(item) >= 3 else lines
+        else:
+            p, st, ln = item, start, lines
+        try:
+            body = str(read(p, start=st, lines=ln))
+        except OSError as e:
+            body = f"[error: {type(e).__name__}: {e}]"
+        sections.append(f"== {p} ==\n{body}")
+    return Text("\n\n".join(sections) if sections else "(no files)")
+
+
+def find_files(pattern="*", path=".", max_results=200):
+    """Find files matching glob `pattern` under `path`, skipping .git, .venv, node_modules, gitignored dirs, and caches."""
+    import fnmatch
+
+    from ._ignore import load_matcher
+
+    root = os.fspath(path)
+    if os.path.isfile(root):
+        return Text(root)
+    if not os.path.isdir(root):
+        raise FileNotFoundError(f"no directory {root!r}")
+    pat = str(pattern or "*")
+    pat_low = pat.lower()
+    has_slash = "/" in pat
+    cap = max(1, int(max_results))
+    matcher = load_matcher(root)
+
+    # Fast matching dispatch: wildcard-all (0), simple suffix like "*.py" (1), compiled fnmatch regex (2).
+    suffix: str | None = None
+    pat_rx: re.Pattern[str] | None = None
+    if pat_low == "*":
+        match_mode = 0
+    elif (
+        not has_slash
+        and pat_low.startswith("*")
+        and "*" not in pat_low[1:]
+        and "?" not in pat_low
+        and "[" not in pat_low
+    ):
+        match_mode = 1
+        suffix = pat_low[1:]
+    else:
+        match_mode = 2
+        pat_rx = re.compile(fnmatch.translate(pat_low))
+
+    matches: list[str] = []
+    extra = 0
+    stack: list[tuple[str, str]] = [(root, "")]
+    while stack:
+        cur, rel_prefix = stack.pop()
+        dirs: list[tuple[str, str]] = []
+        try:
+            with os.scandir(cur) as it:
+                for e in it:
+                    name = e.name
+                    if name in _SEARCH_SKIP_DIRS:
+                        continue
+                    rel = f"{rel_prefix}{name}"
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            if matcher is not None and matcher.match_dir(name, rel):
+                                continue
+                            dirs.append((e.path, f"{rel}/"))
+                        elif e.is_file(follow_symlinks=False):
+                            if matcher is not None and matcher.match_file(name, rel):
+                                continue
+                            if match_mode == 0:
+                                matched = True
+                            elif match_mode == 1:
+                                assert suffix is not None
+                                matched = name.lower().endswith(suffix)
+                            else:
+                                assert pat_rx is not None
+                                if has_slash:
+                                    matched = pat_rx.match(rel.lower()) is not None
+                                else:
+                                    matched = pat_rx.match(name.lower()) is not None or pat_rx.match(rel.lower()) is not None
+                            if matched:
+                                if len(matches) < cap:
+                                    matches.append(rel)
+                                else:
+                                    extra += 1
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+        if dirs:
+            dirs.sort(key=lambda item: item[1], reverse=True)
+            stack.extend(dirs)
+    matches.sort()
+    if not matches:
+        return Text("(no files)")
+    out = "\n".join(matches)
+    if extra:
+        out += f"\n[+{extra} more files]"
+    return Text(out)
+
+
+_RG_CACHE: tuple[str, str | None] | None = None
+_ORIG_WHICH: Any = None
+
+
+def _which_rg() -> str | None:
+    """Cached `shutil.which('rg')` lookup keyed by $PATH (respects monkeypatches on shutil.which)."""
+    global _RG_CACHE, _ORIG_WHICH
+    import shutil
+
+    if _ORIG_WHICH is None:
+        _ORIG_WHICH = shutil.which
+    if shutil.which is not _ORIG_WHICH:
+        return shutil.which("rg")
+    path_env = os.environ.get("PATH", "")
+    if _RG_CACHE is not None and _RG_CACHE[0] == path_env:
+        return _RG_CACHE[1]
+    found = shutil.which("rg")
+    _RG_CACHE = (path_env, found)
+    return found
+
+
+def _collect_grep_files(
+    target: str, glob_low: str | None, *, max_files: int = 0, max_bytes: int = 0, matcher=None, bail_on_nested_ignore: bool = True
+):
+    """Collect (full_path, rel_label, size) via os.scandir. Returns None if bounded fast-path limits are exceeded."""
+    import fnmatch
+
+    file_list: list[tuple[str, str, int]] = []
+    total_bytes = 0
+    stack: list[tuple[str, str]] = [(target, "")]
+    while stack:
+        cur, rel_prefix = stack.pop()
+        subdirs: list[tuple[str, str]] = []
+        fentries: list[tuple[str, str, int]] = []
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    name = entry.name
+                    if name in _SEARCH_SKIP_DIRS:
+                        continue
+                    rel = f"{rel_prefix}{name}"
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if matcher is not None and matcher.match_dir(name, rel):
+                                continue
+                            subdirs.append((entry.path, f"{rel}/"))
+                        elif entry.is_file(follow_symlinks=False):
+                            if matcher is not None:
+                                if bail_on_nested_ignore and rel_prefix and name == ".gitignore":
+                                    return None
+                                if matcher.match_file(name, rel):
+                                    continue
+                            if glob_low and not (fnmatch.fnmatchcase(name.lower(), glob_low) or fnmatch.fnmatchcase(rel.lower(), glob_low)):
+                                continue
+                            sz = entry.stat(follow_symlinks=False).st_size
+                            if sz > 2_000_000:
+                                continue
+                            fentries.append((entry.path, rel, sz))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+        fentries.sort(key=lambda item: item[1])
+        for item in fentries:
+            file_list.append(item)
+            total_bytes += item[2]
+            if (max_files and len(file_list) > max_files) or (max_bytes and total_bytes > max_bytes):
+                return None
+        if subdirs:
+            subdirs.sort(key=lambda item: item[1], reverse=True)
+            stack.extend(subdirs)
+    return file_list
+
+
+def grep(pattern, path=".", glob=None, ignore_case=False, max_results=60, context=0):
+    """Search files under `path` for regex `pattern` (in-process fast path for small trees, ripgrep for large trees)."""
+    target = os.fspath(path)
+    if not os.path.exists(target):
+        raise FileNotFoundError(f"no path {target!r}")
+    pat_s = str(pattern)
+    cap = max(1, int(max_results))
+    ctx = max(0, int(context))
+    glob_low = str(glob).lower() if glob else None
+
+    file_list: list[tuple[str, str, int]] | None = None
+    is_single_file = os.path.isfile(target)
+    if is_single_file:
+        try:
+            sz = os.path.getsize(target)
+        except OSError:
+            sz = 0
+        if sz <= 4_000_000:
+            file_list = [(target, target, sz)]
+    else:
+        from ._ignore import load_matcher
+
+        matcher = load_matcher(target)
+        if matcher is not None:
+            file_list = _collect_grep_files(target, glob_low, max_files=80, max_bytes=2_000_000, matcher=matcher)
+
+    if file_list is None:
+        rg = _which_rg()
+        if rg:
+            import subprocess
+
+            argv = [rg, "--no-heading", "--line-number", "--color=never"]
+            if ignore_case:
+                argv.append("-i")
+            if glob:
+                argv.extend(["--glob", str(glob)])
+            if ctx:
+                argv.extend(["-C", str(ctx)])
+            argv.extend(["--", pat_s, target])
+            try:
+                proc = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=30)
+                if proc.returncode in (0, 1):
+                    raw_lines = proc.stdout.splitlines()
+                    if not raw_lines:
+                        return Text("(no matches)")
+                    line_cap = cap * (2 * ctx + 1) if ctx else cap
+                    shown = raw_lines[:line_cap]
+                    out = "\n".join(shown)
+                    if len(raw_lines) > line_cap:
+                        out += f"\n[truncated at {line_cap} lines; {len(raw_lines) - line_cap} more]"
+                    return Text(out)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if is_single_file:
+            try:
+                sz = os.path.getsize(target)
+            except OSError:
+                sz = 0
+            file_list = [(target, target, sz)] if sz <= 2_000_000 else []
+        else:
+            file_list = _collect_grep_files(target, glob_low, matcher=matcher, bail_on_nested_ignore=False) or []
+
+    flags = re.I if ignore_case else 0
+    rx = re.compile(pat_s, flags)
+    fast_ml = "\\A" not in pat_s and "\\Z" not in pat_s
+    rx_ml = re.compile(pat_s, flags | re.M) if fast_ml else None
+    rx_bytes: re.Pattern[bytes] | None = None
+    if pat_s.isascii() and not ignore_case and fast_ml:
+        try:
+            rx_bytes = re.compile(pat_s.encode("ascii"), re.M)
+        except re.error:
+            rx_bytes = None
+
+    results: list[str] = []
+    truncated = False
+    match_count = 0
+    for full, label, _sz in file_list:
+        try:
+            with open(full, "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        if b"\x00" in raw[:4096]:
+            continue
+        has_crlf = "$" in pat_s and b"\r\n" in raw
+        if rx_bytes is not None and not has_crlf and rx_bytes.search(raw) is None:
+            continue
+        text = raw.decode("utf-8", errors="replace")
+        if has_crlf:
+            text = text.replace("\r\n", "\n")
+        if rx_ml is not None and rx_ml.search(text) is None:
+            continue
+        if ctx == 0 and rx_ml is not None:
+            prev_ls = -1
+            prev_pos = 0
+            lineno = 1
+            for m in rx_ml.finditer(text):
+                start = m.start()
+                ls = text.rfind("\n", 0, start) + 1
+                if ls == prev_ls:
+                    continue
+                le = text.find("\n", start)
+                if le == -1:
+                    le = len(text)
+                line = text[ls : le - 1] if le > ls and text[le - 1] == "\r" else text[ls:le]
+                if m.end() > le and rx.search(line) is None:
+                    continue
+                if match_count >= cap:
+                    truncated = True
+                    break
+                lineno += text.count("\n", prev_pos, ls)
+                prev_pos = ls
+                prev_ls = ls
+                match_count += 1
+                results.append(f"{label}:{lineno}:{line}")
+        else:
+            lines = text.splitlines()
+            for idx, ln in enumerate(lines):
+                if rx.search(ln):
+                    if match_count >= cap:
+                        truncated = True
+                        break
+                    match_count += 1
+                    if ctx:
+                        lo = max(0, idx - ctx)
+                        hi = min(len(lines), idx + ctx + 1)
+                        for k in range(lo, hi):
+                            sep = ":" if k == idx else "-"
+                            results.append(f"{label}{sep}{k + 1}{sep}{lines[k]}")
+                        results.append("--")
+                    else:
+                        results.append(f"{label}:{idx + 1}:{ln}")
+        if truncated:
+            break
+    if not results:
+        return Text("(no matches)")
+    if results[-1] == "--":
+        results.pop()
+    out = "\n".join(results)
+    if truncated:
+        out += f"\n[truncated at {cap} matches]"
+    return Text(out)
+
+
+def edit_many(edits):
+    """Apply multiple text edits atomically: validates every (path, old, new[, count]) before writing any file."""
+    staged: dict[str, str] = {}
+    summaries: list[str] = []
+    for item in edits:
+        if isinstance(item, dict):
+            path = str(item["path"])
+            old = str(item["old"])
+            new = str(item["new"])
+            count = int(item.get("count", 1))
+        else:
+            path = str(item[0])
+            old = str(item[1])
+            new = str(item[2])
+            count = int(item[3]) if len(item) >= 4 else 1
+        if not old:
+            raise ValueError(f"{path}: old text must not be empty")
+        if path not in staged:
+            with open(path, encoding="utf-8", newline="") as f:
+                staged[path] = f.read()
+        text = staged[path]
+        pos = text.find(old)
+        if pos == -1:
+            raise ValueError(f"{path}: text not found")
+        if count == 1:
+            if text.find(old, pos + len(old)) != -1:
+                found = 1 + text.count(old, pos + len(old))
+                raise ValueError(f"{path}: the text occurs {found} times, not 1; add context or pass count={found}")
+            line = text.count("\n", 0, pos) + 1
+            staged[path] = text[:pos] + new + text[pos + len(old) :]
+            replaced = 1
+        else:
+            found = 1 + text.count(old, pos + len(old))
+            if count and found != count:
+                raise ValueError(f"{path}: the text occurs {found} times, not {count}")
+            line = text.count("\n", 0, pos) + 1
+            staged[path] = text.replace(old, new) if not count else text.replace(old, new, count)
+            replaced = found if not count else count
+        summaries.append(f"{path}: replaced {replaced} occurrence(s) (line {line})")
+    for path, content in staged.items():
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(content)
+    return Text("\n".join(summaries) if summaries else "(no edits)")
+
+
+BUILTIN = {
+    "sh": sh,
+    "read": read,
+    "read_many": read_many,
+    "edit": edit,
+    "edit_many": edit_many,
+    "grep": grep,
+    "find_files": find_files,
+}  # waza's own host tools; in the sandbox they run inside it
+
+
+class Session:
+    """A namespace with the host's tools, the made tools, make_tool and submit."""
+
+    def __init__(self, home=None, tools=None, timeout=600):
+        self.home = find_home(home)
+        self.host = dict(BUILTIN) if tools is None else dict(tools)
+        self.repl = Repl(timeout=timeout)
+        self.toolbox = Toolbox(self.home / "tools", self.host)
+        self.repl.ns.update(self.host)
+        self.made = self.toolbox.load(self.repl.ns)  # name -> function, for made tools
+        self.repl.ns["make_tool"] = self.make_tool
+        self.repl.ns["find_tools"] = self.find_tools
+        self.new = []  # tools made in this session
+        self.on_make = None
+        self.transcript = []  # messages that left an agent's conversation; `transcript` in the namespace
+
+    @property
+    def error(self):
+        """The exception the last block raised, if any."""
+        return self.repl.error
+
+    def tools_text(self):
+        lines = [f"- {describe(n, f)}" for n, f in self.host.items()]
+        made = self.listing()
+        return "\n".join(lines + ([made] if made else [])) or "(none yet)"
+
+    def listing(self):
+        """The made tools, most useful first, one line each."""
+        return self.toolbox.listing(self.made)
+
+    def own(self):
+        """Names in the namespace that waza put there."""
+        return {*self.host, *self.made, "make_tool", "find_tools", "submit", "transcript", "parallel", "bg", "jobs", "wait", "cancel_job"}
+
+    def inventory(self):
+        """What the namespace holds, besides waza's own names."""
+        return inventory(self.repl.ns, self.own())
+
+    def archive(self, items):
+        """Add messages that left the conversation to `transcript`."""
+        self.transcript.extend(items)
+        self.repl.ns["transcript"] = self.transcript
+
+    def _coerce_test_source(self, test):
+        """Accept either a string of assert statements or a zero-argument test function (or list/tuple thereof)."""
+        import ast
+        import inspect
+        import textwrap
+
+        if isinstance(test, str):
+            return test
+        if isinstance(test, (list, tuple)):
+            parts = []
+            for item in test:
+                src = self._coerce_test_source(item)
+                if src is None:
+                    return None
+                parts.append(src.strip())
+            return "\n".join(p for p in parts if p)
+        if not callable(test):
+            return None
+        tname = getattr(test, "__name__", "")
+        tsrc = self.repl.sources.get(tname) if tname else None
+        if tsrc is None:
+            try:
+                tsrc = inspect.getsource(test)
+            except (OSError, TypeError):
+                return None
+        tsrc = textwrap.dedent(tsrc).strip()
+        try:
+            mod = ast.parse(tsrc)
+            if (
+                len(mod.body) == 1
+                and isinstance(mod.body[0], ast.FunctionDef)
+                and not mod.body[0].decorator_list
+                and not mod.body[0].args.args
+                and not mod.body[0].args.posonlyargs
+                and not mod.body[0].args.kwonlyargs
+                and not mod.body[0].args.vararg
+                and not mod.body[0].args.kwarg
+                and mod.body[0].body
+                and mod.body[0].body[0].lineno > mod.body[0].lineno
+            ):
+                lines = tsrc.splitlines()
+                body_start = mod.body[0].body[0].lineno - 1
+                body_end = mod.body[0].body[-1].end_lineno
+                body = textwrap.dedent("\n".join(lines[body_start:body_end])).strip()
+                if body:
+                    return body
+        except SyntaxError:
+            pass
+        return f"{tsrc}\n{tname}()" if tname else None
+
+    def make_tool(self, fn, test, force=False, new=False):
+        """Keep fn as a tool if test (assert string or zero-argument test function) passes in a fresh namespace. A tool that looks
+        like one already made is turned away, to be extended instead, unless new=True."""
+        name = fn if isinstance(fn, str) else getattr(fn, "__name__", "")
+        if name in self.own() - set(self.made):
+            print(f"make_tool: {name} is one of waza's own names; pick another")
+            return
+        source = self.repl.sources.get(name)
+        valid_name = isinstance(name, str) and name.isidentifier() and not name.startswith(("_", "test_"))
+        if source is None and valid_name and self.toolbox.path(name).exists():
+            source = split(self.toolbox.path(name).read_text(), name)[0]  # new tests for an existing tool
+        if source is None:
+            print(f"make_tool: no source for {name or fn!r}; define it with def in a ```python block first")
+            return
+        if not valid_name:
+            print(f"make_tool: {name or fn!r} is not a valid tool name")
+            return
+        test_src = self._coerce_test_source(test)
+        if not test_src or not test_src.strip():
+            print("make_tool: test must be a Python assertion string or a zero-argument test function defined with def")
+            return
+        if name not in self.made and not new:
+            like = self.toolbox.similar(name, docstring(source), self.made)
+            if like:
+                print(
+                    f"make_tool: {name} was not kept: {describe(like, self.made[like])} looks like the same thing. "
+                    f"Extend {like} instead (a parameter or an option, then make_tool({like}, test)), "
+                    f"or call make_tool({name}, test, new=True) if it really is different."
+                )
+                return
+        kept, message = self.toolbox.make(name, source, test_src, force)
+        if kept:
+            self.made.update(self.toolbox.load(self.repl.ns, name))
+            self.new.append(name)
+            if self.on_make:
+                self.on_make(name)
+        print(message)
+
+    def find_tools(self, query=""):
+        """Search the made tools by words in their name, signature or docstring."""
+        return Text(self.toolbox.find(self.made, query))
+
+    def run(self, code):
+        """Run a block. Returns (output, submitted, value)."""
+        try:
+            return self.repl.run(code), False, None
+        except Submit as s:
+            try:
+                shown = clip(repr(s.value), self.repl.limit)
+            except Exception as e:
+                shown = f"a {type(s.value).__name__} whose repr failed: {e}"
+            return f"submitted {shown}", True, s.value
+
+    def end_task(self):
+        """Record which tools the task used. Returns (used, retired)."""
+        used = sorted(self.toolbox.used | self.toolbox.failed)
+        retired = self.toolbox.end_task()
+        for name in retired:
+            self.made.pop(name, None)
+            self.repl.ns.pop(name, None)
+        return used, retired
+
+    def tool_schemas(self):
+        """The made tools as MCP tools, most useful first."""
+        return [
+            {
+                "name": n,
+                "description": f"{describe(n, self.made[n])} (made and tested by waza)",
+                "inputSchema": schema(self.made[n]),
+            }
+            for n in self.toolbox.ranked(self.made)
+        ]
+
+    def call_tool(self, name, args):
+        """Call a made tool with keyword arguments. Returns (output, failed)."""
+        if name not in self.made:
+            return f"unknown tool {name}", True
+        self.repl.ns["__args__"] = args
+        out = self.run(f"print({name}(**__args__))")[0]
+        self.repl.ns.pop("__args__", None)
+        return out, self.repl.error is not None
+
+    def check_all(self):
+        """Run every tool's test in a fresh namespace. Returns [(name, error or None)]."""
+        names = self.toolbox.names()
+        out = []
+        for n in names:
+            try:
+                src = self.toolbox.path(n).read_text(encoding="utf-8")
+            except FileNotFoundError:
+                continue
+            out.append((n, self.toolbox.check(n, src, _names=names)))
+        return out
+
+    def snapshot(self):
+        """The namespace as a blob that restore() takes: imported modules, functions defined here and picklable values.
+
+        Returns (blob, names that can't move)."""
+        import base64
+        import pickle
+
+        own = self.own()
+        live_sources = {
+            name: src
+            for name, src in list(self.repl.sources.items())
+            if name not in own and name in self.repl.ns and callable(self.repl.ns[name])
+        }
+        state, lost = {"modules": {}, "sources": live_sources, "values": {}}, []
+        for name, value in list(self.repl.ns.items()):
+            if name.startswith("__") or name in own or name in live_sources:
+                continue
+            if isinstance(value, types.ModuleType):
+                state["modules"][name] = value.__name__
+                continue
+            try:
+                state["values"][name] = pickle.dumps(value)
+            except Exception:
+                lost.append(name)
+        return base64.b64encode(pickle.dumps(state)).decode(), lost
+
+    def restore(self, blob):
+        """Put a snapshot's contents into the namespace. Returns the names that didn't come back."""
+        import base64
+        import importlib
+        import pickle
+
+        state, lost = pickle.loads(base64.b64decode(blob)), []
+        ns = self.repl.ns
+        for name, module in state["modules"].items():
+            try:
+                ns[name] = importlib.import_module(module)
+            except Exception:
+                lost.append(name)
+        for name, source in state["sources"].items():
+            try:
+                exec(compile(source, f"<{name}>", "exec"), ns)
+                self.repl.sources[name] = source
+            except Exception:
+                lost.append(name)
+        for name, data in state["values"].items():
+            try:
+                ns[name] = pickle.loads(data)
+            except Exception:
+                lost.append(name)
+        return lost
+
+    def close(self):
+        self.repl.close()
+
+
+for _obj in (clean_output, sh, read, read_many, edit, edit_many, find_files, grep, Session):
+    _obj.__module__ = "waza.agent"
+del _obj

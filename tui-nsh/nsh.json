@@ -1,0 +1,15 @@
+{
+  "name": "waza",
+  "id": "io.github.jianbo27.waza",
+  "version": "0.0.0.1",
+  "capabilities": {
+    "network": {
+      "hosts": ["127.0.0.1"]
+    },
+    "process": {
+      "env": ["WAZA_TUI_WS"],
+      "exit": true
+    },
+    "clipboard": true
+  }
+}

@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Changelog — waza</title>
+<meta name="description" content="Release history and changelog for waza, an agent that acts in Python and tests its own tools.">
+<meta property="og:title" content="waza Changelog">
+<meta property="og:description" content="Release notes for waza on PyPI and GitHub.">
+<meta property="og:image" content="https://jianbo27.github.io/waza/assets/hero.jpg">
+<meta property="og:url" content="https://jianbo27.github.io/waza/changelog.html">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" type="image/png" href="assets/favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700&family=Big+Shoulders+Stencil+Display:wght@800;900&family=Martian+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap top-row">
+    <a class="brand" href="index.html" aria-label="waza home"><img src="assets/logo.png" alt="" width="36" height="36"><span>waza</span></a>
+    <nav aria-label="Sections">
+      <a href="index.html#loop">How it works</a>
+      <a href="index.html#sandbox">Sandbox</a>
+      <a href="index.html#pi">waza and pi</a>
+      <a href="changelog.html" aria-current="page">Changelog</a>
+      <a href="https://github.com/jianbo27/waza/tree/main/docs">Docs</a>
+      <a href="https://github.com/jianbo27/waza">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+
+<section class="changelog-hero board">
+  <div class="wrap">
+    <h1><span>Changelog</span></h1>
+    <p class="lede narrow">Every release of <code>waza</code> on PyPI and GitHub, in semantic version order. Upgrade with <code>waza update</code> (or <code>/update</code> inside the TUI).</p>
+    <p class="hero-links">
+      <a href="https://pypi.org/project/waza/">PyPI package</a>
+      <a href="https://github.com/jianbo27/waza/releases">GitHub Releases</a>
+      <a href="https://github.com/jianbo27/waza/blob/main/CHANGELOG.md">CHANGELOG.md</a>
+    </p>
+  </div>
+</section>
+
+<section class="releases paper" aria-label="Release notes">
+  <div class="wrap">
+
+    <article class="release" id="v0.0.0.1">
+      <div class="release-meta">
+        <h2 class="release-ver"><a href="#v0.0.0.1">v0.0.0.1</a><span class="release-latest">latest</span></h2>
+        <time datetime="2026-12-10">2026-12-10</time>
+        <p class="release-links">
+          <a href="https://github.com/jianbo27/waza/releases/tag/v0.0.0.1">GitHub tag</a>
+          <a href="https://pypi.org/project/waza/0.0.0.1/">PyPI</a>
+        </p>
+      </div>
+      <div class="release-body">
+        <div class="change-group">
+          <h3>Added</h3>
+          <ul>
+            <li><strong>Persistent Python Agent &amp; Self-Tested Toolbox</strong>: acts inside a persistent Python namespace, tests reusable functions in a fresh namespace (<code>make_tool</code>, <code>find_tools</code>), and carries learned tools across sessions with built-in <code>sh</code>/<code>read</code>/<code>edit</code>/<code>grep</code>/<code>glob</code>, <code>/goal</code>, <code>/swarm</code>, <code>/skills</code>, <code>/undo</code>, <code>/rewind</code>, <code>/diff</code>, <code>/test</code>, <code>/review</code>, <code>/import</code> (Claude Code &amp; Codex sessions), <code>/resume</code>, <code>/search</code>, <code>/export</code>, <code>/update</code>, and MCP server mode.</li>
+            <li><strong>Native Rust <code>nsh</code> TUI &amp; Classic Fallback</strong>: zero-lag native input with a clean two-rule mode-aware composer (<code>Auto</code> / <code>Ask</code> / <code>Bypass</code> with <code>Shift+Tab</code> cycling and zero stray background bars across dark, light, and 256-color terminals), live incremental Markdown streaming, full scrollable <code>/</code> and <code>@file</code> completion viewports, <code>Ctrl-R</code> history search, one-click answer copy, expandable long outputs, and seamless fallback to the classic <code>prompt_toolkit</code> TUI.</li>
+            <li><strong>OS &amp; Cloud Sandboxing</strong>: macOS <code>sandbox-exec</code> and Linux <code>bwrap</code> local isolation alongside remote <strong>E2B</strong> and <strong>Daytona</strong> cloud sandboxes (<code>/sandbox e2b</code>, <code>/sandbox daytona</code>).</li>
+            <li><strong>Low-Latency Runtime &amp; Context Caching</strong>: uninterrupted streaming across Anthropic and OpenAI-compatible providers (including custom endpoints/keys via <code>/connect</code>), speculative execution and streaming early-cut on <code>```python</code> blocks, prompt-cache breakpoints, automatic context compaction, and concurrent REPL helpers.</li>
+          </ul>
+        </div>
+      </div>
+    </article>
+
+  </div>
+</section>
+
+</main>
+
+<footer class="ink">
+  <div class="wrap foot">
+    <p>waza is open source under the Apache-2.0 license.</p>
+    <p><a href="index.html">Home</a> &middot; <a href="https://github.com/jianbo27/waza">github.com/jianbo27/waza</a></p>
+  </div>
+</footer>
+
+</body>
+</html>

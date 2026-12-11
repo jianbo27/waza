@@ -1,0 +1,1 @@
+{"network":{"hosts":["127.0.0.1"],"http":[]},"process":{"execute":[],"exit":true,"env":["WAZA_TUI_WS"]},"fs":{"read":[],"write":[]},"statusBar":false,"clipboard":true,"picker":false,"openUrl":false}

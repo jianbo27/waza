@@ -1,0 +1,196 @@
+name: ci
+
+# Pull requests, pushes to main and v* tags run the tests on Linux (with bubblewrap, so the
+# sandbox tests run) and macOS, on the oldest, a middle and the newest supported Python, and
+# check types with ty.
+# Pushing a tag such as v0.0.0.1, v0.0.0.2, v0.0.0.2rc1, or v0.0.0.1.post1 runs all checks,
+# builds the package, pauses for manual approval on the "pypi" environment, publishes to PyPI
+# (trusted publishing), and creates a GitHub release (marked prerelease for a/b/rc/dev tags).
+# Trigger workflow_dispatch with publish_testpypi=true to rehearse packaging on TestPyPI first.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      publish_testpypi:
+        description: "Publish built distributions to TestPyPI (dry-run rehearsal)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  test:
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: "3.10"
+          - os: ubuntu-latest
+            python: "3.12"
+          - os: ubuntu-latest
+            python: "3.14"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Install
+        run: |
+          uv venv -p ${{ matrix.python }}
+          uv pip install -e .
+      - name: Install bubblewrap
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Test
+        run: .venv/bin/python -m unittest discover -s tests -v
+
+  test-macos:
+    timeout-minutes: 15
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: hayabuild-macos
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Install
+        run: |
+          uv venv -p 3.12
+          uv pip install -e .
+      - name: Test
+        run: .venv/bin/python -m unittest discover -s tests -v
+
+  types:
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Install
+        run: |
+          uv venv
+          uv pip install -e .
+      - name: Type check (ty)
+        run: uvx ty check
+      - name: Lint (ruff)
+        run: uvx ruff check --select F,B src tests scripts examples
+      - name: Check version consistency & built wheel
+        run: |
+          v=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' src/waza/__init__.py)
+          test -n "$v"
+          base_v="${v%%.post*}"
+          if ! echo "$v" | grep -Eq '(dev|a|b|rc)[0-9]*(\.post[0-9]+)?$'; then
+            grep -Fq "## [$v]" CHANGELOG.md || grep -Fq "## [$base_v]" CHANGELOG.md
+            grep -Fq "id=\"v$v\"" site/changelog.html || grep -Fq "id=\"v$base_v\"" site/changelog.html
+            grep -Fq "Changelog (v$v)" site/index.html || grep -Fq "Changelog (v$base_v)" site/index.html
+          fi
+          grep -Fq "\"version\": \"$v\"" tui-nsh/nsh.json
+          grep -Fq "version: \"$v\"" tui-nsh/App.tsx
+          grep -Fq "signal(\"$v\")" tui-nsh/App.tsx
+          grep -Fq "waza $v" tui-nsh/App.test.tsx
+          grep -Fq "$v" src/waza/nsh_tui/bundle.js
+          uv build
+          .venv/bin/python - <<'PY'
+          import zipfile, glob
+          wheels = glob.glob("dist/*.whl")
+          assert len(wheels) == 1, wheels
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+          for req in ("waza/updater.py", "waza/cloud_sandbox.py", "waza/_ignore.py", "waza/_session.py", "waza/nsh_tui/bundle.js", "waza/nsh_tui/app.json", "waza/nsh_tui/capabilities.json"):
+              assert req in names, f"missing {req} from wheel"
+          bad = [n for n in names if n.endswith((".map", ".nshc"))]
+          assert not bad, f"stale build artifacts in wheel: {bad}"
+          PY
+          rm -rf dist
+
+  testpypi:
+    timeout-minutes: 15
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_testpypi == true
+    needs: [test, test-macos, types]
+    runs-on: ubuntu-latest
+    environment: testpypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv build
+      - name: Verify built wheel contents
+        run: |
+          python3 - <<'PY'
+          import zipfile, glob
+          wheels = glob.glob("dist/*.whl")
+          assert len(wheels) == 1, wheels
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+          for req in ("waza/updater.py", "waza/cloud_sandbox.py", "waza/_ignore.py", "waza/_session.py", "waza/nsh_tui/bundle.js", "waza/nsh_tui/app.json", "waza/nsh_tui/capabilities.json"):
+              assert req in names, f"missing {req} from wheel"
+          bad = [n for n in names if n.endswith((".map", ".nshc"))]
+          assert not bad, f"stale build artifacts in wheel: {bad}"
+          PY
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  release:
+    timeout-minutes: 15
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, test-macos, types]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Check the tag matches the version and changelog
+        run: |
+          v=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' src/waza/__init__.py)
+          test "v$v" = "$GITHUB_REF_NAME"
+          base_v="${v%%.post*}"
+          if ! echo "$v" | grep -Eq '(dev|a|b|rc)[0-9]*(\.post[0-9]+)?$'; then
+            grep -Fq "## [$v]" CHANGELOG.md || grep -Fq "## [$base_v]" CHANGELOG.md
+            grep -Fq "id=\"v$v\"" site/changelog.html || grep -Fq "id=\"v$base_v\"" site/changelog.html
+            grep -Fq "Changelog (v$v)" site/index.html || grep -Fq "Changelog (v$base_v)" site/index.html
+          fi
+          grep -Fq "\"version\": \"$v\"" tui-nsh/nsh.json
+          grep -Fq "version: \"$v\"" tui-nsh/App.tsx
+          grep -Fq "signal(\"$v\")" tui-nsh/App.tsx
+          grep -Fq "waza $v" tui-nsh/App.test.tsx
+          grep -Fq "$v" src/waza/nsh_tui/bundle.js
+      - run: uv build
+      - name: Verify built wheel contents
+        run: |
+          python3 - <<'PY'
+          import zipfile, glob
+          wheels = glob.glob("dist/*.whl")
+          assert len(wheels) == 1, wheels
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+          for req in ("waza/updater.py", "waza/cloud_sandbox.py", "waza/_ignore.py", "waza/_session.py", "waza/nsh_tui/bundle.js", "waza/nsh_tui/app.json", "waza/nsh_tui/capabilities.json"):
+              assert req in names, f"missing {req} from wheel"
+          bad = [n for n in names if n.endswith((".map", ".nshc"))]
+          assert not bad, f"stale build artifacts in wheel: {bad}"
+          PY
+      - uses: pypa/gh-action-pypi-publish@release/v1
+      - name: GitHub release
+        run: |
+          if echo "$GITHUB_REF_NAME" | grep -Eq '(dev|a|b|rc)[0-9]*(\.post[0-9]+)?$'; then
+            gh release create "$GITHUB_REF_NAME" dist/* --generate-notes --prerelease
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --generate-notes
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}

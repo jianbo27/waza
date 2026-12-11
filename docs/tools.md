@@ -1,0 +1,128 @@
+# Tools
+
+Two kinds of tools sit in the namespace. Host tools come from whoever runs waza: the CLI provides `sh`, `read`, `read_many`, `edit`, `edit_many`, `grep`, `find_files`, and `swarm`, described below, and an embedding program passes its own (see [embedding](embedding.md)). Made tools are functions the model wrote, tested and kept; the system prompt marks them `[made]`.
+
+## The CLI's host tools
+
+`sh(cmd, timeout=600)` runs a shell command and returns what it printed, stdout then stderr, with `[exit N]` added when it fails. A command still running after `timeout` seconds is stopped, and `sh` returns its output so far with `[stopped after Ns]`. With the sandbox on, `sh` runs inside it.
+
+`read(path, start=1, lines=400)` returns lines of a text file with their numbers, and says how to read on when there are more.
+
+`edit(path, old, new, count=1)` replaces `old` with `new` in a file. It raises an error, and changes nothing, when `old` isn't in the file or occurs a different number of times than `count`; `count=0` replaces every occurrence. A plain `str.replace` that finds nothing changes nothing without a word, which is how an edit gets lost.
+
+`sh`, `read` and `edit` run inside the sandbox.
+
+`swarm(tasks, timeout=900)` runs each task string as its own `waza -p` sub-agent and returns their answers in order. Up to eight run at once. Each starts with an empty namespace and sees only its own string, so each string must say everything the sub-agent needs. Sub-agents use the same model and home, so they load the made tools and can make new ones, and each adds a row to `log.jsonl`. They run with `-y --no-learn` in a sandbox with the same settings, and can't start swarms of their own. `swarm` needs a model given as `provider/model`, so it doesn't work with a model passed as a Python function. `/swarm TASK` asks the model to split a task this way.
+
+## Making a tool
+
+The model defines a function in a code block, then calls `make_tool`:
+
+```python
+def net_paid(orders):
+    """Net revenue (amount minus refund) of paid orders."""
+    return sum(o["amount"] - o["refund"] for o in orders if o["status"] == "paid")
+
+make_tool(net_paid, """
+assert net_paid([{"amount": 10, "refund": 1, "status": "paid"}]) == 9
+assert net_paid([{"amount": 10, "refund": 0, "status": "void"}]) == 0
+""")
+```
+
+`make_tool(fn, test, force=False, new=False)` keeps `fn` only if all of these hold:
+
+- The name is a valid identifier, does not start with `_` or `test_`, and isn't one of waza's own names (`submit`, `make_tool`, `find_tools`, `transcript`, `parallel`, `bg`, `jobs`, `wait`, `cancel_job`, or a host tool).
+- `test` is a string of assertions, a list of assertion strings, or a zero-argument test function; it must parse, contain at least one `assert`, and call the function by name. A multi-line string literal in the test is refused, because the test is indented into a function and that would change the string; build such strings with `\n`.
+- The function and the test pass in a fresh namespace that holds only the host tools and the other made tools. Anything the function needs from the session (a variable, an import done in an earlier block) makes it fail here. Imports belong inside the function.
+- If a tool with that name exists, its earlier tests pass too, unless `force=True`.
+
+`make_tool` prints what happened. On success the tool replaces the session's copy of the function and is available in every later session. On failure it prints the error output of the test.
+
+`fn` can be the function or its name. The source comes from the latest `def` of that name in the session. Calling `make_tool` on an existing tool without redefining it adds new tests to the current source.
+
+The tool list in the system prompt is built when a session starts, so a tool made mid-session appears there from the next session on; in the session that made it, it is already in the namespace.
+
+Made tools may call host tools and each other.
+
+## The file
+
+Each tool is one file, `<home>/tools/<name>.py`:
+
+```python
+def net_paid(orders):
+    """Net revenue (amount minus refund) of paid orders."""
+    return sum(o["amount"] - o["refund"] for o in orders if o["status"] == "paid")
+
+
+def test_net_paid():
+    assert net_paid([{"amount": 10, "refund": 1, "status": "paid"}]) == 9
+    assert net_paid([{"amount": 10, "refund": 0, "status": "void"}]) == 0
+```
+
+You can edit it by hand. Keep the layout: the function, two blank lines, then `def test_<name>():`. The first docstring line is what the model sees in the tool list.
+
+## Commands
+
+```sh
+waza tools               # every tool, most useful first, with use counts
+waza tools show NAME     # print the file
+waza tools test          # run every tool's test in a fresh namespace; exit 1 if any fail
+waza tools rm NAME       # retire a tool
+```
+
+`waza tools test` provides the built-in host tools (`sh`, `read`, `read_many`, `edit`, `edit_many`, `grep`, `find_files`) and runs in the sandbox unless you pass `--no-sandbox`. Tools that depend on `swarm` or on an embedding program's host tools fail there; test them from that program with `Toolbox.check`.
+
+## Use, ranking and retirement
+
+Each loaded tool is wrapped to record whether a task called it and whether it raised. At the end of a task, `tools/index.json` is updated:
+
+| Field | Meaning |
+|---|---|
+| `uses` | tasks that called the tool |
+| `fails` | tasks in which the tool raised |
+| `last` | when it was last used |
+| `last_task`, `born` | the task count when it was last used, and when it was kept |
+| `made` | when it was first kept |
+| `updated` | when it was last remade |
+| `version` | how many times it has been kept |
+
+`index.json` also counts every task (`_tasks`), and the tools' ages are measured in tasks, not days. Each tool has a tier, which `waza tools` shows:
+
+| Tier | Meaning |
+|---|---|
+| core | used in 3 tasks or more, and failed in fewer than half of them |
+| used | used at least once |
+| new | not used by any task since it was kept |
+| dormant | not used in the last 50 tasks |
+
+The prompt lists tools core first, then used, then new, and within a tier by `uses - 2 * fails` divided by how long the tool has sat idle; it shows the top 40 and leaves the dormant out, saying how many there are. `find_tools(query)` searches all made tools, the dormant too: it returns those whose name, signature and first docstring line contain every word of the query.
+
+A tool is retired when no task uses it within 10 tasks of being kept, or when `fails >= 3` and `fails * 2 > uses`: its file moves to `tools/retired/<name>.<timestamp>.py`, its counts are dropped from `index.json`, and it leaves the namespace. `waza tools rm NAME` does the same by hand. To bring one back, move the file back to `tools/<name>.py`; it starts with fresh counts.
+
+## Sharing
+
+waza uses `./.waza` when the current directory has one. Create it in a repository, run waza there, and commit the tools it makes:
+
+```sh
+mkdir .waza
+waza                      # tools made now go to .waza/tools/
+git add .waza/tools
+```
+
+waza writes `.waza/.gitignore` so that `index.json` (use counts), `retired/`, `sessions/`, `.import/`, `log.jsonl` and `history` stay per person. Remove `tools/index.json` from it if you want shared ranking.
+
+Everyone who runs waza in the repository runs these tools, in the sandbox unless they turn it off. Review them like any other code you commit.
+
+## Async and concurrent helpers
+
+Code blocks also have built-in concurrency primitives in the persistent namespace:
+
+- Top-level `await`, `async for`, and `async with` run on a persistent session `asyncio` event loop, so async clients and pools survive across blocks.
+- `parallel(fn, items, max_workers=None, timeout=None, return_exceptions=False)` or `parallel([tasks...])` runs sync callables, coroutines, or host-tool calls concurrently and returns results in input order.
+- `bg(fn_or_coro, *args, name=None, **kwargs)` launches a persistent background `Job` with isolated output capture (`job.output`, `await job`, `job.result()`). Inspect, wait on, or stop jobs with `jobs()`, `wait()`, `cancel_job()`, or `/jobs` at 0 LLM tokens.
+
+## When waza asks for a tool
+
+Most work is one-off, so waza doesn't ask for a tool the first time a kind of work comes up; it notices the second time. After a completed task that took two or more code blocks, or more than 8 lines of code, and made no tool, waza notes what the code imported and called, leaving out builtins, its own functions and made tools. When half or more of that matches a task among the last 100 that did the same, interactive sessions show a non-blocking tip so you can run `/learn` on demand (or opt into automatic reflection with `/learn auto on`); headless runs (`-p`) ask the model once automatically, adding at most three turns. `--no-learn` (or `Agent(learn=False)`) turns it off. The notes are kept in `index.json` under `_seen`.
+
+The prompt puts the order plainly: use a made tool, else extend one that almost fits, else do the work in a block, and make a new tool only when the work comes back. `make_tool` turns away a tool whose name and docstring share half their words with a tool already made, and says which one to extend; `make_tool(fn, test, new=True)` keeps it anyway.

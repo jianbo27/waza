@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>waza: an agent that makes its own tools</title>
+<meta name="description" content="waza is an agent that acts by writing Python. It tests the functions worth keeping and keeps them as tools for every later session, and its code runs in an OS sandbox.">
+<meta property="og:title" content="waza makes its own tools">
+<meta property="og:description" content="An agent that acts in Python, keeps the tools it writes, and runs its code in a sandbox.">
+<meta property="og:image" content="https://jianbo27.github.io/waza/assets/hero.jpg">
+<meta property="og:url" content="https://jianbo27.github.io/waza/">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" type="image/png" href="assets/favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700&family=Big+Shoulders+Stencil+Display:wght@800;900&family=Martian+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap top-row">
+    <a class="brand" href="#" aria-label="waza, back to top"><img src="assets/logo.png" alt="" width="36" height="36"><span>waza</span></a>
+    <nav aria-label="Sections">
+      <a href="#loop">How it works</a>
+      <a href="#sandbox">Sandbox</a>
+      <a href="#pi">waza and pi</a>
+      <a href="changelog.html">Changelog</a>
+      <a href="https://github.com/jianbo27/waza/tree/main/docs">Docs</a>
+      <a href="https://github.com/jianbo27/waza">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+
+<section class="hero board">
+  <div class="wrap">
+    <h1><span>waza makes</span> <span>its own tools.</span></h1>
+    <div class="hero-grid">
+    <div class="hero-copy">
+      <p class="lede">An agent that acts by writing Python in a persistent namespace. When it writes something worth keeping, it tests it in a fresh namespace and keeps it, and the next session starts with that tool. Its code runs in your operating system's sandbox.</p>
+      <div class="install">
+        <code id="install-cmd">uv tool install waza</code>
+        <button type="button" class="copy" data-copy="install-cmd">Copy</button>
+      </div>
+      <p class="hero-links"><a href="https://github.com/jianbo27/waza">Source on GitHub</a> <a href="changelog.html">Changelog (v0.0.0.1)</a> <a href="https://github.com/jianbo27/waza/blob/main/docs/getting-started.md">Getting started</a></p>
+    </div>
+    <img class="hero-art" src="assets/hero.jpg" width="1376" height="768" alt="A workshop shadow board: painted outlines of hand tools on a pegboard. Some outlines hold tools built from lines of code; others are empty, waiting for theirs.">
+    </div>
+  </div>
+</section>
+
+<section class="demo paper" id="demo" aria-labelledby="demo-title">
+  <div class="wrap">
+    <h2 id="demo-title">Two sessions, one tool</h2>
+    <p class="lede narrow">The first time, the model works the question out in two blocks and keeps the logic, written for the general case, as a tool. The next session starts with that tool in its namespace and answers a related question in one block.</p>
+    <div class="demo-grid">
+      <div class="sessions">
+        <figure class="term">
+          <figcaption>Session 1</figcaption>
+          <pre><span class="step you" data-at="1">› paid revenue by region in orders.csv</span>
+<span class="step" data-at="2"><b>block 1</b>  rows = list(csv.DictReader(open("orders.csv")))</span>
+<span class="step out" data-at="3">  6 rows</span>
+<span class="step" data-at="4"><b>block 2</b>  def revenue_by(rows, key, status="paid"): ...
+         make_tool(revenue_by, test)</span>
+<span class="step out made" data-at="5">  kept revenue_by as a tool (tests pass)</span>
+<span class="step answer" data-at="6">EU 175, NA 150, APAC 45</span></pre>
+        </figure>
+        <figure class="term">
+          <figcaption>Session 2, the next day</figcaption>
+          <pre><span class="step you" data-at="7">› void orders by region in november.csv</span>
+<span class="step" data-at="8"><b>block 1</b>  rows = list(csv.DictReader(open("november.csv")))
+         revenue_by(rows, "region", status="void")</span>
+<span class="step out" data-at="9">  {'NA': 60.0, 'EU': 12.5}</span>
+<span class="step answer" data-at="10">NA 60, EU 12.5</span></pre>
+        </figure>
+        <button type="button" class="replay" hidden>Play again</button>
+      </div>
+      <div class="pegboard board" aria-label="The toolbox after each session">
+        <div class="slot target filled used" data-fill="5" data-use="9">
+          <span class="slot-name">revenue_by(rows, key, status="paid")</span>
+          <span class="slot-doc">Sum of amount per value of key, over rows with the given status.</span>
+          <span class="tag tag-made">made, tests pass</span>
+          <span class="tag tag-used">used in 1 task</span>
+        </div>
+        <div class="slot empty"><span class="slot-name">next tool</span></div>
+        <div class="slot empty"><span class="slot-name">next tool</span></div>
+        <table class="tally">
+          <tr><th scope="row">Code blocks, session 1</th><td>2</td></tr>
+          <tr><th scope="row">Code blocks, session 2</th><td class="step" data-at="10">1</td></tr>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="loop board" id="loop" aria-labelledby="loop-title">
+  <div class="wrap">
+    <h2 id="loop-title">How a tool gets made</h2>
+    <p class="lede narrow">Every tool takes the same five steps. The test is the gate: a function that leans on something only this session has never makes it through.</p>
+    <img class="plate" src="assets/loop.jpg" width="1376" height="768" alt="An exploded-view drawing of a bench machine with five stations: drafting a part, testing it with a gauge, hanging it on a pegboard, using it, and dropping a worn one into a scrap bin.">
+    <ol class="steps">
+      <li><h3>Write</h3><p>The model defines a function in a code block, with a one-line docstring and its imports inside it.</p></li>
+      <li><h3>Test</h3><p><code>make_tool(fn, test)</code> runs the function and its asserts in a fresh namespace that holds only the host tools and the other made tools.</p></li>
+      <li><h3>Keep</h3><p>A passing tool is saved as <code>tools/name.py</code>, test included. Every later session loads it and lists it in the prompt, most useful first.</p></li>
+      <li><h3>Reuse</h3><p>Each task that calls it counts a use. A new version has to pass the old tests too, unless the model says the old behaviour was wrong.</p></li>
+      <li><h3>Retire</h3><p>A tool that fails in three or more tasks, and more often than it works, moves to <code>tools/retired/</code>.</p></li>
+    </ol>
+    <p class="aside">When a recurring task repeats without making a tool, interactive sessions show a tip to run <code>/learn</code> (or enable automatic post-task reflection with <code>/learn auto on</code>; headless <code>-p</code> runs reflect automatically). Put a <code>.waza/</code> directory in a repository and everyone who works there shares the tools.</p>
+  </div>
+</section>
+
+<section class="sandbox paper" id="sandbox" aria-labelledby="sandbox-title">
+  <div class="wrap split">
+    <div>
+      <h2 id="sandbox-title">Code runs in a sandbox</h2>
+      <p class="lede">The namespace lives in its own process, inside the sandbox your operating system already has: Seatbelt on macOS, bubblewrap on Linux. Your API keys, the model calls and your own host tools stay outside it.</p>
+      <div class="rules">
+        <div>
+          <h3>Code in the sandbox can</h3>
+          <ul>
+            <li>read your files</li>
+            <li>write in the project, the tools directory and temp</li>
+            <li>run shell commands, which inherit the same limits</li>
+            <li>use the network, once you type <code>/sandbox net on</code></li>
+          </ul>
+        </div>
+        <div>
+          <h3>It can't</h3>
+          <ul>
+            <li>read <code>~/.ssh</code>, <code>~/.aws</code>, <code>~/.config/gh</code> or other credential stores</li>
+            <li>find API keys or tokens in its environment</li>
+            <li>write <code>.git/hooks</code>, <code>.git/config</code> or <code>.envrc</code>, which run later outside it</li>
+            <li>reach Docker's socket, send Apple Events or launch apps</li>
+            <li>outlive its time limit: a block that won't stop is killed, and a new process takes over</li>
+          </ul>
+        </div>
+      </div>
+      <p>Because the sandbox sets the limits, waza doesn't stop to ask before each block. Change the rules mid-session with <code>/sandbox</code>; variables move between sandboxed workers, while leaving the sandbox starts a fresh host namespace.</p>
+    </div>
+    <img class="plate" src="assets/sandbox.jpg" width="1200" height="896" alt="A glovebox on a workbench: gloved hands work on an engine part inside a sealed case, while keys, a padlock and a network cable hang outside, out of reach.">
+  </div>
+</section>
+
+<section class="sessions-long paper ruled" aria-labelledby="long-title">
+  <div class="wrap split reverse">
+    <img class="plate" src="assets/compact.jpg" width="1200" height="896" alt="A bench vise squeezing a long paper scroll down to one index card, next to an open toolbox drawer that stays full.">
+    <div>
+      <h2 id="long-title">Long sessions stay in budget</h2>
+      <p class="lede">What a task produced lives in variables, so when the conversation fills up only the intent needs a summary.</p>
+      <p>waza first trims old outputs, which takes no model call. If that isn't enough, the model writes itself a note: your requests, the results, the decisions and the next step. waza adds a list of every variable with its type, size and first values. Nothing is thrown away: earlier turns go to <code>transcript</code>, a list the model can search with Python.</p>
+      <p>It compacts before a task once the conversation passes 60% of its budget, and mid-task past 85%. The budget is 200,000 tokens or the model's window, whichever is smaller. <code>/compact</code> does it now.</p>
+    </div>
+  </div>
+</section>
+
+<section class="terminal ink" aria-labelledby="term-title">
+  <div class="wrap split term-split">
+    <div>
+      <h2 id="term-title">In the terminal</h2>
+      <p class="lede">Type a task. Live-streaming answers, folded Python blocks, output, and inline copy/retry actions scroll above a double-hairline composer with the model, context share, tools, sandbox, and permission mode integrated directly below the prompt.</p>
+      <dl class="commands">
+        <dt><code>/goal goal</code></dt><dd>work in rounds until a check, run as code, shows the goal is met</dd>
+        <dt><code>/compact focus</code></dt><dd>replace the conversation with a short note now</dd>
+        <dt><code>/sandbox net on</code></dt><dd>let code use the network; <code>/sandbox</code> shows the rules</dd>
+        <dt><code>/swarm task</code></dt><dd>split a task across parallel sub-agents, each in its own sandbox</dd>
+        <dt><code>/usage</code></dt><dd>tokens this session and all time, and code blocks per task over time</dd>
+        <dt><code>/tools</code></dt><dd>the made tools, most used first</dd>
+        <dt><code>/model</code></dt><dd>switch to any Anthropic, OpenAI-compatible, or custom endpoint model</dd>
+        <dt><code>/connect</code></dt><dd>add a built-in provider or any custom OpenAI / Anthropic URL and API key</dd>
+        <dt><code>/resume</code> · <code>/fork</code> · <code>/search</code></dt><dd>restore, branch, or full-text search saved sessions and their namespaces</dd>
+        <dt><code>/checkpoint</code> · <code>/rewind</code></dt><dd>save named conversation, namespace, and git checkpoints and rewind anytime</dd>
+        <dt><code>!&lt;cmd&gt;</code> · <code>/py</code> · <code>/vars</code> · <code>/jobs</code></dt><dd>run shell commands, inspect live variables, or manage <code>bg()</code> jobs at 0 tokens</dd>
+        <dt><code>/test</code> · <code>/fix</code> · <code>/pin</code></dt><dd>run local tests at 0 tokens, auto-fix failures, and pin rules across compaction</dd>
+        <dt><code>/copy</code> · <code>/share</code> · <code>Ctrl-Y</code></dt><dd>one-click answer copy button, shareable Q&amp;A cards, standalone HTML, or secret Gist</dd>
+        <dt><code>/retry</code> · <code>Ctrl-R</code></dt><dd>re-run the last prompt cleanly with optional nudge, or fuzzy-search past prompts in 0ms</dd>
+        <dt><code>@file[:L1-L2]</code></dt><dd>attach workspace files or line ranges directly to your prompt</dd>
+        <dt><code>/cost</code> · <code>/perf</code> · <code>/doctor</code></dt><dd>estimate USD spend and cache savings, inspect TTFT/tok/s telemetry, or run diagnostics</dd>
+        <dt><code>/theme</code></dt><dd>pick from 8 dark and light terminal palettes</dd>
+        <dt><code>/permission</code></dt><dd>cycle <code>ask</code>, <code>auto</code>, or <code>bypass</code> (or press <code>Shift+Tab</code>)</dd>
+      </dl>
+    </div>
+    <figure class="recording">
+      <div class="ascii-stage" id="ascii-stage" aria-label="Interactive textured gradient and ASCII beam sweeping across a waza Python workbench session">
+        <canvas class="ascii-beam" aria-hidden="true"></canvas>
+        <div class="ascii-card">
+          <div class="ascii-banner">
+            <span class="ascii-check" aria-hidden="true">●</span>
+            <span><strong>Sandboxed by default.</strong> Persistent Python namespace with prompt caching.</span>
+          </div>
+          <div class="ascii-meta">
+            <span class="ascii-meta-icon" aria-hidden="true">▤</span>
+            <span>python workbench · waza · seatbelt</span>
+          </div>
+          <ol class="ascii-code">
+            <li class="ascii-line" data-row="0"><span class="ascii-tick">▎</span><code><span class="tok-prompt">›</span> paid revenue by region in orders.csv</code></li>
+            <li class="ascii-line" data-row="1"><span class="ascii-tick">▸</span><code><span class="tok-dim">py #1</span>  rows = list(csv.DictReader(open("orders.csv")))</code></li>
+            <li class="ascii-line" data-row="2"><span class="ascii-tick">▸</span><code><span class="tok-dim">py #2</span>  def revenue_by(rows, key, status="paid"): …</code></li>
+            <li class="ascii-line" data-row="3"><span class="ascii-tick">⎿</span><code>       make_tool(revenue_by, test_revenue_by)</code></li>
+            <li class="ascii-line" data-row="4"><span class="ascii-tick">◆</span><code><span class="tok-made">kept revenue_by</span> · <span class="tok-dim">78% cached · 0.8s</span></code></li>
+          </ol>
+          <canvas class="ascii-glyphs" aria-hidden="true"></canvas>
+        </div>
+        <div class="ascii-footer">
+          <p class="ascii-tagline">Tested Python tools.<br>Saved to ~/.waza/tools.</p>
+          <div class="ascii-beacon" aria-hidden="true">
+            <span class="ascii-beacon-core"></span>
+            <span class="ascii-beacon-base"></span>
+          </div>
+        </div>
+      </div>
+      <figcaption>Move pointer over the workbench card to sweep the textured ASCII scanner beam.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="compare paper" id="pi" aria-labelledby="pi-title">
+  <div class="wrap">
+    <h2 id="pi-title">waza and pi</h2>
+    <p class="lede narrow"><a href="https://github.com/earendil-works/pi">pi</a> is a capable, extensible coding agent. This is how the two differ, checked against pi's source on 9 December 2026.</p>
+    <div class="table-scroll">
+      <table class="spec">
+        <thead><tr><th scope="col"></th><th scope="col">waza</th><th scope="col">pi</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">How the model acts</th><td>Writes Python blocks that run in one persistent namespace</td><td>Calls tools (read, bash, edit, write) as JSON; an opt-in <code>codemode</code> tool runs JavaScript that calls them</td></tr>
+          <tr><th scope="row">What carries over between steps</th><td>Live Python objects: data, clients, functions</td><td>Tool results in the conversation; codemode scripts can store small JSON values</td></tr>
+          <tr><th scope="row">New capabilities</th><td>The model writes a function and a test; waza keeps it only if the test passes in a fresh namespace</td><td>Extensions, skills and packages in TypeScript, written by you or by pi when you ask, with no test step</td></tr>
+          <tr><th scope="row">Across sessions</th><td>Use and failure counts per tool, ranking in the prompt, retirement, and saved sessions you can resume, fork, search, or import from Claude Code / Codex</td><td>Saved sessions you can resume, branch and clone</td></tr>
+          <tr><th scope="row">Isolation</th><td>An OS sandbox by default: no network, no credential stores, writes only in the project</td><td>Runs with your account's permissions; its docs recommend a container, VM or sandbox</td></tr>
+          <tr><th scope="row">Long sessions</th><td>Compaction; variables survive it and earlier turns stay searchable in <code>transcript</code></td><td>Compaction that summarizes older messages and keeps recent ones; branch summaries</td></tr>
+          <tr><th scope="row">MCP</th><td>Is a server: the namespace and every made tool</td><td>Is a client: connects to servers</td></tr>
+          <tr><th scope="row">Models</th><td>Anthropic, OpenAI, custom Anthropic/OpenAI endpoints, <a href="https://github.com/yetone/magpie">magpie</a>, or a Python function</td><td>Many providers and subscriptions</td></tr>
+          <tr><th scope="row">Size</th><td>About 18,500 lines of Python plus a ~2,950-line <code>nsh</code> TUI, for Python 3.10+</td><td>About 148,000 lines of TypeScript in the coding agent and the packages it uses, for Node 22.19+</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="pick">
+      <p><strong>Pick pi</strong> for a full coding agent on Node: many providers and subscriptions, a session tree, and an ecosystem of TypeScript extensions and packages.</p>
+      <p><strong>Pick waza</strong> for an agent that works in Python (including top-level <code>await</code> and <code>parallel()</code>), builds up tested tools for your own data and workflows, and runs sandboxed without a container.</p>
+    </div>
+  </div>
+</section>
+
+<section class="start board" id="start" aria-labelledby="start-title">
+  <div class="wrap">
+    <h2 id="start-title">Get started</h2>
+    <div class="start-grid">
+      <div>
+        <h3>Install and run</h3>
+<pre><code>uv tool install waza       # or: pip install waza
+brew install jianbo27/tap/waza
+waza                       # native nsh TUI
+waza -p "count TODOs"      # one task on stdout
+waza --net                 # allow the network
+waza tools                 # list made tools
+waza update                # upgrade to latest</code></pre>
+        <p>The default model is Claude Opus 5.5 through the official SDK; <code>/connect</code> adds built-in providers or any custom OpenAI- or Anthropic-compatible endpoint and API key.</p>
+      </div>
+      <div>
+        <h3>Give another agent the toolbox</h3>
+<pre><code>{
+  "mcpServers": {
+    "waza": { "command": "waza", "args": ["mcp"] }
+  }
+}</code></pre>
+        <h3>Embed it</h3>
+<pre><code>from waza import Agent
+
+agent = Agent(
+    tools={"get_orders": get_orders},
+    sandbox=True,
+)
+res = agent.run("Net revenue of paid orders in NA")
+print(res.answer)</code></pre>
+      </div>
+    </div>
+    <p class="doc-links"><a href="https://github.com/jianbo27/waza/blob/main/docs/getting-started.md">Getting started</a> <a href="https://github.com/jianbo27/waza/blob/main/docs/tools.md">Tools</a> <a href="https://github.com/jianbo27/waza/blob/main/docs/models.md">Models</a> <a href="https://github.com/jianbo27/waza/blob/main/docs/magpie.md">magpie</a> <a href="https://github.com/jianbo27/waza/blob/main/docs/security.md">Security</a> <a href="https://github.com/jianbo27/waza/blob/main/docs/embedding.md">Embedding</a> <a href="https://github.com/jianbo27/waza/blob/main/docs/mcp.md">MCP</a></p>
+  </div>
+</section>
+
+</main>
+
+<footer class="ink">
+  <div class="wrap foot">
+    <p>waza is open source under the Apache-2.0 license.</p>
+    <p><a href="changelog.html">Changelog</a> &middot; <a href="https://github.com/jianbo27/waza">github.com/jianbo27/waza</a></p>
+  </div>
+</footer>
+
+<script src="site.js"></script>
+</body>
+</html>

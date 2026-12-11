@@ -1,0 +1,2036 @@
+"""The loop: the model writes Python, waza runs it, the output goes back, until the model answers."""
+
+import copy
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from ._session import (
+    BUILTIN as BUILTIN,
+    Session as Session,
+    _ANSI_ESCAPE as _ANSI_ESCAPE,
+    _SEARCH_SKIP_DIRS as _SEARCH_SKIP_DIRS,
+    _collect_grep_files as _collect_grep_files,
+    _which_rg as _which_rg,
+    clean_output as clean_output,
+    edit as edit,
+    edit_many as edit_many,
+    find_files as find_files,
+    grep as grep,
+    read as read,
+    read_many as read_many,
+    sh as sh,
+)
+from .compact import HARD, KEEP, SOFT, SUMMARY, TARGET, budget, inventory as inventory, text_of, too_long
+from .config import find_home as find_home
+from .repl import Repl as Repl, Submit as Submit, Text as Text, clip
+from .toolbox import Toolbox, describe as describe, docstring as docstring, marks, schema as schema, split as split
+
+SYSTEM = """\
+You are waza. You act by writing Python. Tools you make are tested and kept for later sessions.
+
+Acting
+- To act, reply with one ```python block and stop there. It runs in a persistent namespace, and the next message shows what it printed and the value of its last expression. Only the first block in a reply runs.
+- Never reply with only a plan, preamble, or status update ("I'll check...", "Let me look..."): any reply without a ```python block immediately ends your turn and returns control to the user. If you intend to inspect, search, fetch, or run anything, include the ```python block in this same reply.
+- Everything you do goes through these blocks. The functions listed under "Functions" below, such as sh, read and edit, are Python functions you call inside a block; there is no other way to call them.
+- Keep results in variables and batch independent reads, searches, or edits in one block (`read_many`, `grep`, `find_files`, `edit_many`, `parallel`). Don't copy data the namespace already holds back into your code.
+- Look before you change anything outside the namespace: write, delete or send in a later block, once you have seen what you act on.
+- A block stops after {timeout} seconds. Top-level `await`, `async for` and `async with` work natively on a persistent event loop; `parallel(fn, items)` / `parallel([tasks])` runs sync, async, or host calls concurrently; `bg(fn, *args)` starts persistent background jobs that keep running between blocks (`jobs()`, `wait()`, `cancel_job()`, or `await job`).
+- Before you say a task is done, check it: run the program or the tests, or read back what you wrote.
+- When the task is done, reply without a ```python block: that reply is your answer. To hand back a value instead, call submit(value). If your answer has to show Python code, fence it as ```text.
+{limits}
+Making tools
+In this order:
+1. Use a made tool. Tools marked [made] were built by you in earlier sessions and are tested; the most useful are listed first, and find_tools(query) searches all of them, those no longer listed too.
+2. Extend a made tool that almost fits (a parameter, an option) instead of making another: redefine it and call make_tool again. Its earlier tests must still pass; make_tool(fn, test, force=True) drops them when the old behaviour was wrong.
+3. Do one-off work in a block. Most work is one-off: don't make a tool for it.
+4. Make a new tool when the same kind of work comes up again; waza says when it does. A new tool no task uses soon is retired.
+To make one: define a self-contained function (imports inside it, nothing from this session's variables) with a one-line docstring, then call make_tool(fn, test), where test is assert statements that call it on small literal inputs. waza runs the test in a fresh namespace and keeps the tool only if it passes; it turns away a tool that looks like one already made, unless you pass new=True because it really is different. Made tools may call each other.
+Make tools general. Pass in the data a tool works on, or take optional filters, instead of fetching inside it and hard-coding this task's case: a tool that answers only today's question won't fit tomorrow's. Test on small literal inputs, never on live data that can change.
+
+Functions
+{tools}
+{project}"""
+
+REFLECT = (
+    "Before the next task: work like this came up before, in the task {earlier!r}. If one function would have done "
+    "it both times, make it a tool now, written for the general case (parameters for whatever varies) and tested on "
+    "small literal inputs, or extend a made tool that comes close. If not, reply with just: no"
+)
+LEARN_LINES = 8  # a task whose code ran past this many lines is worth asking about, even in one block
+LEARN_MARKS = 3  # calls and imports a task's code needs before its kind of work can be told apart
+
+GOAL_START = (
+    "Your goal, which may take several rounds:\n{goal}\n\n"
+    "Work toward it now: do a substantial piece of it, then reply with what you did and what you checked."
+)
+GOAL_CHECK = (
+    "Check the goal against the actual state now, not against what you meant to do: run code that verifies it "
+    "(tests, files, outputs). Then answer. Start the first line with GOAL MET and the evidence in one sentence, "
+    "or with NOT MET and what is left in one sentence; details can follow.\n\nThe goal:\n{goal}"
+)
+GOAL_VERDICT = "Which is it? Reply with a first line that starts with GOAL MET or NOT MET, and one sentence of why."
+GOAL_NEXT = "Keep working toward the goal:\n{goal}\n\nWhat your last check found left to do:\n{left}"
+VERDICT = re.compile(r"(?i)^[\W_]*(goal\s+met|(?:goal\s+)?not\s+met)\b[\s:.,*_\-\u2013\u2014]*")
+
+
+def verdict(text):
+    """(met, rest of the text) from a check's reply, read from its first line, or (None, text) without a verdict."""
+    text = (text or "").strip()
+    m = VERDICT.match(text)
+    if not m:
+        return None, text
+    return "not" not in m.group(1).lower(), text[m.end() :].strip()
+
+
+BLOCK = re.compile(r"```(?:python|py)[ \t]*\n(.*?)```", re.S)
+OPEN = re.compile(r"```(?:python|py)[ \t]*\n")
+# Tool calls in formats some models were trained on. Zero-width characters can sit inside the tags.
+FOREIGN_CALL = re.compile(
+    r"(?im)^[ \t]*<[|\uff5c]?[\s\u200b-\u200d\ufeff]*(?:DSML|tool_calls?|function_calls?|invoke\b|function=)"
+)
+FENCED = re.compile(r"```.*?(?:```|\Z)", re.S)
+
+
+def foreign_call(text):
+    """Whether a reply holds a tool call in a model's native format, at the start of a line and outside code fences."""
+    return "<" in text and bool(FOREIGN_CALL.search(FENCED.sub("", text)))
+
+
+INVOKE = re.compile(r'invoke\s+name="([A-Za-z_]\w*)"\s*>(.*?)<[^<>]*?/[^<>]*?invoke\s*>', re.S)
+INVOKE_ARG = re.compile(r'parameter\s+name="([A-Za-z_]\w*)"([^>]*)>(.*?)<[^<>]*?/[^<>]*?parameter\s*>', re.S)
+FUNCTION = re.compile(r"<function=([A-Za-z_]\w*)>(.*?)</function>", re.S)
+FUNCTION_ARG = re.compile(r"<parameter=([A-Za-z_]\w*)>\n?(.*?)\n?</parameter>", re.S)
+JSON_CALL = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
+
+
+def translate_call(text, names):
+    """The first tool call in a model's native format (DSML or XML invoke, Qwen's <function=...>, or a JSON
+    <tool_call>), as a Python call of a function in `names`; None when there is no such call."""
+
+    def value(raw, string):
+        if string:
+            return raw
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return raw
+
+    found = []
+    if m := INVOKE.search(text):
+        args = {k: value(v, 'string="true"' in attrs) for k, attrs, v in INVOKE_ARG.findall(m.group(2))}
+        found.append((m.start(), m.group(1), args))
+    if m := FUNCTION.search(text):
+        found.append((m.start(), m.group(1), {k: value(v.strip(), False) for k, v in FUNCTION_ARG.findall(m.group(2))}))
+    if m := JSON_CALL.search(text):
+        try:
+            call = json.loads(m.group(1))
+            args = call.get("arguments", call.get("parameters", {}))
+            found.append((m.start(), call["name"], json.loads(args) if isinstance(args, str) else args))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            pass
+    for _, name, args in sorted(found, key=lambda f: f[0])[:1]:
+        if name in names and isinstance(args, dict) and all(str(k).isidentifier() for k in args):
+            return f"{name}({', '.join(f'{k}={v!r}' for k, v in args.items())})"
+    return None
+
+
+FOREIGN = (
+    "That tool call didn't run: every action here is a ```python block, and sh(), read(), edit() and the other "
+    "functions are Python functions you call inside one. Reply with a ```python block."
+)
+CHECK_DONE = (
+    "Is the task finished, and did you check the result? If it is, reply with just: done. "
+    "If not, carry on with a ```python block."
+)
+PREAMBLE = (
+    "Nothing ran because your reply had no ```python block. Continue now with a ```python block to do the work "
+    "you described, or if no code is needed, give the complete answer directly."
+)
+_ZH_ACTION_VERBS = r"(?:核对|查|搜|看|拉取|检索|确认|调研|整理|筛|梳理|读取|检查|分析|运行|测试|打开|获取|抓|比对|定位|修改|编辑|创建|写|更新|修复|安装|下载|执行|统计|验证)"
+_PREAMBLE_START = re.compile(
+    r"^(?:"
+    r"(?:(?:okay|ok|sure|got it|alright|first|next|now)[,!.:;\s]+)*"
+    r"(?:(?:i(?:'ll| will| am going to|'m going to)|let me)\s+"
+    r"(?:first\s+|now\s+|start\s+by\s+|begin\s+by\s+|go\s+ahead\s+and\s+)?"
+    r"(?:check|look|search|fetch|verify|inspect|read|run|open|find|pull|query|explore|investigate|"
+    r"gather|collect|browse|scan|list|compare|review|analyze|dig|start|begin|set|create|write|edit|"
+    r"update|fix|test|build|install|download|grab|confirm)\b"
+    r"|(?:checking|looking|searching|fetching|verifying|inspecting|reading|running|investigating|working\s+on)\b)"
+    r"|(?:(?:好的|明白|收到|没问题)[，,。！!:\s]*)*"
+    r"(?:(?:我(?:先|会先|现在先|马上去|这就去|先去|先来|来先|接下来(?:先|会|去)?)"
+    r"|让我(?:先|来先?)"
+    r"|接下来我(?:先|会|去)?"
+    r"|先(?:帮|为)?(?:你|您)?"
+    r"|正在)"
+    + r"(?:去|来|帮(?:你|您)|为(?:你|您))?"
+    + _ZH_ACTION_VERBS
+    + r")"
+    r")",
+    re.I,
+)
+_PREAMBLE_ASKS_USER = re.compile(
+    r"[?？]"
+    r"|(?i:\b(?:please\s+(?:confirm|specify|provide|share|tell|let\s+me\s+know|run)|let\s+me\s+know|"
+    r"which\s+would\s+you|tell\s+me|cannot\s+access|no\s+network)\b)"
+    r"|顺手告诉我|请告诉我|请确认|请先|请运行|你可以|需要你|/sandbox\b|/connect\b|/permission\b"
+)
+_STRUCTURED_BLOCK = re.compile(r"(?m)^\s*(?:[-*+]|\d+[.)]|#|\|)\s")
+
+
+def is_preamble(text):
+    """Whether a short code-free reply only announces work the model is about to do, instead of answering or asking."""
+    s = text.strip()
+    if not s or len(s) > 500 or "```" in s or s.count("\n") > 2:
+        return False
+    if _PREAMBLE_ASKS_USER.search(s) or _STRUCTURED_BLOCK.search(s):
+        return False
+    return bool(_PREAMBLE_START.search(s))
+
+
+DONE = re.compile(r"(?i)^[\s]*(?:yes[,.!]?\s*)?(?:it(?:'s| is)\s+)?done[.!\s]*$")  # short confirmation-only reply to CHECK_DONE
+DROPPED = "(Only your first ```python block ran; the rest of that reply was dropped. Write one block per reply and wait for its output.)"
+
+
+def extract(text):
+    return "\n\n".join(b.strip("\n") for b in BLOCK.findall(text)).strip()
+
+
+def make_swarm(spec, home, flags=lambda: [], env=dict):
+    """A swarm(tasks) host tool. spec(), home(), flags() and env() give the model, home, extra CLI flags and extra
+    environment (the key and endpoint) of the sub-agents."""
+    import threading
+
+    active_cancels: set[threading.Event] = set()
+    active_lock = threading.Lock()
+
+    def _cancel_all():
+        with active_lock:
+            evs = list(active_cancels)
+        for ev in evs:
+            ev.set()
+
+    def swarm(tasks, timeout=900):
+        """Run each task string in its own waza sub-agent, all in parallel; return their answers in order. Each sub-agent starts with an empty namespace and sees only its own task."""
+        if os.environ.get("WAZA_SWARM"):
+            raise RuntimeError("swarm can't run inside a swarm sub-agent")
+        if isinstance(tasks, str) or not tasks:
+            raise ValueError("swarm takes a non-empty list of task strings")
+        model = spec()
+        if not model:
+            raise RuntimeError("swarm needs a model given as provider/model")
+        environ = dict(os.environ, **env(), WAZA_SWARM="1")
+        cmd = [sys.executable, "-m", "waza", "-p", "-", "-y", "--no-learn", "--home", str(home()), "-m", model, *flags()]
+        import signal
+
+        running: list[subprocess.Popen[str]] = []
+        run_lock = threading.Lock()
+        cancelled = threading.Event()
+        with active_lock:
+            active_cancels.add(cancelled)
+
+        def _kill_proc(p):
+            try:
+                if os.name != "nt":
+                    os.killpg(p.pid, signal.SIGKILL)
+                else:
+                    p.kill()
+            except OSError:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+            try:
+                p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+            for pipe in (p.stdin, p.stdout, p.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+
+        def one(task):
+            if cancelled.is_set():
+                return "[sub-agent cancelled]"
+            from . import handoff
+
+            # On macOS the keys go over an unlinked fd, not the child's starting environment (see handoff).
+            child_env, fd = handoff.hand_over(environ)
+            try:
+                p = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=child_env,
+                    start_new_session=(os.name != "nt"),
+                    pass_fds=() if fd is None else (fd,),
+                )
+            finally:
+                if fd is not None:
+                    os.close(fd)
+            with run_lock:
+                if cancelled.is_set():
+                    _kill_proc(p)
+                    return "[sub-agent cancelled]"
+                running.append(p)
+            try:
+                out, err = p.communicate(str(task), timeout=timeout)  # the task goes on stdin, out of sight of ps
+            except subprocess.TimeoutExpired:
+                _kill_proc(p)
+                return f"[sub-agent timed out after {timeout}s]"
+            if cancelled.is_set():
+                return "[sub-agent cancelled]"
+            if p.returncode != 0:
+                return f"[sub-agent failed: {err.strip()[-500:]}]"
+            return out.strip()
+
+        from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as wait_futs
+
+        pool = ThreadPoolExecutor(max_workers=min(8, len(tasks)))
+        try:
+            futs = [pool.submit(one, t) for t in tasks]
+            pending = set(futs)
+            while pending:
+                if cancelled.is_set():
+                    raise KeyboardInterrupt
+                _, pending = wait_futs(pending, timeout=0.15, return_when=FIRST_COMPLETED)
+            return [f.result() for f in futs]
+        finally:  # on Ctrl-C or the block's time limit, stop the sub-agents instead of waiting for them
+            cancelled.set()
+            with active_lock:
+                active_cancels.discard(cancelled)
+            with run_lock:
+                procs = list(running)
+            for p in procs:
+                if p.poll() is None:
+                    _kill_proc(p)
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    swarm_fn: Any = swarm
+    swarm_fn._cancel_all = _cancel_all
+    return swarm_fn
+
+
+def project_instructions(start=None, limit=20_000):
+    """AGENTS.md, else CLAUDE.md, in each directory from the git root down to start (the working directory)."""
+    from .sandbox import credential_paths
+
+    here = Path(start or Path.cwd()).resolve()
+    dirs = [here, *here.parents]
+    root = next((d for d in dirs if (d / ".git").exists()), None)
+    boundary = root or here
+    cred_roots = credential_paths()
+    found = []
+    for d in reversed(dirs[: dirs.index(root) + 1] if root else [here]):
+        for name in ("AGENTS.md", "CLAUDE.md"):
+            cand = d / name
+            if cand.is_symlink() or not cand.is_file():
+                continue
+            try:
+                resolved = cand.resolve()
+                if not resolved.is_relative_to(boundary) or any(resolved.is_relative_to(cp) for cp in cred_roots):
+                    continue
+                found.append(f"{cand}:\n{cand.read_text(encoding='utf-8', errors='replace').strip()}")
+            except OSError:
+                pass
+            break
+    text = "\n\n".join(found)
+    return text if len(text) <= limit else f"[the start was cut to keep {limit} characters]\n" + text[-limit:]
+
+
+PRIVATE = (
+    "# personal to each user, kept out of git by waza\n"
+    "history\nlog.jsonl\nsessions/\ntools/index.json\ntools/.index.lock\ntools/retired/\n.import/\n"
+)
+
+
+def keep_private(home):
+    """In a project's .waza/, keep personal files (what you typed, the task log, use counts) out of git."""
+    gi = home / ".gitignore"
+    if home.name == ".waza" and home != Path.home() / ".waza" and home.is_dir() and not gi.exists() and not gi.is_symlink():
+        try:
+            gi.write_text(PRIVATE, encoding="utf-8")
+        except OSError:
+            pass
+
+
+def open_session(home, tools, timeout, policy, python=None, defer_worker=False):
+    """A Session in this process, or, given a sandbox policy, one whose namespace lives in a local OS sandboxed
+    worker or a remote E2B/Daytona cloud sandbox."""
+    if policy is None:
+        return Session(home, tools, timeout)
+    if getattr(policy, "is_remote", False):
+        from .cloud_sandbox import CloudSession
+
+        return CloudSession(home, tools, timeout, policy, defer_start=defer_worker)
+    from .worker import WorkerSession
+
+    return WorkerSession(home, tools, timeout, policy, python, defer_start=defer_worker)
+
+
+def project_python(start=None):
+    """The project's own Python 3.10+: an activated virtualenv, else .venv in the working directory or at the git
+    root; None when there is neither. Nothing is run to find out: code in the sandbox may write .venv, and running
+    what it wrote here, outside the sandbox, would let it out. The version comes from pyvenv.cfg."""
+    here = Path(start or Path.cwd()).resolve()
+    envs = [Path(os.environ["VIRTUAL_ENV"])] if os.environ.get("VIRTUAL_ENV") else []
+    envs.append(here / ".venv")
+    root = next((d for d in [here, *here.parents] if (d / ".git").exists()), None)
+    if root:
+        envs.append(root / ".venv")
+    for env in envs:
+        python = env / "bin" / "python"
+        if not python.exists() or Path(sys.prefix).resolve() == env.resolve():
+            continue  # missing, or waza's own environment
+        try:
+            cfg = (env / "pyvenv.cfg").read_text(encoding="utf-8", errors="replace")
+        except (OSError, UnicodeDecodeError):
+            continue
+        m = re.search(r"^\s*version(?:_info)?\s*=\s*(\d+)\.(\d+)", cfg, re.M)
+        if m and (int(m.group(1)), int(m.group(2))) >= (3, 10):
+            return str(python)
+    return None
+
+
+@dataclass
+class Result:
+    answer: object
+    completed: bool
+    turns: int
+    actions: int
+    lines: int = 0  # non-blank lines of code run
+    task: str = ""
+    made: list = field(default_factory=list)
+    used: list = field(default_factory=list)
+    retired: list = field(default_factory=list)
+    usage: dict = field(default_factory=dict)
+    ttft: float | None = None
+    tok_s: float | None = None
+    exec_s: float = 0.0
+    early_cuts: int = 0
+    spec_saved_s: float = 0.0
+
+
+@dataclass
+class Goal:
+    """A goal pursued over several rounds. evidence: what the check that met it showed; left: what the last one found."""
+
+    text: str
+    met: bool = False
+    rounds: int = 0
+    evidence: str = ""
+    left: str = ""
+    results: list = field(default_factory=list)
+
+
+class _StreamFilter:
+    """Routes live model deltas to prose `stream` events while folding ```python blocks into `stream_code` progress."""
+
+    _PY_PREFIX = "```python"
+    _TOOL_PREFIX = "<tool_call"
+
+    def __init__(self, emit):
+        self._emit = emit
+        self._hold = ""
+        self._at_line_start = True
+        self._started = False
+        self._in_code = False
+        self._after_fence_header = False
+        self._code_lines = 0
+        self._thinking_chars = 0
+        self._streamed = False
+
+    def reset(self):
+        self._hold = ""
+        self._at_line_start = True
+        self._started = False
+        self._in_code = False
+        self._after_fence_header = False
+        self._code_lines = 0
+        self._thinking_chars = 0
+        if self._streamed:
+            self._streamed = False
+            self._emit("stream_reset", None)
+
+    def thinking(self, nchars):
+        if nchars and not self._started and not self._in_code:
+            self._thinking_chars += int(nchars)
+            self._emit("stream_thinking", {"chars": self._thinking_chars})
+
+    def _emit_prose(self, text):
+        if not text:
+            return
+        if not self._started:
+            text = text.lstrip("\n")
+            if not text:
+                return
+            self._started = True
+        self._streamed = True
+        self._emit("stream", text)
+
+    def _maybe_fence_prefix(self, s):
+        low = s.lstrip(" \t").lower()
+        if not low:
+            return True
+        if self._PY_PREFIX.startswith(low) or self._TOOL_PREFIX.startswith(low):
+            return True
+        return low in ("`", "``", "```")
+
+    def _is_code_open(self, s):
+        stripped = s.lstrip(" \t")
+        if stripped.startswith("```python") and len(stripped) >= 10 and stripped[9] in " \t\r\n":
+            return True
+        if stripped.startswith("```py") and len(stripped) >= 6 and stripped[5] in " \t\r\n":
+            return True
+        return stripped.lower().startswith("<tool_call")
+
+    def __call__(self, delta):
+        if delta is None:
+            self.reset()
+            return
+        if not delta:
+            return
+        if self._in_code:
+            added = delta.count("\n")
+            if added and self._after_fence_header:
+                self._after_fence_header = False
+                added -= 1
+            if added > 0:
+                self._code_lines += added
+                self._emit("stream_code", {"lines": self._code_lines})
+            return
+        # Fast path: mid-line prose with no newline (~90%+ of LLM tokens) emits in O(1) without per-char looping.
+        if not self._hold and not self._at_line_start and "\n" not in delta:
+            self._emit_prose(delta)
+            return
+        out: list[str] = []
+        pos = 0
+        n = len(delta)
+        while pos < n:
+            if self._in_code:
+                rest = delta[pos:]
+                added = rest.count("\n")
+                if added and self._after_fence_header:
+                    self._after_fence_header = False
+                    added -= 1
+                if added > 0:
+                    self._code_lines += added
+                    self._emit("stream_code", {"lines": self._code_lines})
+                break
+            if not self._hold and not self._at_line_start:
+                nl = delta.find("\n", pos)
+                if nl == -1:
+                    out.append(delta[pos:])
+                    break
+                out.append(delta[pos : nl + 1])
+                self._at_line_start = True
+                pos = nl + 1
+                continue
+            ch = delta[pos]
+            pos += 1
+            if not self._hold and ch not in " \t`<\n":
+                # First char of a line cannot start a code fence or <tool_call; emit the whole line in C speed.
+                nl = delta.find("\n", pos)
+                if nl == -1:
+                    out.append(delta[pos - 1 :])
+                    self._at_line_start = False
+                    break
+                out.append(delta[pos - 1 : nl + 1])
+                self._at_line_start = True
+                pos = nl + 1
+                continue
+            self._hold += ch
+            if self._is_code_open(self._hold):
+                if out:
+                    self._emit_prose(out[0] if len(out) == 1 else "".join(out))
+                    out.clear()
+                opened_with_nl = self._hold.endswith("\n")
+                self._hold = ""
+                self._in_code = True
+                self._after_fence_header = not opened_with_nl
+                self._code_lines = 1
+                self._streamed = True
+                self._emit("stream_code", {"lines": 1})
+                continue
+            if ch != "\n" and self._maybe_fence_prefix(self._hold):
+                continue
+            out.append(self._hold)
+            self._at_line_start = self._hold.endswith("\n")
+            self._hold = ""
+        if out:
+            self._emit_prose(out[0] if len(out) == 1 else "".join(out))
+
+    def finish(self):
+        if self._hold and not self._in_code:
+            self._emit_prose(self._hold)
+            self._hold = ""
+        if self._streamed:
+            self._streamed = False
+            self._emit("stream_end", None)
+
+
+class Agent:
+    def __init__(
+        self,
+        model=None,
+        tools=None,
+        home=None,
+        learn=True,
+        max_turns=100,
+        timeout=600,
+        confirm=None,
+        on_event=None,
+        context=None,
+        compact=True,
+        sandbox=None,
+        instructions="",
+        check_done=False,
+        python=None,
+        defer_worker=False,
+    ):
+        from . import models
+
+        self.model = models.resolve(model)
+        home = find_home(home)
+        keep_private(home)
+        if sandbox is True:
+            from .sandbox import Policy
+
+            sandbox = Policy.default(home)
+        self.policy = sandbox or None  # a sandbox.Policy, or None to run code in this process
+        if tools is None:  # the default host tools
+            swarm = make_swarm(
+                lambda: getattr(self.model, "spec", None),
+                lambda: home,
+                self._sub_flags,
+                lambda: self.model.env() if hasattr(self.model, "env") else {},
+            )
+            tools = {**BUILTIN, "swarm": swarm}
+        self.timeout, self.python = timeout, python
+        self._instructions = instructions or ""
+        self._saved_policy = None
+        self.active_skills: dict[str, Any] = {}
+        self.pins: list[str] = []
+        self.checkpoints: list[dict[str, Any]] = []
+        self.last_failure: dict[str, Any] | None = None
+        self._sig_cache: tuple[int, bool, bool] | None = None
+        self._say_count = 0
+        self._merged_user_turns: list[tuple[dict[str, Any], int, str]] = []
+        self.session = open_session(home, tools, timeout, self.policy, python, defer_worker=defer_worker)
+        # When defer_worker is set and made tools exist on disk, avoid blocking startup on worker listing until first turn.
+        if defer_worker and self.policy is not None and bool(self.session.made):
+            self._system_dirty = True
+            self.system = SYSTEM.format(tools="(loading…)", limits="", timeout=self.timeout, project="")
+        else:
+            self._system_dirty = False
+            self.system = self._build_system()
+        self.messages = []
+        self.learn, self.max_turns = learn, max_turns
+        self.defer_learn = False  # interactive CLI sets True so post-answer reflection never hijacks user input
+        self.async_save = False  # interactive CLI sets True to write session files on a coalesced background thread
+        self.pending_learn: str | None = None
+        self.last_answer: str = ""
+        self.check_done = check_done  # after acting, ask once whether a reply without code really ends the task
+        self.confirm = confirm  # confirm(code) -> bool, asked before each block runs
+        self.emit = on_event or (lambda kind, data: None)
+        self.session.on_make = lambda name: self.emit("made", name)
+        self.total = {"tasks": 0}  # usage summed over this agent's tasks
+        self.perf: dict[str, Any] = {
+            "calls": 0,
+            "ttft_sum": 0.0,
+            "ttft_count": 0,
+            "gen_s": 0.0,
+            "out_tok": 0,
+            "exec_s": 0.0,
+            "exec_count": 0,
+            "early_cuts": 0,
+            "spec_runs": 0,
+            "spec_saved_s": 0.0,
+        }
+        self._ns_dirty = False
+        self._cached_ns: tuple[str | None, str | None] = (None, None)
+        self._cached_ns_sid: str | None = None
+        self._save_lock = threading.Lock()
+        self._save_pending: tuple[Path, str, dict[str, Any]] | None = None
+        self._save_worker: threading.Thread | None = None
+        self._save_idle = threading.Event()
+        self._save_idle.set()
+        self.context, self.auto_compact = context, compact
+        self.budget = budget(self.model, context)  # tokens the conversation may use before it is compacted
+        self.used = len(self.system) // 4  # tokens in the next request, as last measured
+        self.compactions = 0
+        self.blocks = []  # the code the current task ran
+        self.tasks, self.task, self.last_said, self.outputs = [], "", "", []
+        self.goal = None  # the Goal being pursued; it survives compaction
+        self.session_id: str | None = None
+        self.session_title: str | None = None
+        self._created_at: str | None = None
+
+    @property
+    def transcript(self):
+        """Messages that left the conversation; `transcript` in the namespace."""
+        return self.session.transcript
+
+    def _ensure_system(self):
+        if getattr(self, "_system_dirty", False):
+            old_len = len(self.system)
+            built = self._build_system()
+            self.system = built
+            if not self.messages:
+                self.used = len(self.system) // 4
+            else:
+                self.used = max(len(self.system) // 4, self.used + (len(self.system) - old_len) // 4)
+
+    def _build_system(self):
+        limits = f"- {self.policy.describe()}\n" if self.policy else ""
+        sections = []
+        if self._instructions.strip():
+            sections.append(f"\nProject instructions\n{self._instructions.strip()}\n")
+        if self.active_skills:
+            blocks = [f"### Skill: {sk.name}\n{sk.body()}" for sk in self.active_skills.values()]
+            sections.append("\nActive skills\n" + "\n\n".join(blocks) + "\n")
+        if self.pins:
+            pin_lines = "\n".join(f"- {p}" for p in self.pins)
+            sections.append(f"\nPinned session context (keep across compaction)\n{pin_lines}\n")
+        out = SYSTEM.format(tools=self.session.tools_text(), limits=limits, timeout=self.timeout, project="".join(sections))
+        self._system_dirty = False
+        return out
+
+    def pin(self, note: str):
+        """Pin persistent context/rules that survive /compact, /resume, and /fork without busting prompt cache."""
+        clean = str(note or "").strip()
+        if not clean:
+            return None
+        self.pins.append(clean)
+        if not self.messages:
+            self.system = self._build_system()
+            self.used = len(self.system) // 4
+        else:
+            self._say(f"[waza: pinned context #{len(self.pins)}]\n{clean}")
+        if self.session_id:
+            self.save_session(include_namespace=False)
+        return len(self.pins)
+
+    def unpin(self, index=None):
+        """Remove one pin by 1-based index, or clear all pins when index is None. Returns removed pins."""
+        if index is None:
+            removed = list(self.pins)
+            self.pins.clear()
+        elif isinstance(index, int) and 1 <= index <= len(self.pins):
+            removed = [self.pins.pop(index - 1)]
+        else:
+            return []
+        if not self.messages:
+            self.system = self._build_system()
+            self.used = len(self.system) // 4
+        elif removed:
+            self._say("[waza: removed pinned context]")
+        if self.session_id:
+            self.save_session(include_namespace=False)
+        return removed
+
+    def checkpoint(self, name=None):
+        """Create a named checkpoint of conversation, live namespace, pins, and (when in git) tracked file state."""
+        from . import sessions
+
+        idx = (self.checkpoints[-1]["index"] + 1) if self.checkpoints else 1
+        label = " ".join(str(name or "").split())[:64] or f"cp-{idx}"
+        namespace = None
+        try:
+            blob, _ = self.session.snapshot()
+            if len(blob) <= sessions.MAX_NAMESPACE_BYTES:
+                namespace = blob
+        except Exception:
+            namespace = None
+        git_ref = None
+        changed_files = 0
+        from .sandbox import SAFE_GIT_FLAGS, clean_env
+
+        git_env = clean_env()
+        try:
+            st = subprocess.run(
+                ["git", *SAFE_GIT_FLAGS, "status", "--porcelain"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=git_env,
+                timeout=2,
+            )
+            if st.returncode == 0:
+                changed_files = len([ln for ln in st.stdout.splitlines() if ln.strip()])
+                ref = subprocess.run(
+                    ["git", *SAFE_GIT_FLAGS, "stash", "create"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=git_env,
+                    timeout=3,
+                )
+                if ref.returncode == 0 and ref.stdout.strip():
+                    git_ref = ref.stdout.strip()
+                else:
+                    head = subprocess.run(
+                        ["git", *SAFE_GIT_FLAGS, "rev-parse", "HEAD"],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        env=git_env,
+                        timeout=2,
+                    )
+                    if head.returncode == 0 and head.stdout.strip():
+                        git_ref = head.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+        goal_data = (
+            {
+                "text": self.goal.text,
+                "met": self.goal.met,
+                "rounds": self.goal.rounds,
+                "evidence": self.goal.evidence,
+                "left": self.goal.left,
+            }
+            if self.goal is not None
+            else None
+        )
+        cp = {
+            "index": idx,
+            "name": label,
+            "created": time.strftime("%H:%M:%S"),
+            "ts": time.time(),
+            "messages": sessions.serialize_messages(self.messages),
+            "tasks": list(self.tasks),
+            "pins": list(self.pins),
+            "goal": goal_data,
+            "namespace": namespace,
+            "transcript": list(self.transcript),
+            "sandboxed": self.policy is not None,
+            "git_ref": git_ref,
+            "changed_files": changed_files,
+        }
+        self.checkpoints.append(cp)
+        if len(self.checkpoints) > 24:
+            self.checkpoints = self.checkpoints[-24:]
+        self.save_session(include_namespace=True, force=True)
+        return cp
+
+    def rewind(self, query=None, restore_files=False):
+        """Rewind conversation, pins, and namespace (and optionally git tracked files) to a saved checkpoint."""
+        if not self.checkpoints:
+            return None
+        cp = None
+        q = (str(query) if query is not None else "").strip()
+        if not q or q.lower() == "last":
+            cp = self.checkpoints[-1]
+        elif q.lstrip("#").isdigit():
+            n = int(q.lstrip("#"))
+            cp = next((c for c in self.checkpoints if c["index"] == n), None)
+            if cp is None and not q.startswith("#") and 1 <= n <= len(self.checkpoints):
+                cp = self.checkpoints[n - 1]
+        else:
+            ql = q.lower()
+            cp = next((c for c in reversed(self.checkpoints) if c["name"].lower() == ql), None)
+            if cp is None:
+                cp = next((c for c in reversed(self.checkpoints) if ql in c["name"].lower()), None)
+        if cp is None:
+            return None
+
+        old = self.session
+        new = open_session(old.home, old.host, self.timeout, self.policy, self.python)
+        lost: list[str] = []
+        blob = cp.get("namespace")
+        try:
+            if blob:
+                if self.policy is None and cp.get("sandboxed", True):
+                    lost = ["(sandbox snapshot skipped for host safety)"]
+                else:
+                    try:
+                        lost = new.restore(blob)
+                    except Exception:
+                        lost = ["(namespace snapshot)"]
+            saved_tr = cp.get("transcript")
+            if saved_tr:
+                new.archive(list(saved_tr))
+        except BaseException:
+            new.close()
+            raise
+        new.on_make = old.on_make
+        old.close()
+        self.session = new
+        self._merged_user_turns.clear()
+        self._ns_dirty = True
+        self._cached_ns = (None, None)
+        self._cached_ns_sid = None
+        self.messages = copy.deepcopy(cp["messages"])
+        self.tasks = list(cp["tasks"])
+        self.task = self.tasks[-1] if self.tasks else ""
+        self.pins = list(cp.get("pins") or [])
+        self.outputs = [
+            (m, m["content"])
+            for m in self.messages
+            if m.get("role") == "user" and isinstance(m.get("content"), str) and m["content"].startswith("Output:\n")
+        ]
+        self.pending_learn = None
+        self.last_answer = ""
+        self.last_said = ""
+        for m in reversed(self.messages):
+            if m.get("role") == "assistant" and not self.last_answer:
+                t = text_of(m.get("content", "")).strip()
+                if t and not extract(t):
+                    self.last_answer = t
+            elif m.get("role") == "user" and not self.last_said:
+                self.last_said = text_of(m.get("content", ""))
+        gd = cp.get("goal")
+        self.goal = (
+            Goal(gd["text"], gd.get("met", False), gd.get("rounds", 0), gd.get("evidence", ""), gd.get("left", ""))
+            if isinstance(gd, dict)
+            else None
+        )
+        self.system = self._build_system()
+        self._ensure_system()
+        self.used = (len(self.system) + sum(len(text_of(m.get("content", ""))) for m in self.messages)) // 4
+        files_restored = False
+        if restore_files and cp.get("git_ref"):
+            from .sandbox import SAFE_GIT_FLAGS, clean_env
+
+            git_env = clean_env()
+            try:
+                p = subprocess.run(
+                    ["git", *SAFE_GIT_FLAGS, "restore", f"--source={cp['git_ref']}", "--worktree", "--", "."],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=git_env,
+                    timeout=5,
+                )
+                if p.returncode != 0:
+                    p = subprocess.run(
+                        ["git", *SAFE_GIT_FLAGS, "checkout", cp["git_ref"], "--", "."],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        env=git_env,
+                        timeout=5,
+                    )
+                files_restored = p.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                files_restored = False
+        self.save_session(include_namespace=True)
+        return {
+            "index": cp["index"],
+            "name": cp["name"],
+            "messages": len(self.messages),
+            "lost": lost,
+            "files_restored": files_restored,
+            "has_git_ref": bool(cp.get("git_ref")),
+        }
+
+    def activate_skill(self, skill):
+        """Activate a SKILL.md skill without busting prompt cache mid-conversation."""
+        self.active_skills[skill.name] = skill
+        if not self.messages:
+            self.system = self._build_system()
+            self.used = len(self.system) // 4
+        else:
+            body = skill.body()
+            self._say(f"[waza: activated skill '{skill.name}' ({skill.path})]\n{body}")
+        return skill
+
+    def deactivate_skill(self, name=None):
+        """Deactivate one skill by name, or all active skills when name is None. Returns removed names."""
+        if name is None:
+            removed = list(self.active_skills)
+            self.active_skills.clear()
+        else:
+            key = next((k for k in self.active_skills if k.lower() == name.lower()), None)
+            if key is None:
+                return []
+            self.active_skills.pop(key)
+            removed = [key]
+        if not self.messages:
+            self.system = self._build_system()
+            self.used = len(self.system) // 4
+        elif removed:
+            self._say(f"[waza: deactivated skill(s): {', '.join(removed)}]")
+        return removed
+
+    def import_conversation(self, parsed):
+        """Load an imported Claude Code or Codex CLI session into this agent and save as a native waza session."""
+        from . import sessions
+
+        if self.messages:
+            self.save_session()
+        self._archive()
+        self.messages = list(parsed["messages"])
+        self.tasks = list(parsed.get("tasks") or [])
+        self.task = self.tasks[-1] if self.tasks else ""
+        self.last_said = ""
+        for m in reversed(self.messages):
+            if m.get("role") == "user":
+                self.last_said = text_of(m.get("content", ""))
+                break
+        self.outputs = []
+        self.goal = None
+        self.compactions = 0
+        self.pending_learn = None
+        self.last_answer = ""
+        self.pins = []
+        self.checkpoints = []
+        self.last_failure = None
+        self.total = {"tasks": 0}
+        self.session_id = sessions.new_id()
+        self.session_title = parsed.get("title") or None
+        self._created_at = time.strftime("%Y-%m-%dT%H:%M:%S")
+        self.system = self._build_system()
+        self._ensure_system()
+        self.used = (len(self.system) + sum(len(text_of(m.get("content", ""))) for m in self.messages)) // 4
+        if hasattr(self.model, "new_session"):
+            try:
+                self.model.new_session(self.session_id)
+            except TypeError:
+                self.model.new_session()
+        self.save_session(include_namespace=False)
+        return {
+            "id": self.session_id,
+            "source": parsed["source"],
+            "source_id": parsed["id"],
+            "title": parsed["title"],
+            "tasks": len(self.tasks),
+            "messages": len(self.messages),
+            "used": self.used,
+            "preview": sessions.preview_messages(self.messages),
+        }
+
+    def _sub_flags(self):
+        flags = self.policy.flags() if self.policy else ["--no-sandbox"]
+        if self.python:
+            flags += ["--python", str(self.python)]
+        if self.timeout and self.timeout != 600:
+            flags += ["--timeout", str(self.timeout)]
+        return flags
+
+    def set_sandbox(self, policy):
+        """Run code under another sandbox policy, or in this process when policy is None.
+
+        The namespace moves to the new session: imported modules, functions defined here and values that pickle.
+        Returns the names of the variables that couldn't move."""
+        old = self.session
+        old_sandboxed = self.policy is not None
+        crossing_to_host = old_sandboxed and policy is None
+        if crossing_to_host:
+            # Never unpickle or exec code from a sandboxed worker inside waza's unsandboxed host process.
+            blob, lost = None, ["(sandbox namespace cleared for host safety)"]
+        else:
+            try:
+                blob, lost = old.snapshot()
+            except Exception:
+                blob, lost = None, []
+        new = open_session(old.home, old.host, self.timeout, policy, self.python)
+        try:
+            if blob is not None:
+                lost += new.restore(blob)
+            if old.transcript:
+                new.archive(list(old.transcript))
+        except BaseException:
+            new.close()
+            raise
+        new.new, new.on_make = old.new, old.on_make
+        old.close()
+        self.session, self.policy = new, policy
+        self.system = self._build_system()
+        if self.messages:
+            change = policy.describe() if policy else "Your code now runs without a sandbox, in waza's own process."
+            self._say(f"[waza: the sandbox changed. {change}]")
+        else:
+            self.used = len(self.system) // 4
+        return lost
+
+    def close(self):
+        """Flush any queued background session saves and stop the worker process."""
+        self.flush_saves()
+        self.session.close()
+
+    def switch_model(self, spec):
+        """Use another model from now on. The conversation starts over; the namespace and tools stay."""
+        from . import models
+
+        self.model = models.resolve(spec)
+        self.budget = budget(self.model, self.context)
+        self.clear()
+
+    def clear(self):
+        """Start a new conversation. The namespace and tools stay; the old turns go to transcript."""
+        self.flush_saves()
+        if self.messages:
+            self.save_session()
+        self._archive()
+        self.messages, self.tasks, self.outputs = [], [], []
+        self.task = ""
+        self.last_said = ""
+        self.goal = None
+        self.checkpoints = []
+        self.compactions = 0
+        self.last_failure = None
+        self.pending_learn = None
+        self.last_answer = ""
+        self.session_id = None
+        self.session_title = None
+        self._created_at = None
+        self._ns_dirty = False
+        self._cached_ns = (None, None)
+        self._cached_ns_sid = None
+        self.system = self._build_system()
+        if hasattr(self.model, "new_session"):  # a gateway such as magpie sees a new session
+            self.model.new_session()
+        self.used = len(self.system) // 4
+
+    def flush_saves(self, timeout=5.0):
+        """Wait for any pending coalesced background session write to finish."""
+        self._save_idle.wait(timeout=timeout)
+
+    def _enqueue_save(self, home, session_id, data):
+        from . import sessions
+
+        def _drain():
+            while True:
+                with self._save_lock:
+                    item = self._save_pending
+                    self._save_pending = None
+                    if item is None:
+                        self._save_worker = None
+                        self._save_idle.set()
+                        return
+                h, sid, payload = item
+                try:
+                    sessions.save(h, sid, payload)
+                except OSError:
+                    pass
+
+        with self._save_lock:
+            self._save_pending = (home, session_id, data)
+            self._save_idle.clear()
+            if self._save_worker is None or not self._save_worker.is_alive():
+                t = threading.Thread(target=_drain, name="waza-session-save", daemon=True)
+                self._save_worker = t
+                t.start()
+
+    def save_session(self, include_namespace=True, force=False, *, background=False):
+        """Persist this conversation (and optionally namespace snapshot) so /resume can restore it later."""
+        if os.environ.get("WAZA_SWARM") == "1" or (not force and not self.messages and not self.tasks):
+            return None
+        from . import sessions
+
+        if not self.session_id:
+            self.session_id = sessions.new_id()
+            self._cached_ns = (None, None)
+            self._cached_ns_sid = self.session_id
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%S")
+        if not self._created_at:
+            self._created_at = now_iso
+        namespace = None
+        namespace_mac = None
+        if include_namespace:
+            try:
+                blob, _ = self.session.snapshot()
+                if len(blob) <= sessions.MAX_NAMESPACE_BYTES:
+                    namespace = blob
+                    if self.policy is None:
+                        namespace_mac = sessions.sign_namespace(blob)
+            except Exception:
+                namespace = None
+            self._cached_ns = (namespace, namespace_mac)
+            self._cached_ns_sid = self.session_id
+            self._ns_dirty = False
+        else:
+            if self._cached_ns_sid == self.session_id:
+                namespace, namespace_mac = self._cached_ns
+            else:
+                prev = sessions.load(self.session.home, self.session_id)
+                if isinstance(prev, dict):
+                    namespace = prev.get("namespace")
+                    namespace_mac = prev.get("namespace_mac")
+                self._cached_ns = (namespace, namespace_mac)
+                self._cached_ns_sid = self.session_id
+        goal_data = None
+        if self.goal is not None:
+            goal_data = {
+                "text": self.goal.text,
+                "met": self.goal.met,
+                "rounds": self.goal.rounds,
+                "evidence": self.goal.evidence,
+                "left": self.goal.left,
+            }
+        title = self.session_title or (" ".join(str(self.tasks[0]).split())[:80] if self.tasks else "")
+        data = {
+            "id": self.session_id,
+            "created": self._created_at,
+            "updated": now_iso,
+            "updated_ts": time.time(),
+            "cwd": str(Path.cwd()),
+            "model": getattr(self.model, "spec", None) or getattr(self.model, "name", None) or "",
+            "effort": getattr(self.model, "effort", None),
+            "title": title,
+            "custom_title": self.session_title,
+            "tasks": list(self.tasks),
+            "messages": sessions.serialize_messages(self.messages),
+            "transcript": list(self.transcript),
+            "used": self.used,
+            "compactions": self.compactions,
+            "total": dict(self.total),
+            "goal": goal_data,
+            "pins": list(self.pins),
+            "namespace": namespace,
+            "namespace_mac": namespace_mac,
+            "sandboxed": self.policy is not None,
+        }
+        if background:
+            self._enqueue_save(self.session.home, self.session_id, data)
+            return self.session_id
+        self.flush_saves()
+        try:
+            sessions.save(self.session.home, self.session_id, data)
+        except OSError:
+            return None
+        return self.session_id
+
+    def resume(self, target="last"):
+        """Restore a saved session (conversation, goal, transcript, and Python namespace). Returns summary dict or None."""
+        from . import sessions
+
+        self.flush_saves()
+        data = target if isinstance(target, dict) else sessions.resolve(self.session.home, target, exclude=self.session_id)
+        if not data:
+            return None
+        if self.messages and self.session_id != data.get("id"):
+            self.save_session()
+        old = self.session
+        new = open_session(old.home, old.host, self.timeout, self.policy, self.python)
+        lost = []
+        blob = data.get("namespace")
+        try:
+            if blob:
+                if self.policy is None and (data.get("sandboxed", True) or not sessions.verify_namespace(blob, data.get("namespace_mac"))):
+                    lost = ["(unverified namespace snapshot skipped for host safety)"]
+                else:
+                    try:
+                        lost = new.restore(blob)
+                    except Exception:
+                        lost = ["(namespace snapshot)"]
+            transcript = data.get("transcript") or []
+            if transcript:
+                new.archive(list(transcript))
+        except BaseException:
+            new.close()
+            raise
+        new.on_make = old.on_make
+        old.close()
+        self.session = new
+        self.session_id = data["id"]
+        self.session_title = data.get("custom_title") or None
+        self._created_at = data.get("created") or time.strftime("%Y-%m-%dT%H:%M:%S")
+        self._cached_ns = (data.get("namespace"), data.get("namespace_mac"))
+        self._cached_ns_sid = self.session_id
+        self._ns_dirty = False
+        self._merged_user_turns.clear()
+        raw_msgs = list(data.get("messages") or [])
+        saved_model = str(data.get("model") or "")
+        cur_model = str(getattr(self.model, "name", "") or "")
+        if saved_model and cur_model and saved_model != cur_model:
+            cleaned_msgs = []
+            for m in raw_msgs:
+                c = m.get("content")
+                if isinstance(c, list) and any(
+                    isinstance(b, dict) and b.get("type") in ("thinking", "redacted_thinking") for b in c
+                ):
+                    cleaned_msgs.append({**m, "content": text_of(c)})
+                else:
+                    cleaned_msgs.append(m)
+            self.messages = cleaned_msgs
+        else:
+            self.messages = raw_msgs
+        self.tasks = list(data.get("tasks") or [])
+        self.pins = [str(p) for p in (data.get("pins") or []) if str(p).strip()]
+        self.checkpoints = []
+        self.last_failure = None
+        self.system = self._build_system()
+        self.task = self.tasks[-1] if self.tasks else ""
+        self.pending_learn = None
+        self.last_answer = ""
+        for m in reversed(self.messages):
+            if m.get("role") == "assistant":
+                t = text_of(m.get("content", ""))
+                if t and not BLOCK.search(t):
+                    self.last_answer = t
+                    break
+        self.last_said = ""
+        for m in reversed(self.messages):
+            if m.get("role") == "user":
+                self.last_said = text_of(m.get("content", ""))
+                break
+        self.outputs = [
+            (m, m["content"])
+            for m in self.messages
+            if m.get("role") == "user" and isinstance(m.get("content"), str) and m["content"].startswith("Output:\n")
+        ]
+        self.used = int(data.get("used") or len(self.system) // 4)
+        self.compactions = int(data.get("compactions") or 0)
+        self.total = dict(data.get("total") or {"tasks": 0})
+        self.total.setdefault("tasks", 0)
+        g = data.get("goal")
+        if isinstance(g, dict) and "text" in g:
+            allowed = {"text", "rounds", "met", "evidence", "left"}
+            self.goal = Goal(**{k: v for k, v in g.items() if k in allowed})
+        else:
+            self.goal = None
+        if hasattr(self.model, "new_session"):
+            try:
+                self.model.new_session(self.session_id)
+            except TypeError:
+                self.model.new_session()
+        return {
+            "id": self.session_id,
+            "title": data.get("title") or (self.tasks[0] if self.tasks else self.session_id),
+            "tasks": len(self.tasks),
+            "messages": len(self.messages),
+            "used": self.used,
+            "model": data.get("model") or "",
+            "lost": lost,
+            "preview": sessions.preview_messages(self.messages),
+        }
+
+    def rename_session(self, title):
+        """Assign a custom title to the current session and persist it when saved."""
+        clean = " ".join(str(title or "").split())[:80]
+        if not clean:
+            return None
+        self.session_title = clean
+        if self.messages or self.tasks:
+            self.save_session(include_namespace=False)
+        return clean
+
+    def fork(self, title=None):
+        """Branch the current conversation + live Python namespace into a new saved session."""
+        from . import sessions
+
+        has_vars = (self.session.inventory() or "(empty)") != "(empty)"
+        if not self.messages and not self.tasks and not has_vars:
+            return None
+        parent_id = self.save_session(include_namespace=True, force=has_vars) or self.session_id
+        parent_title = self.session_title or (
+            " ".join(str(self.tasks[0]).split())[:64] if self.tasks else (parent_id or "session")
+        )
+        new_title = " ".join(str(title or "").split())[:80] or f"{parent_title} (fork)"[:80]
+        self.session_id = sessions.new_id()
+        self.session_title = new_title
+        self._created_at = time.strftime("%Y-%m-%dT%H:%M:%S")
+        if hasattr(self.model, "new_session"):
+            try:
+                self.model.new_session(self.session_id)
+            except TypeError:
+                self.model.new_session()
+        self.save_session(include_namespace=True, force=True)
+        return {"parent": parent_id, "id": self.session_id, "title": new_title}
+
+    def pursue(self, goal=None, rounds=10):
+        """Work toward a goal in rounds until a check shows it is met, or `rounds` more rounds have run.
+
+        Each round is a task. After it the model checks the goal by running code and replies GOAL MET or NOT MET;
+        what is left becomes the next round's task. With no goal, the current one carries on. Returns the Goal."""
+        if goal is not None:
+            self.goal = Goal(goal)
+        g = self.goal
+        if g is None:
+            raise ValueError("no goal to pursue")
+        for _ in range(rounds if not g.met else 0):
+            g.rounds += 1
+            self.emit("goal", {"round": g.rounds, "status": "working"})
+            task = (
+                GOAL_START.format(goal=g.text)
+                if g.rounds == 1
+                else GOAL_NEXT.format(goal=g.text, left=g.left or "(nothing recorded)")
+            )
+            g.results.append(self.run(task))
+            self.emit("goal", {"round": g.rounds, "status": "checking"})
+            check = self.run(GOAL_CHECK.format(goal=g.text), learn=False)
+            met, rest = verdict(self._text(check.answer))
+            if met is None and check.completed:  # a check with no verdict gets one short follow-up, not a round
+                check = self.run(GOAL_VERDICT, learn=False)
+                met, rest = verdict(self._text(check.answer))
+            if met and check.completed:
+                g.met, g.evidence = True, rest or "the check says the goal is met"
+                self.emit("goal", {"round": g.rounds, "status": "met", "detail": g.evidence})
+                break
+            g.left = rest or "the check gave no answer"
+            self.emit("goal", {"round": g.rounds, "status": "not met", "detail": g.left})
+        return g
+
+    @staticmethod
+    def _text(answer):
+        return answer if isinstance(answer, str) or answer is None else json.dumps(answer, default=repr)
+
+    def run(self, task, learn=None):
+        usage = {}
+        learn = self.learn if learn is None else learn
+        made_before = len(self.session.new)
+        self.blocks = []  # the code this task ran, to tell what kind of work it was
+        self._compact_past(SOFT, usage, in_progress=False)  # the cheapest moment: nothing is in flight
+        self.task = task
+        self.tasks.append(task)
+        self._say(task)
+        try:
+            result = self._loop(usage, self.max_turns, final=True)
+        except BaseException:
+            used, retired = self._end_task(usage)  # an interrupted or failed task still counts its tools and tokens
+            try:
+                self._log(Result(None, False, 0, 0, task=task, used=used, retired=retired, usage=usage))
+            except Exception:
+                pass
+            self.save_session(include_namespace=False)
+            raise
+        substantial = result.actions >= 2 or result.lines > LEARN_LINES
+        earlier = None
+        if learn and result.completed and substantial and len(self.session.new) == made_before:
+            earlier = self._recurs(task)  # a tool is made the second time a kind of work comes up, not the first
+        if earlier:
+            if self.defer_learn:
+                self.pending_learn = earlier
+                self.emit("learn_hint", earlier)
+            else:
+                self.pending_learn = None
+                self.emit("learn", None)
+                self._say(REFLECT.format(earlier=earlier))
+                try:
+                    self._loop(usage, 3, final=False)
+                except (Exception, KeyboardInterrupt) as e:  # the answer is in; don't lose it over the follow-up
+                    self.emit("note", f"(the follow-up about tools stopped: {type(e).__name__})")
+        if result.completed and result.answer:
+            self.last_answer = str(result.answer)
+        result.task, result.usage = task, usage
+        result.made = list(dict.fromkeys(self.session.new[made_before:]))
+        result.used, result.retired = self._end_task(usage)
+        self._log(result)
+        # Skip expensive worker pickle snapshot on prose-only turns (actions == 0 and namespace not dirty).
+        need_ns = bool(result.actions > 0 or self._ns_dirty or result.made)
+        self.save_session(include_namespace=need_ns, background=self.async_save)
+        return result
+
+    def learn_now(self):
+        """Run tool-extraction reflection explicitly on demand (/learn), without ever hijacking normal turns."""
+        if not self.messages:
+            return []
+        made_before = len(self.session.new)
+        earlier = self.pending_learn or self.task or (self.tasks[-1] if self.tasks else "recent work")
+        usage = {}
+        self.emit("learn", None)
+        self._say(REFLECT.format(earlier=earlier))
+        try:
+            self._loop(usage, 3, final=False)
+        except (Exception, KeyboardInterrupt) as e:
+            self.emit("note", f"(the follow-up about tools stopped: {type(e).__name__})")
+        self.pending_learn = None
+        for k, v in usage.items():
+            self.total[k] = self.total.get(k, 0) + v
+        made = list(dict.fromkeys(self.session.new[made_before:]))
+        self.save_session()
+        return made
+
+    def undo(self):
+        """Rewind the last user prompt and its follow-up turns/outputs, keeping earlier cache prefix intact."""
+        if not self.messages:
+            return None
+        internal_prefixes = (
+            "Output:\n",
+            "Is the task finished",
+            "Nothing ran because",
+            "Before the next task:",
+            "That tool call didn't run:",
+            "Your ```python block has no closing fence",
+            "[waza: ",
+            "[The conversation was compacted",
+        )
+        idx = None
+        for i in range(len(self.messages) - 1, -1, -1):
+            m = self.messages[i]
+            if m.get("role") != "user":
+                continue
+            txt = text_of(m.get("content", ""))
+            if not txt.startswith(internal_prefixes):
+                idx = i
+                break
+        merged_hit = None
+        while self._merged_user_turns:
+            cand_msg, cand_off, cand_txt = self._merged_user_turns[-1]
+            m_pos = next((i for i, m in enumerate(self.messages) if m is cand_msg), None)
+            if m_pos is None:
+                self._merged_user_turns.pop()
+                continue
+            if idx is None or m_pos >= idx:
+                merged_hit = (m_pos, cand_msg, cand_off, cand_txt)
+                self._merged_user_turns.pop()
+            break
+        if merged_hit is not None:
+            m_pos, cand_msg, cand_off, cand_txt = merged_hit
+            removed_tail = len(self.messages) - (m_pos + 1)
+            if isinstance(cand_msg.get("content"), str):
+                cand_msg["content"] = cand_msg["content"][:cand_off]
+            self.messages = self.messages[: m_pos + 1]
+            prompt_text = cand_txt.strip()
+            removed_count = removed_tail + 1
+        elif idx is not None:
+            removed = self.messages[idx:]
+            prompt_text = text_of(removed[0].get("content", "")).strip()
+            self.messages = self.messages[:idx]
+            removed_count = len(removed)
+        else:
+            return None
+        live_ids = {id(m) for m in self.messages}
+        self.outputs = [(m, full) for m, full in self.outputs if id(m) in live_ids]
+        self._merged_user_turns = [(m, off, txt) for m, off, txt in self._merged_user_turns if id(m) in live_ids]
+        if self.tasks and self.tasks[-1].strip() == prompt_text:
+            self.tasks.pop()
+        self.task = self.tasks[-1] if self.tasks else ""
+        self.last_said = ""
+        for m in reversed(self.messages):
+            if m.get("role") == "user":
+                self.last_said = text_of(m.get("content", ""))
+                break
+        self.pending_learn = None
+        self._ensure_system()
+        self.used = (len(self.system) + sum(len(text_of(m.get("content", ""))) for m in self.messages)) // 4
+        self.last_answer = ""
+        for m in reversed(self.messages):
+            if m.get("role") == "assistant":
+                t = text_of(m.get("content", ""))
+                if not extract(t):
+                    self.last_answer = t.strip()
+                    break
+        if self.messages or self.tasks:
+            self.save_session(include_namespace=False)
+        elif self.session_id:
+            from . import sessions
+
+            self.flush_saves()
+            sessions.delete(self.session.home, self.session_id)
+            self.session_id = None
+        return {"prompt": prompt_text, "removed": removed_count}
+
+    def context_breakdown(self):
+        """Detailed token & cache breakdown for /context."""
+        self._ensure_system()
+        sys_tok = len(self.system) // 4
+        skills_tok = sum(len(sk.body()) for sk in self.active_skills.values()) // 4
+        user_tok = asst_tok = code_tok = out_tok = 0
+        user_n = asst_n = out_n = 0
+        for m in self.messages:
+            txt = text_of(m.get("content", ""))
+            tok = max(1, len(txt) // 4) if txt else 0
+            if m.get("role") == "user":
+                if txt.startswith("Output:\n"):
+                    out_tok += tok
+                    out_n += 1
+                else:
+                    user_tok += tok
+                    user_n += 1
+            elif m.get("role") == "assistant":
+                asst_n += 1
+                blocks = BLOCK.findall(txt)
+                c_chars = sum(len(b) for b in blocks)
+                c_tok = c_chars // 4
+                code_tok += c_tok
+                asst_tok += max(0, tok - c_tok)
+        arch_tok = sum(len(text_of(m.get("content", ""))) for m in self.transcript) // 4
+        tok_in = self.total.get("in", 0)
+        tok_cached = self.total.get("cached", 0)
+        cache_pct = min(100, round(100 * tok_cached / tok_in)) if tok_in and tok_cached else 0
+        return {
+            "budget": self.budget,
+            "used": self.used,
+            "system": sys_tok,
+            "skills": skills_tok,
+            "user": user_tok,
+            "user_turns": user_n,
+            "assistant": asst_tok,
+            "assistant_turns": asst_n,
+            "code": code_tok,
+            "outputs": out_tok,
+            "output_turns": out_n,
+            "archived": arch_tok,
+            "archived_count": len(self.transcript),
+            "compactions": self.compactions,
+            "in": tok_in,
+            "cached": tok_cached,
+            "out": self.total.get("out", 0),
+            "cache_pct": cache_pct,
+        }
+
+    def _recurs(self, task):
+        """The earlier task whose work looked like this one's, or None. Calls of waza's own and made tools don't
+        count: a task done with a made tool needs no new one."""
+        found = marks(self.blocks, skip={*self.session.host, *self.session.made})
+        if len(found) < LEARN_MARKS:
+            return None
+        try:
+            return Toolbox(self.session.home / "tools").recurs(found, task)
+        except OSError:
+            return None
+
+    def _end_task(self, usage):
+        try:
+            used, retired = self.session.end_task()
+        except Exception:
+            used, retired = [], []
+        self.total["tasks"] += 1
+        for k, v in usage.items():
+            self.total[k] = self.total.get(k, 0) + v
+        return list(used), list(retired)
+
+    def _loop(self, usage, max_turns, final):
+        """Turns until the model answers. Events: wait, action, run, output, answer (or note when not final)."""
+        actions = lines = empty = nudged = 0
+        task_ttft: float | None = None
+        task_gen_s = 0.0
+        task_out_tok = 0
+        task_exec_s = 0.0
+        task_early_cuts = 0
+        task_spec_saved = 0.0
+        allow_spec = bool(
+            final
+            and self.confirm is None
+            and getattr(self.session, "thread_safe_run", False)
+            and os.environ.get("WAZA_SPECULATIVE_EXEC", "1").strip().lower() not in ("0", "false", "no", "off")
+        )
+
+        def _make_result(answer, completed, turns):
+            tok_s = (task_out_tok / task_gen_s) if (task_out_tok >= 4 and task_gen_s >= 0.05) else None
+            return Result(
+                answer,
+                completed,
+                turns,
+                actions,
+                lines,
+                ttft=task_ttft,
+                tok_s=tok_s,
+                exec_s=task_exec_s,
+                early_cuts=task_early_cuts,
+                spec_saved_s=task_spec_saved,
+            )
+
+        # pending: a reply without code, held while asking whether the task is done. In a headless run that check
+        # also covers a first reply that only says what the model is about to do.
+        acted, pending = self.check_done, None
+        for turn in range(1, max_turns + 1):
+            if final:  # the follow-up about tools is short; it never compacts
+                self._compact_past(HARD, usage, in_progress=True)
+            self.emit("wait", None)
+            spec: dict[str, Any] = {"code": None, "ev": None, "box": [], "started": 0.0}
+
+            def _on_code_ready(src, _spec=spec):
+                cleaned = (src or "").strip()
+                if not cleaned or _spec["ev"] is not None:
+                    return
+                ev = threading.Event()
+                _spec["code"] = cleaned
+                _spec["ev"] = ev
+                _spec["started"] = time.monotonic()
+
+                def _run_spec():
+                    try:
+                        _spec["box"].append(("ok", self.session.run(cleaned), time.monotonic()))
+                    except BaseException as exc:
+                        _spec["box"].append(("err", exc, time.monotonic()))
+                    finally:
+                        ev.set()
+
+                threading.Thread(target=_run_spec, name="waza-spec-exec", daemon=True).start()
+
+            def _drain_spec(_spec=spec, interrupt=False):
+                ev = _spec["ev"]
+                if ev is None:
+                    return
+                if interrupt:
+                    # Signal the worker without reading its reply pipe (waza-spec-exec owns the read side).
+                    sig = getattr(self.session, "_signal_interrupt", None)
+                    if callable(sig):
+                        try:
+                            sig()
+                        except Exception:
+                            pass
+                    deadline = time.monotonic() + 5.0
+                    while not ev.is_set():
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        try:
+                            if ev.wait(min(0.05, rem)):
+                                break
+                        except KeyboardInterrupt:
+                            break
+                    if not ev.is_set():
+                        kill = getattr(self.session, "_kill", None)
+                        if callable(kill):
+                            try:
+                                kill()
+                            except Exception:
+                                pass
+                        ev.wait(2.0)
+                        if getattr(self.session, "proc", None) is None:
+                            restart = getattr(self.session, "_restart", None)
+                            if callable(restart):
+                                try:
+                                    restart("interrupted")
+                                except Exception:
+                                    pass
+                    return
+                while not ev.wait(0.05):
+                    pass
+
+            try:
+                reply = self._ask(usage, stream=final, on_code_ready=_on_code_ready if allow_spec else None)
+            except BaseException:
+                _drain_spec(interrupt=True)
+                raise
+            t_after_ask = time.monotonic()
+            if reply.ttft is not None:
+                if task_ttft is None:
+                    task_ttft = reply.ttft
+                self.perf["ttft_sum"] += reply.ttft
+                self.perf["ttft_count"] += 1
+            if reply.gen_s is not None and reply.gen_s > 0:
+                out_t = (reply.last or reply.usage).get("out", 0)
+                task_gen_s += reply.gen_s
+                task_out_tok += out_t
+                self.perf["gen_s"] += reply.gen_s
+                self.perf["out_tok"] += out_t
+            self.perf["calls"] += 1
+            if getattr(reply, "early_cut", False):
+                task_early_cuts += 1
+                self.perf["early_cuts"] += 1
+            if not reply.text.strip():  # an empty reply is not an answer, and isn't kept: providers reject empty turns
+                _drain_spec()
+                empty += 1
+                if empty > 2:
+                    return _make_result(None, False, turn)
+                self._say("Your reply was empty. Reply with a ```python block to act, or with your answer.")
+                continue
+            first = BLOCK.search(reply.text)
+            code = first.group(1).strip() if first else ""
+            translated = None
+            is_foreign = False
+            if not code:
+                is_foreign = foreign_call(reply.text)
+                if is_foreign:  # a native tool call: run it as the Python call it names
+                    names = {*self.session.host, *self.session.made}
+                    code = translated = translate_call(FENCED.sub("", reply.text), names) or ""
+            dropped = bool(first and BLOCK.search(reply.text, first.end()))
+            text = reply.text[: first.end()] if dropped else reply.text  # what ran, and what the model sees it said
+            content = text
+            if reply.content is not None and not isinstance(reply.content, str):  # provider blocks, such as thinking
+                content = reply.content
+                if dropped:  # keep the other blocks as they came; the text becomes what ran
+                    kind = lambda b: b.get("type") if isinstance(b, dict) else getattr(b, "type", None)  # noqa: E731
+                    content = [b for b in content if kind(b) != "text"] + [{"type": "text", "text": text}]
+            self.messages.append({"role": "assistant", "content": content})
+            if not code and ((first is None and OPEN.search(reply.text)) or is_foreign):
+                _drain_spec()
+                empty += 1  # cut off before the closing fence, or a tool call in a format that runs nothing here
+                if empty > 2:
+                    return _make_result(None, False, turn)
+                cut = "Your ```python block has no closing fence; the reply was probably cut off. Send it again, shorter."
+                self._say(cut if (first is None and OPEN.search(reply.text)) else FOREIGN)
+                continue
+            empty = 0
+            if not code:
+                _drain_spec()
+                answer = reply.text.strip()
+                if pending is not None and len(answer) <= 60 and DONE.search(answer):
+                    answer = pending  # the model confirmed the reply it gave before the check
+                elif final and self.check_done and acted:
+                    acted, pending = False, answer
+                    self._say(CHECK_DONE)
+                    continue
+                elif final and not self.check_done and nudged < 2 and turn < max_turns and is_preamble(answer):
+                    nudged += 1
+                    self.emit("note", answer)
+                    self._say(PREAMBLE)
+                    continue
+                self.emit("answer" if final else "note", answer)
+                return _make_result(answer, True, turn)
+            self.emit("action", f"```python\n{code}\n```" if translated else text)
+            if self.confirm and not self.confirm(code):
+                _drain_spec()
+                out, done, value = "The user declined to run this block.", False, None
+            else:
+                actions += 1
+                acted = True
+                self._ns_dirty = True
+                lines += sum(1 for line in code.splitlines() if line.strip())
+                self.blocks.append(code)
+                self.emit("run", None)
+                if spec["ev"] is not None and spec["code"] == code and not translated:
+                    try:
+                        while not spec["ev"].wait(0.05):
+                            pass
+                    except KeyboardInterrupt:
+                        _drain_spec(interrupt=True)
+                        raise
+                    kind_s, payload_s, t_done = spec["box"][0]
+                    if kind_s == "err":
+                        raise payload_s
+                    out, done, value = payload_s
+                    exec_dt = max(0.0, t_done - spec["started"])
+                    overlap = max(0.0, min(t_after_ask, t_done) - spec["started"])
+                    task_exec_s += exec_dt
+                    task_spec_saved += overlap
+                    self.perf["exec_s"] += exec_dt
+                    self.perf["exec_count"] += 1
+                    self.perf["spec_runs"] += 1
+                    self.perf["spec_saved_s"] += overlap
+                else:
+                    _drain_spec()
+                    t_ex0 = time.monotonic()
+                    out, done, value = self.session.run(code)
+                    exec_dt = time.monotonic() - t_ex0
+                    task_exec_s += exec_dt
+                    self.perf["exec_s"] += exec_dt
+                    self.perf["exec_count"] += 1
+            self.emit("output", out)
+            if done:
+                self.emit("answer" if final else "note", value)
+                return _make_result(value, True, turn)
+            said = f"Output:\n{out}" + (f"\n\n{DROPPED}" if dropped else "")
+            if translated:
+                said += f"\n\n(Your tool call ran as the Python call {translated}. Write it in a ```python block next time.)"
+            self.outputs.append((self._say(said), said))
+        if pending is not None:  # out of turns while confirming: the held reply is still the answer
+            self.emit("answer" if final else "note", pending)
+            return _make_result(pending, True, max_turns)
+        return _make_result(None, False, max_turns)
+
+    def _ask(self, usage, stream=False, on_code_ready=None):
+        """One model call. A request too long for the window is compacted and sent again, once."""
+        self._ensure_system()
+        use_stream = bool(stream and getattr(self.model, "supports_stream", False))
+        tracker = _StreamFilter(self.emit) if use_stream else None
+        accepts_thinking = False
+        accepts_code_ready = False
+        if tracker is not None:
+            mid = id(self.model)
+            hit = getattr(self, "_sig_cache", None)
+            if hit is not None and hit[0] == mid:
+                accepts_thinking, accepts_code_ready = hit[1], hit[2]
+            else:
+                import inspect
+
+                try:
+                    params = inspect.signature(self.model).parameters
+                    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                    accepts_thinking = "on_thinking" in params or has_var_kw
+                    accepts_code_ready = "on_code_ready" in params or has_var_kw
+                except (TypeError, ValueError):
+                    accepts_thinking = False
+                    accepts_code_ready = False
+                self._sig_cache = (mid, accepts_thinking, accepts_code_ready)
+
+        def _invoke():
+            if tracker is not None:
+                kw: dict[str, Any] = {"on_delta": tracker}
+                if accepts_thinking:
+                    kw["on_thinking"] = tracker.thinking
+                if accepts_code_ready and on_code_ready is not None:
+                    kw["on_code_ready"] = on_code_ready
+                return self.model(self.system, self.messages, **kw)
+            return self.model(self.system, self.messages)
+
+        ok = False
+        try:
+            try:
+                reply = _invoke()
+            except Exception as e:
+                if not (self.auto_compact and too_long(e) and len(self.messages) > 1):
+                    raise
+                if tracker is not None:
+                    tracker.reset()
+                self.compact(usage=usage, in_progress=True, auto=True, shrink=True)
+                self.emit("wait", None)
+                reply = _invoke()
+            ok = True
+        finally:
+            if tracker is not None:
+                if ok:
+                    tracker.finish()
+                else:
+                    tracker.reset()
+        for k, v in reply.usage.items():
+            usage[k] = usage.get(k, 0) + v
+        if reply.usage:
+            self.emit("usage", dict(reply.usage))
+        last = reply.last or reply.usage  # the final request's size, when a reply took more than one request
+        if "in" in last:
+            self.used = last["in"] + last.get("out", 0)
+        else:  # no usage reported: estimate at four characters a token
+            self.used += len(reply.text) // 4
+        return reply
+
+    # --- compaction ---
+
+    def _compact_past(self, share, usage, in_progress):
+        if self.auto_compact and self.messages and self.used > share * self.budget:
+            self.compact(usage=usage, in_progress=in_progress, auto=True)
+
+    def compact(self, focus="", usage=None, in_progress=False, auto=False, shrink=False):
+        """Free context. Returns {"before", "after", "how"}, or None when there is no conversation yet.
+
+        Automatic compaction first tries trimming old outputs into transcript, which takes no model call.
+        Otherwise the model writes a note to carry on from, and the note, the task in progress and a list
+        of the namespace replace the conversation. shrink trims before writing the note, for a request
+        that no longer fits at all.
+        """
+        if not self.messages:
+            return None
+        self._ensure_system()
+        own = usage is None
+        usage = {} if own else usage
+        before, how = self.used, None
+        if auto:
+            saved = self._trim(apply=False)
+            if saved and (shrink or before - saved <= TARGET * self.budget):
+                self._trim(apply=True)
+                self.used = max(len(self.system) // 4, self.used - saved)
+                how = "trimmed"
+        if how is None or shrink:
+            self.emit("compacting", None)
+            note = self._note(focus, usage)
+            text = self._handoff(note, in_progress)
+            self._archive()
+            self.system = self._build_system()
+            self.messages, self.outputs = [{"role": "user", "content": text}], []
+            self._merged_user_turns.clear()
+            self.used = (len(self.system) + len(text)) // 4
+            how = "summary" if note else "list"
+        self.compactions += 1
+        if own:  # a task counts its own compactions; one asked for between tasks is logged by itself
+            for k, v in usage.items():
+                self.total[k] = self.total.get(k, 0) + v
+            self._write({"compact": how, **usage})
+        info = {"before": before, "after": self.used, "how": how}
+        self.emit("compact", info)
+        self.save_session()
+        return info
+
+    def _trim(self, apply):
+        """Replace old outputs with a pointer into transcript. Returns the tokens that saves."""
+        live_ids = {id(x) for x in self.messages}
+        live = [(m, said) for m, said in self.outputs if id(m) in live_ids]
+        saved, moved = 0, []
+        base_idx = len(self.transcript)
+        for m, said in live[:-KEEP]:
+            if len(said) < 400:
+                continue
+            content = m["content"]
+            exact = content is said
+            if not exact and said not in content:
+                continue
+            stub = f"Output: {said.count(chr(10))} lines, moved to transcript[{base_idx + len(moved)}] to free context"
+            saved += (len(said) - len(stub)) // 4
+            if apply:
+                moved.append({"role": "user", "text": said})
+                m["content"] = stub if exact else content.replace(said, stub, 1)
+        if moved:
+            self.session.archive(moved)
+        return saved
+
+    def _note(self, focus, usage):
+        """The model's note on the conversation so far, or None if it can't write one."""
+        prompt = SUMMARY + (f"\n\nGive the most room to: {focus}" if focus else "")
+        messages = list(self.messages)
+        if messages[-1]["role"] == "user":
+            messages[-1] = {"role": "user", "content": f"{messages[-1]['content']}\n\n{prompt}"}
+        else:
+            messages.append({"role": "user", "content": prompt})
+        try:
+            reply = self.model(self.system, messages)  # same prefix as the conversation, so it reads from the cache
+        except Exception:
+            return None
+        for k, v in reply.usage.items():
+            usage[k] = usage.get(k, 0) + v
+        if reply.usage:
+            self.emit("usage", dict(reply.usage))
+        return BLOCK.sub("", reply.text).strip() or None
+
+    def _handoff(self, note, in_progress):
+        """The message that stands in for the conversation after it is compacted."""
+        parts = ["[The conversation was compacted to free context.]"]
+        if self.goal and not self.goal.met:
+            parts.append(f"The goal you are working toward:\n{self.goal.text}")
+        parts.append(f"Your note on it:\n{note}" if note else "(There is no note: writing one failed.)")
+        earlier = self.tasks[:-1] if in_progress else self.tasks
+        if earlier:
+            parts.append("Tasks so far, oldest first:\n" + "\n".join("- " + " ".join(t.split())[:300] for t in earlier[-10:]))
+        parts.append("Your namespace, unchanged:\n" + self.session.inventory())
+        parts.append(
+            f"The {len(self.transcript) + len(self.messages)} earlier messages are in `transcript`, a list of {{'role', 'text'}} dicts. "
+            "Search it with Python when you need an exact detail."
+        )
+        if in_progress:
+            parts.append(f"The task in progress:\n{self.task}")
+            if self.last_said != self.task:
+                parts.append(f"The latest message:\n{clip(self.last_said, 4000)}")
+            parts.append("Carry on with the task.")
+        return "\n\n".join(parts)
+
+    def _archive(self):
+        if self.messages:
+            self.session.archive([{"role": m["role"], "text": text_of(m["content"])} for m in self.messages])
+
+    def _say(self, text):
+        """Add a user turn. Returns the message it went into."""
+        self.last_said = text
+        self.used += len(text) // 4
+        self._say_count += 1
+        last = self.messages[-1] if self.messages else None
+        if last and last["role"] == "user":  # e.g. after a turn cap or a compaction: never two user turns in a row
+            if isinstance(last.get("content"), str):
+                self._merged_user_turns.append((last, len(last["content"]), text))
+            last["content"] += f"\n\n{text}"
+            return last
+        self.messages.append({"role": "user", "content": text})
+        return self.messages[-1]
+
+    def _log(self, r):
+        entry = {
+            "task": r.task[:500],
+            "completed": r.completed,
+            "turns": r.turns,
+            "actions": r.actions,
+            "used": r.used,
+            "made": r.made,
+            "retired": r.retired,
+            **r.usage,
+        }
+        self._write(entry)
+
+    def _write(self, entry):
+        entry = {"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "model": getattr(self.model, "name", "?"), **entry}
+        try:
+            self.session.home.mkdir(parents=True, exist_ok=True)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(self.session.home / "log.jsonl"), flags, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, default=str) + "\n")
+        except OSError:
+            pass

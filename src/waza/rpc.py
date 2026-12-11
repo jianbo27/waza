@@ -1,0 +1,1126 @@
+"""Stdlib-only loopback WebSocket JSON-RPC bridge for external TUI frontends (such as longbridge/nsh).
+
+Zero external dependencies: implements RFC 6455 framing over 127.0.0.1 with an ephemeral port and a random
+per-session bearer token passed in the query string (`ws://127.0.0.1:<port>/?token=<tok>`).
+"""
+
+import base64
+from datetime import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import queue
+import secrets
+import signal
+import socket
+import struct
+import threading
+import time
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+from . import __version__, models, themes
+from .agent import BLOCK, extract
+from .cli import (
+    COMMANDS,
+    PERMISSIONS,
+    _scan_workspace_files,
+    code_preview,
+    compacted,
+    effort_of,
+    goal_line,
+    k,
+    looks_like_sandbox_net_block,
+    masked,
+    model_label,
+    sandbox_label,
+    tilde,
+)
+
+_WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def _recv_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("socket closed")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _ws_handshake(conn, expected_token):
+    """Perform an RFC 6455 server handshake and validate the per-session loopback token."""
+    raw = bytearray()
+    while not raw.endswith(b"\r\n\r\n"):
+        chunk = conn.recv(1)
+        if not chunk:
+            return False
+        raw.extend(chunk)
+        if len(raw) > 16384:
+            return False
+    head = raw.split(b"\r\n\r\n", 1)[0].decode("latin1")
+    lines = head.split("\r\n")
+    if not lines:
+        return False
+    parts = lines[0].split(" ")
+    if len(parts) < 2 or parts[0] != "GET":
+        return False
+    qs = parse_qs(urlsplit(parts[1]).query)
+    tok = (qs.get("token") or [""])[0]
+    if not secrets.compare_digest(tok, expected_token):
+        conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+        return False
+    headers = {}
+    for ln in lines[1:]:
+        if ":" in ln:
+            hk, _, hv = ln.partition(":")
+            headers[hk.strip().lower()] = hv.strip()
+    key = headers.get("sec-websocket-key")
+    if not key:
+        conn.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+        return False
+    accept = base64.b64encode(hashlib.sha1((key + _WS_MAGIC).encode("ascii")).digest()).decode("ascii")
+    conn.sendall(
+        (
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        ).encode("ascii")
+    )
+    return True
+
+
+def _ws_send(sock, text, opcode=0x1):
+    payload = text.encode("utf-8") if isinstance(text, str) else text
+    n = len(payload)
+    b0 = 0x80 | (opcode & 0x0F)
+    if n < 126:
+        header = struct.pack("!BB", b0, n)
+    elif n < 65536:
+        header = struct.pack("!BBH", b0, 126, n)
+    else:
+        header = struct.pack("!BBQ", b0, 127, n)
+    sock.sendall(header + payload)
+
+
+def _ws_recv(sock, send_lock=None):
+    """Read one WebSocket text message (handling ping/pong/close and fragmented frames). Returns None on close."""
+    fragments: bytearray | None = None
+    while True:
+        b1, b2 = _recv_exact(sock, 2)
+        fin = bool(b1 & 0x80)
+        opcode = b1 & 0x0F
+        masked_flag = bool(b2 & 0x80)
+        length = b2 & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", _recv_exact(sock, 2))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", _recv_exact(sock, 8))[0]
+        mask = _recv_exact(sock, 4) if masked_flag else b""
+        raw = _recv_exact(sock, length) if length else b""
+        if masked_flag and raw:
+            n = len(raw)
+            if n >= 8:
+                mask_rep = mask * (n // 4) + mask[: n & 3]
+                raw = (int.from_bytes(raw, "big") ^ int.from_bytes(mask_rep, "big")).to_bytes(n, "big")
+            else:
+                raw = bytes(raw[i] ^ mask[i & 3] for i in range(n))
+        if opcode == 0x8:  # close
+            try:
+                if send_lock is not None:
+                    with send_lock:
+                        _ws_send(sock, b"", opcode=0x8)
+                else:
+                    _ws_send(sock, b"", opcode=0x8)
+            except OSError:
+                pass
+            return None
+        if opcode == 0x9:  # ping -> pong
+            try:
+                if send_lock is not None:
+                    with send_lock:
+                        _ws_send(sock, raw, opcode=0xA)
+                else:
+                    _ws_send(sock, raw, opcode=0xA)
+            except OSError:
+                pass
+            continue
+        if opcode == 0xA:  # pong
+            continue
+        if fin and fragments is None:
+            return raw.decode("utf-8", errors="replace")
+        if fragments is None:
+            fragments = bytearray(raw)
+        else:
+            fragments.extend(raw)
+        if fin:
+            return fragments.decode("utf-8", errors="replace")
+
+
+class LoopbackWsServer:
+    """Single-client loopback WebSocket server for one waza TUI session."""
+
+    def __init__(self):
+        self.token = secrets.token_urlsafe(24)
+        self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._srv.bind(("127.0.0.1", 0))
+        self._srv.listen(4)
+        self.port = self._srv.getsockname()[1]
+        self.url = f"ws://127.0.0.1:{self.port}/?token={self.token}"
+        self._conn: socket.socket | None = None
+        self._send_lock = threading.Lock()
+        self._connected = threading.Event()
+        self._closed = threading.Event()
+        self._ready = threading.Event()
+        self._on_message: Any = None
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+
+    def start(self, on_message):
+        self._on_message = on_message
+        self._thread.start()
+
+    def wait_connected(self, timeout=10.0):
+        self._ready.wait(timeout)
+        return self._connected.is_set()
+
+    def send(self, obj):
+        if self._closed.is_set() or self._conn is None:
+            return False
+        raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str)
+        with self._send_lock:
+            conn = self._conn
+            if conn is None or self._closed.is_set():
+                return False
+            try:
+                _ws_send(conn, raw)
+                return True
+            except OSError:
+                return False
+
+    def _serve(self):
+        self._srv.settimeout(0.5)
+        try:
+            while not self._closed.is_set():
+                try:
+                    conn, _ = self._srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+                conn.settimeout(5.0)
+                try:
+                    ok = _ws_handshake(conn, self.token)
+                except OSError:
+                    ok = False
+                if not ok:
+                    conn.close()
+                    continue
+                conn.settimeout(None)
+                self._conn = conn
+                self._connected.set()
+                self._ready.set()
+                try:
+                    while not self._closed.is_set():
+                        text = _ws_recv(conn, self._send_lock)
+                        if text is None:
+                            break
+                        try:
+                            msg = json.loads(text)
+                        except ValueError:
+                            continue
+                        if isinstance(msg, dict) and self._on_message is not None:
+                            try:
+                                self._on_message(msg)
+                            except Exception:
+                                pass
+                except (EOFError, OSError):
+                    pass
+                finally:
+                    self._conn = None
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    self._closed.set()
+                    if self._on_message is not None:
+                        try:
+                            self._on_message({"type": "disconnected"})
+                        except Exception:
+                            pass
+                break
+        finally:
+            try:
+                self._srv.close()
+            except OSError:
+                pass
+
+    def close(self):
+        self._closed.set()
+        self._ready.set()
+        conn = self._conn
+        if conn is not None:
+            # Guard against stalled TCP buffers so close() can never deadlock before shutting down the socket.
+            if self._send_lock.acquire(timeout=0.3):
+                try:
+                    try:
+                        conn.settimeout(0.2)
+                        _ws_send(conn, b"", opcode=0x8)
+                    except OSError:
+                        pass
+                finally:
+                    self._send_lock.release()
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+        try:
+            self._srv.close()
+        except OSError:
+            pass
+
+
+def _load_history(path: Path | None, limit: int = 2000) -> list[str]:
+    """Read prompt_toolkit FileHistory entries (excluding /connect secrets) without importing prompt_toolkit."""
+    if path is None or not path.is_file():
+        return []
+    entries: list[str] = []
+    cur: list[str] = []
+    try:
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if raw.startswith("+"):
+                cur.append(raw[1:])
+            else:
+                if cur:
+                    item = "\n".join(cur).strip()
+                    if item and not item.lstrip().lower().startswith("/connect"):
+                        entries.append(item)
+                    cur = []
+        if cur:
+            item = "\n".join(cur).strip()
+            if item and not item.lstrip().lower().startswith("/connect"):
+                entries.append(item)
+    except OSError:
+        return []
+    out: list[str] = []
+    for item in entries:
+        if not out or out[-1] != item:
+            out.append(item)
+    return out[-limit:]
+
+
+def _append_history(path: Path | None, text: str) -> None:
+    if path is None:
+        return
+    clean = text.strip()
+    if not clean or clean.lstrip().lower().startswith("/connect"):
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
+        body = "".join(f"+{ln}\n" for ln in clean.splitlines())
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(path), flags, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(f"\n# {stamp}\n{body}")
+    except OSError:
+        pass
+
+
+class RpcUi:
+    """Ui adapter driving the longbridge/nsh TUI frontend over LoopbackWsServer."""
+
+    def __init__(self, server: LoopbackWsServer, permission="ask", home=None):
+        self.server = server
+        self.home = Path(home) if home is not None else None
+        self._history_path = (self.home / "history") if self.home is not None else None
+        self.agent: Any = None
+        self.permission = permission
+        self.interactive = True
+        self.fold = True
+        self.theme = themes.current()
+        self.code_blocks: list[str] = []
+        self._last_code = ""
+        self._predict_seq = 0
+        self._predict_lock = threading.Lock()
+        self._predict_timer: threading.Timer | None = None
+        self.predictor: Any = models.predict_next
+        self._stream_lock = threading.Lock()
+        self._stream_cv = threading.Condition(self._stream_lock)
+        self._stream_pending: list[str] = []
+        self._stream_deadline = 0.0
+        self._stream_worker: threading.Thread | None = None
+        self._stream_closed = False
+        self._stream_started = False
+        self._stream_visible = False
+        self._last_code_status_at = 0.0
+        self._inputs: queue.Queue[str | None] = queue.Queue()
+        self._pending_lock = threading.Lock()
+        self._pending: dict[str, tuple[threading.Event, list[Any]]] = {}
+        self._pending_confirm_id: str | None = None
+        self._perm_lock = threading.Lock()
+        self._status_lock = threading.Lock()
+        self._req_counter = 0
+        self._last_status: dict[str, Any] | None = None
+        self._last_files: list[str] | None = None
+        self._update_latest: str = ""
+        self._update_command: str = ""
+        self._update_notes: str = ""
+        self._disconnected = False
+        self._busy = False
+        self._net_hint_shown = False
+        self._main_tid = threading.main_thread().ident
+
+    @property
+    def always(self):
+        return self.permission in ("auto", "bypass")
+
+    @always.setter
+    def always(self, value):
+        if value:
+            if self.permission == "ask":
+                self.permission = "auto"
+        else:
+            self.permission = "ask"
+
+    def attach(self, agent):
+        self.agent = agent
+
+    def _status_payload(self):
+        a = self.agent
+        if a is None:
+            return {
+                "updateLatest": self._update_latest,
+                "updateCommand": self._update_command,
+                "updateNotes": self._update_notes,
+            }
+        t = a.total
+        tok_in, tok_c = t.get("in", 0), t.get("cached", 0)
+        cache_pct = min(100, int(round(100 * tok_c / tok_in))) if tok_in and tok_c else 0
+        pol = a.policy
+        if pol is not None:
+            if getattr(pol, "is_remote", False):
+                cname = "E2B" if pol.provider == "e2b" else "Daytona"
+                sid = getattr(a.session, "sandbox_id", "")
+                tmpl = f" · {pol.template}" if pol.template else ""
+                sb_desc = f"{cname} cloud sandbox{tmpl}" + (f" · {sid[:12]}" if sid else "")
+            else:
+                net = "network allowed" if pol.network else "no network"
+                dirs = ", ".join(tilde(p) for p in pol.write) or "temp only"
+                sb_desc = f"sandboxed · writes in {dirs} and temp · {net}"
+        else:
+            sb_desc = "not sandboxed (full host permissions)"
+        try:
+            skills_list = list(getattr(a, "active_skills", {}).keys())
+        except RuntimeError:
+            skills_list = []
+        return {
+            "version": __version__,
+            "model": model_label(a.model),
+            "effort": effort_of(a.model) or "",
+            "used": a.used,
+            "budget": a.budget,
+            "ctxPct": min(100, int(round(100 * a.used / a.budget))) if a.budget > 0 else 0,
+            "tools": len(a.session.made),
+            "toolsHome": tilde(a.session.home),
+            "in": k(tok_in),
+            "cached": k(tok_c) if tok_c else "",
+            "cachePct": cache_pct,
+            "out": k(t.get("out", 0)),
+            "sandbox": sandbox_label(a),
+            "sandboxDesc": sb_desc,
+            "sandboxed": pol is not None,
+            "permission": self.permission,
+            "fold": self.fold,
+            "theme": self.theme.name,
+            "themeLabel": self.theme.label,
+            "palette": self.theme.hex_palette(),
+            "skills": skills_list,
+            "cwd": tilde(Path.cwd()),
+            "updateLatest": self._update_latest,
+            "updateCommand": self._update_command,
+            "updateNotes": self._update_notes,
+        }
+
+    def _interrupt_main(self):
+        # Deliver SIGINT specifically to the main thread so blocking socket/SSL/select syscalls get EINTR immediately.
+        try:
+            if hasattr(signal, "pthread_kill") and self._main_tid is not None:
+                signal.pthread_kill(self._main_tid, signal.SIGINT)
+            else:
+                signal.raise_signal(signal.SIGINT)
+        except (OSError, ValueError):
+            pass
+
+    def notify_update(self, info, *, silent=False):
+        latest = str(info.get("latest") or "") if isinstance(info, dict) else ""
+        cmd = str(info.get("command_display") or "") if isinstance(info, dict) and latest else ""
+        notes = str(info.get("notes") or "") if isinstance(info, dict) and latest else ""
+        changed = (latest, cmd, notes) != (self._update_latest, self._update_command, self._update_notes)
+        if changed:
+            self._update_latest = latest
+            self._update_command = cmd
+            self._update_notes = notes
+            self.push_status()
+        if latest and not silent:
+            self.server.send({"type": "toast", "text": f"new release v{latest} ready", "tone": "warn", "ms": 4500})
+
+    def start_update_check(self):
+        from . import updater
+
+        updater.check_async(lambda info: self.notify_update(info, silent=bool(info.get("from_cache"))))
+
+    def push_status(self, force=False):
+        with self._status_lock:
+            payload = self._status_payload()
+            if not force and payload == self._last_status:
+                return
+            self._last_status = payload
+            self.server.send({"type": "status", **payload})
+
+    def handle_client_message(self, msg):
+        mtype = msg.get("type")
+        if mtype == "submit":
+            self._inputs.put(str(msg.get("text") or ""))
+        elif mtype in ("quit", "disconnected"):
+            with self._pending_lock:
+                already = self._disconnected
+                self._disconnected = True
+                pending_pairs = list(self._pending.values())
+            with self._stream_cv:
+                self._stream_closed = True
+                self._stream_deadline = 0.0
+                self._stream_pending.clear()
+                self._stream_cv.notify_all()
+            if not already:
+                self._inputs.put(None)
+            for ev, box in pending_pairs:
+                box.append(None)
+                ev.set()
+            if not already and self._busy:
+                self._interrupt_main()
+        elif mtype in ("confirm_res", "pick_res", "line_res"):
+            req_id = str(msg.get("reqId") or "")
+            with self._pending_lock:
+                pair = self._pending.pop(req_id, None)
+            if pair is not None:
+                ev, box = pair
+                box.append(msg)
+                ev.set()
+        elif mtype == "cycle_permission":
+            # Never mutate agent.session / swap workers on the WS thread; update permission and let main-thread sync_permission apply it.
+            with self._perm_lock:
+                prev = self.permission
+                idx = PERMISSIONS.index(prev) if prev in PERMISSIONS else 0
+                nxt = PERMISSIONS[(idx + 1) % len(PERMISSIONS)]
+                self.permission = nxt
+                if self.always:
+                    pair = None
+                    with self._pending_lock:
+                        cid = self._pending_confirm_id
+                        pair = self._pending.pop(cid, None) if cid else None
+                        if pair is not None:
+                            self._pending_confirm_id = None
+                            ev, box = pair
+                            box.append({"decision": "y", "cycled": True, "prev": prev})
+                            ev.set()
+                    if pair is not None:
+                        self.server.send({"type": "confirm_close"})
+                self.push_status()
+        elif mtype == "expand_latest_code":
+            if self.code_blocks:
+                self.show_code(len(self.code_blocks))
+            else:
+                self.server.send({"type": "toast", "text": "no python code blocks yet", "tone": "dim", "ms": 2200})
+        elif mtype == "copy_latest_answer":
+            text = ""
+            a = self.agent
+            if a is not None:
+                text = (getattr(a, "last_answer", "") or "").strip()
+                if not text:
+                    from .compact import text_of
+
+                    for m in reversed(getattr(a, "messages", ()) or ()):
+                        if m.get("role") == "assistant":
+                            cand = text_of(m.get("content", "")).strip()
+                            if cand and not extract(cand):
+                                text = cand
+                                break
+            if text:
+                prev_async = getattr(self, "_copy_async", False)
+                self._copy_async = True
+                try:
+                    self.copy(text)
+                finally:
+                    self._copy_async = prev_async
+                self.server.send({"type": "toast", "text": f"✓ copied answer ({len(text)} chars)", "tone": "success", "ms": 1800})
+            else:
+                self.server.send({"type": "toast", "text": "no answer to copy yet", "tone": "warn", "ms": 2000})
+        elif mtype == "copy_text":
+            text = str(msg.get("text") or "")
+            if text:
+                from .cli import _copy_to_clipboard
+
+                threading.Thread(target=_copy_to_clipboard, args=(text,), daemon=True).start()
+        elif mtype == "clear_queue":
+            cleared = 0
+            eof = False
+            while True:
+                try:
+                    item = self._inputs.get_nowait()
+                except queue.Empty:
+                    break
+                if item is None:
+                    eof = True
+                else:
+                    cleared += 1
+            if eof:
+                self._inputs.put(None)
+            if cleared:
+                noun = "prompt" if cleared == 1 else "prompts"
+                self.server.send({"type": "toast", "text": f"cleared {cleared} queued {noun}", "tone": "dim", "ms": 2000})
+        elif mtype == "enable_net_and_retry":
+            self._inputs.put("/sandbox net on")
+            self._inputs.put("/retry")
+        elif mtype == "interrupt":
+            if not self._busy:
+                return
+            self._interrupt_main()
+
+    def set_busy(self, flag: bool):
+        self._busy = bool(flag)
+        if self._busy:
+            self._net_hint_shown = False
+        else:
+            self._flush_stream(consumed=True)
+        self.server.send({"type": "busy", "busy": self._busy})
+
+    def copy(self, text: str) -> str | None:
+        """Copy text via BOTH the nsh host (OSC 52) and local OS clipboard (pbcopy/wl-copy/xclip)."""
+        from .cli import _copy_to_clipboard
+
+        sent = self.server.send({"type": "copy", "text": text})
+        if getattr(self, "_copy_async", False):
+            threading.Thread(target=_copy_to_clipboard, args=(text,), daemon=True).start()
+            return "nsh clipboard" if sent else "clipboard"
+        via = _copy_to_clipboard(text)
+        return via or ("nsh clipboard" if sent else None)
+
+    def _stream_flush_loop(self):
+        with self._stream_cv:
+            while not self._stream_closed:
+                while not self._stream_closed and (not self._stream_pending or self._stream_deadline == 0.0):
+                    self._stream_cv.wait()
+                if self._stream_closed:
+                    return
+                rem = self._stream_deadline - time.monotonic()
+                if rem > 0:
+                    self._stream_cv.wait(timeout=rem)
+                    continue
+                chunk = "".join(self._stream_pending)
+                self._stream_pending.clear()
+                self._stream_deadline = 0.0
+                self.server.send({"type": "stream", "text": chunk})
+
+    def _emit_stream_chunk(self, chunk: str):
+        if not chunk:
+            return
+        with self._stream_cv:
+            if not self._stream_started:
+                self._stream_started = True
+                self._stream_visible = True
+                self.server.send({"type": "stream", "text": chunk})
+            else:
+                self._stream_pending.append(chunk)
+                if self._stream_deadline == 0.0:
+                    self._stream_deadline = time.monotonic() + 0.033
+                    if self._stream_worker is None and not self._stream_closed:
+                        t = threading.Thread(target=self._stream_flush_loop, name="waza-stream-flush", daemon=True)
+                        self._stream_worker = t
+                        t.start()
+                    self._stream_cv.notify()
+
+    def _flush_stream(self, clear: bool = False, consumed: bool = False):
+        with self._stream_cv:
+            self._stream_deadline = 0.0
+            pending = "".join(self._stream_pending) if not clear else ""
+            self._stream_pending.clear()
+            was_visible = self._stream_visible
+            self._stream_started = False
+            if clear or consumed:
+                self._stream_visible = False
+            if pending:
+                self.server.send({"type": "stream", "text": pending})
+            if clear and was_visible:
+                self.server.send({"type": "stream_clear"})
+
+    def refresh_files(self):
+        """Asynchronously refresh workspace file list for @file completion (only sends if changed)."""
+
+        def _send_files():
+            try:
+                files = _scan_workspace_files(os.getcwd(), limit=2000, force=True)
+                if files != self._last_files:
+                    self._last_files = files
+                    self.server.send({"type": "files", "files": files})
+            except OSError:
+                pass
+
+        threading.Thread(target=_send_files, daemon=True).start()
+
+    def refresh_subs(self):
+        """Push updated dynamic subcommands (e.g. after /connect or /disconnect changes saved providers)."""
+        from . import keys, models
+
+        disconnect_subs = [[name, keys.info(name)["label"]] for name in keys.load()]
+        model_subs = [[lv, "reasoning effort"] for lv in models.LEVELS]
+        for spec in models.cached_listings():
+            model_subs.append([spec, ""])
+        self.server.send(
+            {
+                "type": "dynamic_subs",
+                "dynamicSubs": {
+                    "/disconnect": disconnect_subs,
+                    "/model": model_subs,
+                },
+            }
+        )
+
+    def _roundtrip(self, payload, close_type: str | None = None):
+        with self._pending_lock:
+            self._req_counter += 1
+            req_id = str(self._req_counter)
+            ev = threading.Event()
+            box: list[Any] = []
+            self._pending[req_id] = (ev, box)
+        payload["reqId"] = req_id
+        if not self.server.send(payload):
+            with self._pending_lock:
+                self._pending.pop(req_id, None)
+            return None
+        try:
+            ev.wait()
+        finally:
+            with self._pending_lock:
+                stale = self._pending.pop(req_id, None) is not None
+            if stale and close_type:
+                self.server.send({"type": close_type})
+        return box[0] if box else None
+
+    # --- Ui interface ---
+
+    def banner(self, agent):
+        from . import keys, skills, updater
+
+        self.agent = agent
+        upd = updater.cached_update()
+        if upd is not None:
+            self._update_latest = str(upd.get("latest") or "")
+            self._update_command = str(upd.get("command_display") or "")
+            self._update_notes = str(upd.get("notes") or "")
+        cmds = [{"cmd": c, "help": h} for c, h in COMMANDS.items()]
+        theme_subs = [[name, f"{th.label} ({th.mode}) · {th.note}"] for name, th in themes.THEMES.items()]
+        provider_subs = [[name, keys.info(name)["label"]] for name in [*keys.PROVIDERS, *keys.PRESETS, *keys.SANDBOX_SERVICES]]
+        disconnect_subs = [[name, keys.info(name)["label"]] for name in keys.load()]
+        # Send core init immediately (<0.1ms) without waiting on disk/git scans; push history/skills/files async.
+        self.server.send(
+            {
+                "type": "init",
+                "status": self._status_payload(),
+                "commands": cmds,
+                "dynamicSubs": {
+                    "/theme": theme_subs,
+                    "/connect": provider_subs,
+                    "/disconnect": disconnect_subs,
+                },
+            }
+        )
+
+        def _send_async_init():
+            from . import models, sessions
+
+            try:
+                history = _load_history(self._history_path)
+            except Exception:
+                history = []
+            skill_subs = [["list", "list all discovered skills"], ["off", "deactivate active skills"], ["show", "show active skill body"]]
+            try:
+                for sk in skills.discover():
+                    skill_subs.append([sk.name, sk.description[:52]])
+            except Exception:
+                pass
+            model_subs = [[lv, "reasoning effort"] for lv in models.LEVELS]
+            try:
+                for spec in models.cached_listings():
+                    model_subs.append([spec, ""])
+            except Exception:
+                pass
+            try:
+                files = _scan_workspace_files(os.getcwd(), limit=2000)
+            except OSError:
+                files = []
+            recent_session = None
+            resume_subs = [["last", "resume the most recent saved session"]]
+            try:
+                if agent is not None:
+                    cur_id = getattr(agent, "session_id", None)
+                    cur_cwd = os.getcwd()
+                    rows = sessions.list_sessions(agent.session.home, limit=100)
+                    for r in rows:
+                        if r.get("id"):
+                            resume_subs.append([str(r["id"]), str(r.get("title") or r["id"])[:56]])
+                    cands = [r for r in rows if r.get("id") != cur_id and int(r.get("tasks_count") or 0) > 0]
+                    chosen = next((r for r in cands if r.get("cwd") == cur_cwd), cands[0] if cands else None)
+                    if chosen is not None:
+                        dt = max(0, int(time.time() - float(chosen.get("updated_ts") or 0)))
+                        if dt < 90:
+                            age = "just now"
+                        elif dt < 3600:
+                            age = f"{dt // 60}m ago"
+                        elif dt < 86400:
+                            age = f"{dt // 3600}h ago"
+                        else:
+                            age = f"{dt // 86400}d ago"
+                        recent_session = {
+                            "id": str(chosen.get("id") or ""),
+                            "title": str(chosen.get("title") or chosen.get("id") or "")[:56],
+                            "age": age,
+                            "tasks": int(chosen.get("tasks_count") or 0),
+                        }
+            except Exception:
+                recent_session = None
+            self._last_files = files
+            self.server.send(
+                {
+                    "type": "init_extra",
+                    "history": history,
+                    "dynamicSubs": {
+                        "/skills": skill_subs,
+                        "/skill": skill_subs,
+                        "/model": model_subs,
+                        "/resume": resume_subs,
+                    },
+                    "files": files,
+                    "recentSession": recent_session,
+                }
+            )
+
+        threading.Thread(target=_send_async_init, name="waza-tui-init", daemon=True).start()
+
+    def read(self):
+        self.push_status()
+        item = self._inputs.get()
+        if item is None:
+            raise EOFError
+        if item.strip():
+            _append_history(self._history_path, item)
+            self.server.send({"type": "user", "text": masked(item)})
+        return item
+
+    def say(self, text):
+        self.server.send({"type": "say", "text": str(text)})
+        self.push_status()
+
+    def dim(self, text):
+        self.server.send({"type": "dim", "text": str(text)})
+
+    def warn(self, text):
+        self.server.send({"type": "warn", "text": str(text)})
+
+    def footer(self, text):
+        self.server.send({"type": "footer", "text": str(text)})
+        self.push_status()
+
+    def clear(self, agent):
+        self.code_blocks = []
+        self._last_code = ""
+        self.clear_prediction()
+        self.server.send({"type": "clear", "status": self._status_payload()})
+
+    def help(self):
+        from .cli import help_text
+
+        self.say(help_text())
+
+    def set_theme(self, name):
+        self.theme = themes.get(name)
+        self.server.send({"type": "say", "text": f"theme: {self.theme.label} ({self.theme.name}, {self.theme.mode})"})
+        self.push_status(force=True)
+
+    def show_diff(self, diff_text):
+        self.server.send({"type": "diff", "text": str(diff_text or "")})
+
+    def show_code(self, index=None, src=None):
+        if src is None:
+            if not self.code_blocks:
+                return self.dim("no python code blocks yet")
+            if index is None:
+                index = len(self.code_blocks)
+            elif index < 0:
+                index = len(self.code_blocks) + index + 1
+            if not (1 <= index <= len(self.code_blocks)):
+                return self.warn(f"no python block #{index} (1..{len(self.code_blocks)})")
+            src = self.code_blocks[index - 1]
+        self.server.send(
+            {
+                "type": "expand_code",
+                "id": index,
+                "code": src,
+                "preview": code_preview(src, 72),
+                "lines": len(src.splitlines()) or 1,
+            }
+        )
+
+    def sync_code_blocks(self, messages):
+        from .compact import text_of
+
+        self.code_blocks = []
+        self._last_code = ""
+        for m in messages or ():
+            if m.get("role") != "assistant":
+                continue
+            for block in BLOCK.findall(text_of(m.get("content", ""))):
+                src = block.strip("\n")
+                if src:
+                    self.code_blocks.append(src)
+                    self._last_code = src
+        self.server.send({"type": "sync_state"})
+
+    def clear_prediction(self):
+        with self._predict_lock:
+            if self._predict_timer is not None:
+                self._predict_timer.cancel()
+                self._predict_timer = None
+            self._predict_seq += 1
+        self.server.send({"type": "prediction", "text": ""})
+
+    def start_predict(self, agent, task, answer):
+        with self._predict_lock:
+            if self._predict_timer is not None:
+                self._predict_timer.cancel()
+                self._predict_timer = None
+            self._predict_seq += 1
+            seq = self._predict_seq
+        predictor = self.predictor
+        if predictor is None or not answer:
+            return
+        model = agent.model
+
+        def worker():
+            with self._predict_lock:
+                if seq != self._predict_seq:
+                    return
+            try:
+                suggestion = predictor(model, task, answer) or ""
+            except Exception:
+                return
+            with self._predict_lock:
+                if seq == self._predict_seq and bool(suggestion):
+                    self.server.send({"type": "prediction", "text": suggestion})
+
+        delay = 0.5 if predictor is models.predict_next else 0.0
+        if delay > 0:
+            timer = threading.Timer(delay, worker)
+            timer.daemon = True
+            with self._predict_lock:
+                if seq == self._predict_seq:
+                    self._predict_timer = timer
+                    timer.start()
+        else:
+            threading.Thread(target=worker, daemon=True).start()
+
+    def event(self, kind, data):
+        if kind == "stream":
+            self._emit_stream_chunk(str(data or ""))
+            return
+        if kind == "stream_thinking":
+            now = time.monotonic()
+            chars = data.get("chars", 0) if isinstance(data, dict) else 0
+            if chars and now - self._last_code_status_at >= 0.15:
+                self._last_code_status_at = now
+                self.server.send({"type": "working", "verb": "Thinking", "detail": f"reasoning · {chars:,} chars"})
+            return
+        if kind == "stream_reset":
+            self._flush_stream(clear=True)
+            return
+        if kind == "stream_code":
+            self._flush_stream(clear=False)
+            now = time.monotonic()
+            lines = data.get("lines", 1) if isinstance(data, dict) else 1
+            if lines <= 1 or now - self._last_code_status_at >= 0.12:
+                self._last_code_status_at = now
+                self.server.send({"type": "working", "verb": "Writing", "detail": f"python #{len(self.code_blocks) + 1} ({lines}L)"})
+            return
+        if kind == "stream_end":
+            self._flush_stream(clear=False)
+            return
+        if kind == "wait":
+            self._flush_stream(clear=True)
+            self.server.send({"type": "working", "verb": "Thinking", "detail": ""})
+        elif kind == "working":
+            if isinstance(data, tuple) and len(data) == 2:
+                verb, detail = str(data[0] or "Running"), str(data[1] or "")
+            else:
+                verb, detail = "Running", str(data or "")
+            self.server.send({"type": "working", "verb": verb, "detail": detail})
+        elif kind == "run":
+            self.server.send({"type": "working", "verb": "Running", "detail": code_preview(self._last_code, 60)})
+        elif kind == "action":
+            self._flush_stream(consumed=True)
+            prose = BLOCK.sub("", data).strip()
+            src = extract(data)
+            self._last_code = src
+            self.code_blocks.append(src)
+            idx = len(self.code_blocks)
+            self.server.send(
+                {
+                    "type": "action",
+                    "id": idx,
+                    "prose": prose,
+                    "code": src,
+                    "preview": code_preview(src, 72),
+                    "lines": len(src.splitlines()) or 1,
+                    "folded": self.fold,
+                }
+            )
+        elif kind == "output":
+            text = str(data)
+            self.server.send({"type": "output", "text": text})
+            pol = getattr(self.agent, "policy", None)
+            if pol is not None and not getattr(pol, "network", False) and not self._net_hint_shown and looks_like_sandbox_net_block(text):
+                self._net_hint_shown = True
+                self.server.send({"type": "sandbox_net_hint", "text": "network blocked by sandbox"})
+        elif kind == "answer":
+            self._flush_stream(consumed=True)
+            self.server.send({"type": "answer", "text": data if isinstance(data, str) else repr(data)})
+            self.push_status()
+        elif kind == "note":
+            self._flush_stream(consumed=True)
+            self.server.send({"type": "note", "text": str(data)})
+        elif kind == "made":
+            self.server.send({"type": "made", "text": f"+ made tool {data}"})
+            self.push_status()
+        elif kind == "learn":
+            self.server.send({"type": "dim", "text": "looking for something worth keeping as a tool"})
+        elif kind == "learn_hint":
+            self.server.send(
+                {"type": "dim", "text": "tip: recurring work detected — run /learn to turn it into a tested tool (/learn auto on)"}
+            )
+        elif kind == "goal":
+            line, _ = goal_line(data)
+            self.server.send({"type": "say", "text": line})
+        elif kind == "compacting":
+            self.server.send({"type": "working", "verb": "Compacting", "detail": "conversation"})
+        elif kind == "compact":
+            self.server.send({"type": "dim", "text": compacted(data)})
+            self.push_status()
+
+    def confirm(self, code):
+        while True:
+            if self.always:
+                return True
+            with self._pending_lock:
+                self._req_counter += 1
+                req_id = str(self._req_counter)
+                ev = threading.Event()
+                box: list[Any] = []
+                self._pending[req_id] = (ev, box)
+                self._pending_confirm_id = req_id
+            payload = {"type": "confirm_req", "reqId": req_id, "index": len(self.code_blocks) or 1, "code": code, "folded": self.fold}
+            if not self.server.send(payload):
+                with self._pending_lock:
+                    self._pending.pop(req_id, None)
+                    if self._pending_confirm_id == req_id:
+                        self._pending_confirm_id = None
+                return False
+            try:
+                ev.wait()
+            finally:
+                with self._pending_lock:
+                    stale = self._pending.pop(req_id, None) is not None
+                    if self._pending_confirm_id == req_id:
+                        self._pending_confirm_id = None
+                if stale:
+                    self.server.send({"type": "confirm_close"})
+            res = box[0] if box else None
+            if not res:
+                return False
+            if res.get("cycled") and self.agent is not None:
+                from .cli import sync_permission
+
+                if not sync_permission(self.agent, self):
+                    self.permission = str(res.get("prev") or "ask")
+                    self.push_status()
+                    continue
+                self.push_status()
+            dec = str(res.get("decision") or "n").lower()
+            if dec == "a":
+                self.always = True
+                self.push_status()
+                return True
+            return dec in ("y", "yes", "")
+
+    def pick(self, label, options, current=None, hint=None, keys=None, style_for=None):
+        safe_opts = []
+        for o in options:
+            opt_hint = hint(o) if callable(hint) else (hint or "enter pick · esc back")
+            pal = None
+            if label == "theme" and o.get("value") in themes.THEMES:
+                pal = themes.get(o["value"]).hex_palette()
+            safe_opts.append(
+                {
+                    "title": str(o.get("title") or ""),
+                    "value": o.get("value"),
+                    "group": o.get("group") or "",
+                    "mark": o.get("mark") or " ",
+                    "note": str(o.get("note") or ""),
+                    "hint": str(opt_hint),
+                    "palette": pal,
+                    "levels": list(o["levels"]) if o.get("levels") else None,
+                    "level": o.get("level"),
+                }
+            )
+        res = self._roundtrip(
+            {
+                "type": "pick_req",
+                "label": label,
+                "options": safe_opts,
+                "current": current,
+                "hint": safe_opts[0]["hint"] if safe_opts else "enter pick · esc back",
+                "keys": keys or {},
+            },
+            close_type="pick_close",
+        )
+        if not res or not res.get("result"):
+            return None
+        action, idx = res["result"]
+        if isinstance(idx, int) and 0 <= idx < len(options):
+            picked = dict(options[idx])
+            if res.get("level") is not None:
+                picked["level"] = res["level"]
+            return action, picked
+        return None
+
+    def line(self, prompt):
+        res = self._roundtrip({"type": "line_req", "prompt": prompt, "secret": False}, close_type="line_close")
+        if res is None or res.get("cancelled"):
+            return None
+        return str(res.get("text") or "")
+
+    def secret(self, prompt):
+        res = self._roundtrip({"type": "line_req", "prompt": prompt, "secret": True}, close_type="line_close")
+        if res is None or res.get("cancelled"):
+            return None
+        return str(res.get("text") or "")

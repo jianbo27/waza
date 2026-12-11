@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+/.venv/
+/dist/
+/build/
+*.egg-info/
+# a personal toolbox; commit a project's .waza/tools/ on purpose if you want to share it
+/.waza/
+tui-nsh/.nsh/
+*.map
+*.nshc
