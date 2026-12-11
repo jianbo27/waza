@@ -273,6 +273,30 @@ const STATIC_SUBCOMMANDS: Record<string, [string, string][]> = {
     ["--stat", "compact git diff summary"],
     ["--cached", "staged changes"],
   ],
+  "/tools": [
+    ["show", "print a saved tool's source and tests"],
+    ["test", "run fresh-namespace tests for one or all saved tools"],
+    ["rm", "retire a saved tool"],
+    ["export", "export a saved tool to a portable .py file"],
+    ["import", "verify a .py tool in the sandbox and keep it"],
+  ],
+  "/plan": [
+    ["go", "execute the active approved plan"],
+    ["clear", "drop the active plan"],
+  ],
+  "/review": [
+    ["--staged", "review staged git changes only"],
+    ["HEAD~1", "review changes since previous commit"],
+  ],
+  "/commit": [
+    ["-a", "include tracked modifications when drafting and committing"],
+    ["--all", "include tracked modifications when drafting and committing"],
+  ],
+  "/init": [
+    ["WAZA.md", "generate project instructions in WAZA.md"],
+    ["AGENTS.md", "generate project instructions in AGENTS.md"],
+    ["--force", "overwrite an existing instructions file"],
+  ],
   "/update": [
     ["check", "check latest release without installing"],
     ["now", "check and upgrade immediately"],
@@ -1716,10 +1740,10 @@ function App() {
   const items = signal<TimelineItem[]>([]);
   const paletteSig = signal<Palette>(DEFAULT_PALETTE);
   const skillsSig = signal<string[]>([]);
-  const versionSig = signal("0.0.0.1");
+  const versionSig = signal("0.0.0.2");
   const updateLatestSig = signal("");
   const status = signal<Status>({
-    version: "0.0.0.1",
+    version: "0.0.0.2",
     model: "connecting…",
     effort: "",
     ctxPct: 0,

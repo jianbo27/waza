@@ -4,6 +4,18 @@ All notable changes to **waza** are documented here and published to the [GitHub
 
 This project uses 4-part PEP 440 versioning (`major.minor.patch.micro`, e.g. `0.0.0.1` → `0.0.0.2`), prerelease candidates (`rc1`) / TestPyPI rehearsal before final PyPI approval, and `.postN` for repackaging hotfixes.
 
+## [0.0.0.2] - 2026-12-10
+
+### Added
+- **Read-Only Plan Mode (`/plan [TASK|go|clear]`)**: Draft concrete file-by-file implementation plans without mutating workspace files, review them, and run `/plan go` to execute.
+- **Structured Local Code Review (`/review [BASE|--staged|PATH]`)**: Reviews git diffs for P0/P1/P2 bugs, edge cases, and security risks while automatically stripping sensitive credential files (`.env`, keys, etc.) and skipping clean trees at 0 tokens.
+- **Interactive Conventional Commits (`/commit [-a|--all] [HINT]`)**: Drafts a Conventional Commit message from the staged diff (or tracked changes with `-a`) and commits only after explicit approval (`Commit` / `Edit` / `Cancel`).
+- **Interactive Toolbox Management & Portable Sharing (`/tools show|test|rm|export|import`)**: Inspect source/tests, run fresh-namespace verification, retire tools, export standalone `.py` tools, and import `.py` tools through the credential-stripped sandboxed `make_tool` gate (full CLI parity via `waza tools export` / `waza tools import`).
+- **Native `WAZA.md` Instructions + `/init [--force] [WAZA.md|AGENTS.md]`**: Loads `WAZA.md` first (with `AGENTS.md` and `CLAUDE.md` fallback) and generates concise repo instructions on demand.
+
+### Fixed
+- **TUI Welcome Banner**: Replaced the leftover `USO` Unicode block banner in the native `nsh` TUI with an aligned `WAZA` pixel banner.
+
 ## [0.0.0.1] - 2026-12-10
 
 ### Added

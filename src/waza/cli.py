@@ -193,6 +193,8 @@ waza                      open the terminal UI
   waza tools show NAME      a tool's source and tests
   waza tools test           re-run every tool's tests
   waza tools rm NAME        retire a tool
+  waza tools export NAME [PATH]  export a tool's source and tests to a .py file
+  waza tools import PATH    verify a .py tool in a fresh sandboxed namespace and keep it
   waza mcp                  serve the namespace and the made tools over MCP (stdio)
   waza connect              the providers waza can use, and the ones it can add
   waza connect NAME [URL]   add a provider or custom OpenAI/Anthropic-compatible API endpoint
@@ -206,7 +208,11 @@ directory and temp, with no network. --net allows the network; --no-sandbox turn
 # Slash commands, typed in the terminal UI.
 COMMANDS = {
     "/help": "list the commands",
-    "/tools": "the tools waza has made, most used first",
+    "/tools": "/tools [show|test|rm|export|import]  inspect, test, retire, export, or import made tools (0 tokens)",
+    "/plan": "/plan [TASK|go|clear]  read-only planning mode before editing; /plan go executes the plan",
+    "/review": "/review [BASE|--staged|PATH]  code review current git changes for bugs, edge cases, and security",
+    "/commit": "/commit [-a|--all] [HINT]  draft a conventional commit message from git diff and commit on approval",
+    "/init": "/init [--force] [WAZA.md|AGENTS.md]  inspect this repository and write project instructions",
     "/usage": "tokens this session and all time, and how much code tasks take over time",
     "/cost": "estimated USD cost this session and all time, including prompt-cache savings",
     "/compact": "/compact [focus]  replace the conversation with a short note to free context; variables stay",
@@ -503,6 +509,8 @@ class Ui:
             self.dim(f"update available: waza {info['current']} → {info['latest']} · run /update")
 
     def start_update_check(self):
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            return
         from . import updater
 
         updater.check_async(lambda info: self.notify_update(info, silent=bool(info.get("from_cache"))))
@@ -1951,6 +1959,556 @@ def diff_cmd(ui, arg):
         ui.say(shown)
 
 
+def _strip_sensitive_diff(diff_text: str) -> tuple[str, list[str]]:
+    """Drop diff sections touching sensitive credential files so /review and /commit never leak secrets."""
+    if not diff_text:
+        return "", []
+    kept: list[str] = []
+    skipped: list[str] = []
+    cur_lines: list[str] = []
+    cur_skip = False
+
+    def _flush():
+        if cur_lines and not cur_skip:
+            kept.append("".join(cur_lines))
+
+    for ln in diff_text.splitlines(keepends=True):
+        if ln.startswith("diff --git "):
+            _flush()
+            cur_lines = [ln]
+            cur_skip = False
+            parts = ln.split()
+            paths = []
+            if len(parts) >= 4:
+                paths = [parts[2][2:] if parts[2].startswith("a/") else parts[2], parts[3][2:] if parts[3].startswith("b/") else parts[3]]
+            for p in paths:
+                if _is_sensitive_path(Path(p)):
+                    cur_skip = True
+                    if p not in skipped:
+                        skipped.append(p)
+                    break
+        else:
+            cur_lines.append(ln)
+    _flush()
+    return "".join(kept), skipped
+
+
+def _collect_git_diff(diff_args: list[str], *, max_chars: int = 18_000) -> tuple[str, str, list[str], str | None]:
+    """Return (status_text, diff_text, skipped_sensitive_paths, error_message)."""
+    import subprocess
+    from .sandbox import SAFE_GIT_FLAGS, clean_env
+
+    git_env = clean_env()
+    try:
+        st = subprocess.run(
+            ["git", *SAFE_GIT_FLAGS, "status", "-sb"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=git_env,
+            timeout=8,
+        )
+        if st.returncode != 0:
+            return "", "", [], (st.stderr or "not a git repository").strip()
+        diff = subprocess.run(
+            ["git", *SAFE_GIT_FLAGS, "diff", "--no-ext-diff", *diff_args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=git_env,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        return "", "", [], f"git unavailable: {e}"
+    if diff.returncode != 0:
+        return st.stdout.strip(), "", [], (diff.stderr or f"git diff exited {diff.returncode}").strip()
+    clean_diff, skipped = _strip_sensitive_diff(diff.stdout)
+    if len(clean_diff) > max_chars:
+        clean_diff = clean_diff[:max_chars] + f"\n\n... [diff truncated at {max_chars} chars; narrow with /review <path>]"
+    return st.stdout.strip(), clean_diff.strip(), skipped, None
+
+
+def _parse_portable_tool(text: str, filename_stem: str = "") -> tuple[str, str, str]:
+    """Extract (name, fn_source, test_body) from a portable .py tool file without executing it."""
+    import ast
+    import textwrap
+
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as e:
+        raise ValueError(f"syntax error on line {e.lineno}: {e.msg}") from None
+
+    lines = text.splitlines()
+    top_funcs = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    tests = {n.name: n for n in top_funcs if n.name.startswith("test_")}
+    candidates = [n for n in top_funcs if not n.name.startswith(("_", "test_"))]
+    if not candidates:
+        raise ValueError("no top-level tool function found (expected `def <name>(...)` and `def test_<name>():`)")
+
+    fn_node = next((n for n in candidates if n.name == filename_stem), None)
+    if fn_node is None:
+        with_test = [n for n in candidates if f"test_{n.name}" in tests]
+        if len(with_test) == 1:
+            fn_node = with_test[0]
+        elif len(candidates) == 1:
+            fn_node = candidates[0]
+        else:
+            raise ValueError(f"multiple functions found ({', '.join(n.name for n in candidates)}); name file `<tool>.py`")
+
+    name = fn_node.name
+    test_node = tests.get(f"test_{name}")
+    if test_node is None:
+        raise ValueError(f"missing required `def test_{name}():` verification function")
+
+    fn_start = (fn_node.decorator_list[0].lineno if fn_node.decorator_list else fn_node.lineno) - 1
+    fn_end = fn_node.end_lineno or len(lines)
+    fn_source = "\n".join(lines[fn_start:fn_end]).strip()
+
+    if not test_node.body:
+        raise ValueError(f"`test_{name}` has an empty body")
+    tb_start = test_node.body[0].lineno - 1
+    tb_end = test_node.end_lineno or len(lines)
+    test_body = textwrap.dedent("\n".join(lines[tb_start:tb_end])).strip()
+    return name, fn_source, test_body
+
+
+def tools_export_file(tb, name: str, target: str = "") -> Path:
+    if not name or not name.isidentifier():
+        raise ValueError(f"{name!r} is not a valid tool name")
+    src_path = tb.path(name)
+    if not src_path.is_file():
+        raise FileNotFoundError(f"no tool named {name}")
+    out_path = Path(target).expanduser() if target else Path(f"{name}.py")
+    if out_path.exists() and out_path.is_dir():
+        out_path = out_path / f"{name}.py"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(src_path.read_text(encoding="utf-8"), encoding="utf-8")
+    return out_path
+
+
+def tools_import_file(session, source_path: str) -> tuple[bool, str, str]:
+    """Parse a .py tool file and verify+install it inside the sandboxed session via make_tool."""
+    p = Path(source_path).expanduser()
+    if not p.is_file():
+        return False, "", f"file not found: {source_path}"
+    if _is_sensitive_path(p):
+        return False, "", f"refused sensitive file: {p.name}"
+    try:
+        raw = p.read_text(encoding="utf-8")
+    except OSError as e:
+        return False, "", f"could not read {p}: {e}"
+    try:
+        name, fn_source, test_body = _parse_portable_tool(raw, p.stem)
+    except ValueError as e:
+        return False, "", str(e)
+    code = f"{fn_source}\n\n_waza_import_res = make_tool({name}, {test_body!r})\nprint(_waza_import_res)\n"
+    res = session.run(code)
+    out = res[0] if isinstance(res, tuple) and len(res) >= 1 else ""
+    failed = bool(res[1]) if isinstance(res, tuple) and len(res) >= 2 else False
+    msg = (out or "").strip()
+    if failed:
+        return False, name, msg or "import failed"
+    if msg.startswith("kept "):
+        return True, name, msg
+    return False, name, msg or f"tool {name} was not kept"
+
+
+def tools_slash_cmd(agent, ui, arg: str):
+    """/tools [show|test|rm|export|import]: inspect, test, retire, export, or import made tools (0 tokens)."""
+    import shlex
+    from .toolbox import Toolbox
+
+    tb = Toolbox(agent.session.home / "tools")
+    raw = arg.strip()
+    if not raw:
+        names = tb.names()
+        if not names:
+            return ui.say("no tools made yet")
+        stats = tb.stats()
+        rows = [f"{len(names)} tools in {tb.root}"]
+        for n in tb.ranked(names):
+            sig, doc = outline(tb.path(n), n)
+            s = stats.get(n, {})
+            tier = tb.tier(s, stats.get("_tasks", 0))
+            rows.append(f"  {sig}\n      {doc}  [{tier} · used {s.get('uses', 0)}, failed {s.get('fails', 0)}, v{s.get('version', 1)}]")
+        return ui.say("\n".join(rows))
+
+    try:
+        toks = shlex.split(raw)
+    except ValueError as e:
+        return ui.warn(f"invalid /tools arguments: {e}")
+    sub, rest = toks[0].lower(), toks[1:]
+
+    if sub == "show":
+        if not rest or not rest[0].isidentifier():
+            return ui.warn("usage: /tools show NAME")
+        p = tb.path(rest[0])
+        if not p.is_file():
+            return ui.warn(f"no tool named {rest[0]}")
+        return ui.say(p.read_text(encoding="utf-8").rstrip())
+
+    if sub == "rm":
+        if not rest or not rest[0].isidentifier():
+            return ui.warn("usage: /tools rm NAME")
+        ok = tb.retire(rest[0])
+        if ok:
+            if hasattr(agent.session, "made") and isinstance(agent.session.made, dict):
+                agent.session.made.pop(rest[0], None)
+            if hasattr(agent.session, "_listing_cache"):
+                agent.session._listing_cache = None
+            ui.say(f"retired tool `{rest[0]}`")
+        else:
+            ui.warn(f"no tool named {rest[0]}")
+        return
+
+    if sub == "test":
+        target = rest[0] if rest else None
+        if target and not target.isidentifier():
+            return ui.warn("usage: /tools test [NAME]")
+        t0 = time.monotonic()
+        try:
+            with _busy(ui):
+                ui.event("working", ("Testing tools", target or "all"))
+                results = agent.session.check_all()
+        except Exception as e:
+            return ui.warn(f"tool test error: {e}")
+        if target:
+            results = [(n, err) for n, err in results if n == target]
+            if not results:
+                return ui.warn(f"no tool named {target}")
+        if not results:
+            return ui.say("no tools made yet")
+        lines = []
+        failed = 0
+        for n, err in results:
+            failed += bool(err)
+            lines.append(f"{'FAIL' if err else 'ok  '} {n}")
+            if err:
+                lines.extend("     " + ln for ln in err.splitlines()[-6:])
+        dt = time.monotonic() - t0
+        summary = f"{len(results) - failed}/{len(results)} tool tests passed · {dt:.2f}s · 0 tokens"
+        if failed:
+            ui.warn("\n".join(lines) + f"\n{summary}")
+        else:
+            ui.say("\n".join(lines) + f"\n{summary}")
+        return
+
+    if sub == "export":
+        if not rest:
+            return ui.warn("usage: /tools export NAME [PATH]")
+        try:
+            out_path = tools_export_file(tb, rest[0], rest[1] if len(rest) > 1 else "")
+        except (ValueError, FileNotFoundError, OSError) as e:
+            return ui.warn(f"export failed: {e}")
+        return ui.say(f"exported tool `{rest[0]}` to {out_path}")
+
+    if sub == "import":
+        if not rest:
+            return ui.warn("usage: /tools import PATH")
+        try:
+            with _busy(ui):
+                ui.event("working", ("Verifying tool", rest[0]))
+                ok, name, msg = tools_import_file(agent.session, rest[0])
+        except Exception as e:
+            return ui.warn(f"import failed: {e}")
+        if ok:
+            if hasattr(agent.session, "_listing_cache"):
+                agent.session._listing_cache = None
+            ui.say(f"imported `{name}` (sandbox tests passed): {msg}")
+        else:
+            ui.warn(f"tool import rejected{f' (`{name}`)' if name else ''}: {msg}")
+        return
+
+    ui.warn("usage: /tools [show NAME | test [NAME] | rm NAME | export NAME [PATH] | import PATH]")
+
+
+def plan_cmd(agent, ui, arg: str):
+    """/plan [TASK|go|clear]: read-only planning mode before making edits; /plan go executes the plan."""
+    raw = arg.strip()
+    if not raw:
+        active = getattr(agent, "active_plan", None)
+        if not active:
+            return ui.dim("no active plan — use `/plan <task>` to draft a read-only plan, then `/plan go` to execute")
+        ui.say(f"Active plan for: {active['task']}\n\n{active['plan']}")
+        ui.dim("run `/plan go [extra note]` to execute, or `/plan clear` to drop")
+        return
+
+    low = raw.lower()
+    if low == "clear":
+        agent.active_plan = None
+        return ui.say("cleared active plan")
+
+    if low == "go" or low.startswith("go "):
+        active = getattr(agent, "active_plan", None)
+        if not active:
+            return ui.warn("no active plan to execute — run `/plan <task>` first")
+        extra = raw[2:].strip()
+        extra_note = f"\n\nAdditional user guidance before execution:\n{extra}" if extra else ""
+        prompt = (
+            "Execute the approved implementation plan below. Make the edits cleanly, "
+            "run verification tests, and report concrete results.\n\n"
+            f"Original task: {active['task']}\n\n"
+            f"Approved plan:\n{active['plan']}"
+            f"{extra_note}"
+        )
+        agent.active_plan = None
+        run_task(agent, ui, prompt)
+        return
+
+    prompt = (
+        "PLAN MODE (READ-ONLY — DO NOT MODIFY, WRITE, OR DELETE ANY WORKSPACE FILES).\n"
+        "Inspect the relevant code and files using read-only Python/search, then produce a crisp, concrete implementation plan:\n"
+        "1. Files to modify or create (exact paths)\n"
+        "2. Key design decisions and edge cases\n"
+        "3. Ordered implementation steps\n"
+        "4. Verification commands/tests\n\n"
+        f"Task to plan:\n{raw}"
+    )
+    prev_answer = getattr(agent, "last_answer", "")
+    run_task(agent, ui, prompt)
+    new_answer = getattr(agent, "last_answer", "")
+    if new_answer and new_answer != prev_answer:
+        agent.active_plan = {"task": raw, "plan": new_answer}
+        ui.dim("plan saved — review above, then run `/plan go` to execute or `/plan clear` to drop")
+
+
+def review_cmd(agent, ui, arg: str):
+    """/review [BASE|--staged|PATH]: review git changes for bugs, edge cases, and security issues."""
+    import shlex
+
+    try:
+        toks = shlex.split(arg) if arg.strip() else []
+    except ValueError as e:
+        return ui.warn(f"invalid /review arguments: {e}")
+
+    staged = "--staged" in toks or "--cached" in toks
+    extra = [t for t in toks if t not in ("--staged", "--cached")]
+    if staged:
+        diff_args = ["--cached", *extra]
+        scope = "staged changes" + (f" ({' '.join(extra)})" if extra else "")
+    elif extra:
+        diff_args = extra
+        scope = " ".join(extra)
+    else:
+        diff_args = ["HEAD"]
+        scope = "uncommitted changes vs HEAD"
+
+    status_text, diff_text, skipped, err = _collect_git_diff(diff_args)
+    if err and diff_args == ["HEAD"]:
+        # Repo with no commits yet: fall back to unstaged + staged diff.
+        status_text, diff_text, skipped, err = _collect_git_diff(["--cached"])
+        if not err and not diff_text:
+            status_text, diff_text, skipped, err = _collect_git_diff([])
+    if err:
+        return ui.warn(err)
+    if skipped:
+        ui.dim(f"skipped sensitive file(s) from diff: {', '.join(skipped)}")
+    if not diff_text:
+        return ui.dim(f"nothing to review ({scope} is clean)")
+
+    prompt = (
+        f"Perform a rigorous code review of {scope}. Do NOT modify any files.\n"
+        "Report only concrete findings ordered by severity (P0 / P1 / P2) with exact file paths, line context, "
+        "impact, and specific fix. Focus on correctness bugs, edge cases, regressions, concurrency/resource leaks, "
+        "and security/sandbox risks. If the diff looks solid, say so concisely without filler.\n\n"
+        f"Git status:\n```text\n{status_text[:2000]}\n```\n\n"
+        f"Git diff:\n```diff\n{diff_text}\n```"
+    )
+    run_task(agent, ui, prompt)
+
+
+def _draft_commit_message(agent, diff_text: str, status_text: str, hint: str = "") -> str:
+    """Single-shot text call to draft a conventional commit message without running any code."""
+    system = (
+        "You write concise, accurate git commit messages in Conventional Commits format "
+        "(e.g. `feat(cli): add /review and /commit commands`, `fix(tui): replace stale banner art`).\n"
+        "Rules:\n"
+        "- Output ONLY the raw commit message text (no markdown fences, no commentary).\n"
+        "- Subject line <= 72 chars, imperative mood, lowercase type.\n"
+        "- Add a short bullet body ONLY if multiple distinct changes need clarification.\n"
+        "- Base the message strictly on the provided diff."
+    )
+    hint_line = f"\nUser hint: {hint}\n" if hint else ""
+    user_msg = f"{hint_line}Git status:\n{status_text[:1500]}\n\nStaged diff:\n{diff_text}"
+    reply = agent.model(system, [{"role": "user", "content": user_msg}])
+    text = (getattr(reply, "text", None) or str(reply or "")).strip()
+    if text.startswith("```"):
+        body_lines = text.splitlines()
+        if body_lines and body_lines[0].startswith("```"):
+            body_lines = body_lines[1:]
+        if body_lines and body_lines[-1].strip() == "```":
+            body_lines = body_lines[:-1]
+        text = "\n".join(body_lines).strip()
+    return text
+
+
+def commit_cmd(agent, ui, arg: str):
+    """/commit [-a|--all] [HINT]: draft a commit message from git diff and commit only on explicit approval."""
+    import shlex
+    import subprocess
+    from .sandbox import SAFE_GIT_FLAGS, clean_env
+
+    if isinstance(agent.model, models.Unconnected):
+        return ui.warn(waiting_line(agent.model))
+
+    try:
+        toks = shlex.split(arg) if arg.strip() else []
+    except ValueError as e:
+        return ui.warn(f"invalid /commit arguments: {e}")
+
+    stage_all = False
+    hint_parts = []
+    for t in toks:
+        if t in ("-a", "--all"):
+            stage_all = True
+        else:
+            hint_parts.append(t)
+    hint = " ".join(hint_parts).strip()
+
+    diff_args = ["HEAD"] if stage_all else ["--cached"]
+    status_text, diff_text, skipped, err = _collect_git_diff(diff_args, max_chars=14_000)
+    if err and stage_all:
+        status_text, diff_text, skipped, err = _collect_git_diff([], max_chars=14_000)
+    if err:
+        return ui.warn(err)
+    if skipped:
+        ui.dim(f"omitted sensitive file(s) from commit prompt: {', '.join(skipped)}")
+    if not diff_text:
+        if status_text:
+            ui.dim(status_text)
+        return ui.warn("nothing staged to commit — run `git add ...` or `/commit -a` to include tracked modifications")
+
+    try:
+        with _busy(ui):
+            ui.event("working", ("Drafting commit", "git diff"))
+            msg = _draft_commit_message(agent, diff_text, status_text, hint)
+    except KeyboardInterrupt:
+        return ui.warn("commit draft cancelled")
+    except Exception as e:
+        return ui.warn(f"could not draft commit message: {type(e).__name__}: {e}")
+
+    if not msg:
+        return ui.warn("model returned an empty commit message")
+
+    ui.say(f"Proposed commit message{' (will stage tracked changes with -a)' if stage_all else ''}:\n\n{msg}")
+
+    action = None
+    if hasattr(ui, "pick"):
+        picked = ui.pick(
+            "commit",
+            [
+                {"title": "Commit with this message", "value": "commit", "group": "action", "mark": "●", "note": "run git commit"},
+                {"title": "Edit commit message", "value": "edit", "group": "action", "mark": " ", "note": "replace message before committing"},
+                {"title": "Cancel", "value": "cancel", "group": "action", "mark": " ", "note": "abort without committing"},
+            ],
+            current="commit",
+            hint=lambda _: "enter select · esc cancel",
+        )
+        action = picked[1]["value"] if picked is not None else "cancel"
+    elif hasattr(ui, "line"):
+        ans = (ui.line("Commit? [y/edit/N] ") or "").strip().lower()
+        if ans in ("y", "yes"):
+            action = "commit"
+        elif ans in ("e", "edit"):
+            action = "edit"
+        else:
+            action = "cancel"
+    else:
+        return ui.dim("non-interactive UI: copy the message above and run `git commit` manually")
+
+    if action == "edit":
+        edited = (ui.line("Commit message: ") or "").strip() if hasattr(ui, "line") else ""
+        if not edited:
+            return ui.dim("commit cancelled")
+        msg = edited
+        action = "commit"
+
+    if action != "commit":
+        return ui.dim("commit cancelled")
+
+    git_env = clean_env(
+        keep=(
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            "GIT_AUTHOR_DATE",
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
+            "GIT_COMMITTER_DATE",
+        )
+    )
+    try:
+        if stage_all:
+            add_p = subprocess.run(
+                ["git", *SAFE_GIT_FLAGS, "add", "-u"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=git_env,
+                timeout=10,
+            )
+            if add_p.returncode != 0:
+                return ui.warn((add_p.stderr or "git add -u failed").strip())
+        cp = subprocess.run(
+            ["git", *SAFE_GIT_FLAGS, "commit", "-F", "-"],
+            input=msg + "\n",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=git_env,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        return ui.warn(f"git commit failed: {e}")
+
+    if cp.returncode != 0:
+        return ui.warn((cp.stderr or cp.stdout or f"git commit exited {cp.returncode}").strip())
+    first_line = (cp.stdout or "").strip().splitlines()[0] if (cp.stdout or "").strip() else "committed"
+    ui.say(first_line)
+
+
+def init_cmd(agent, ui, arg: str):
+    """/init [--force] [WAZA.md|AGENTS.md]: inspect repository and generate concise project instructions."""
+    import shlex
+
+    try:
+        toks = shlex.split(arg) if arg.strip() else []
+    except ValueError as e:
+        return ui.warn(f"invalid /init arguments: {e}")
+
+    force = "--force" in toks or "-f" in toks
+    names = [t for t in toks if t not in ("--force", "-f")]
+    target_name = names[0] if names else "WAZA.md"
+    if Path(target_name).name != target_name or target_name not in ("WAZA.md", "AGENTS.md", "CLAUDE.md"):
+        return ui.warn("target must be WAZA.md, AGENTS.md, or CLAUDE.md in the workspace root")
+
+    target = Path.cwd() / target_name
+    if target.exists() and not force:
+        return ui.warn(f"{target_name} already exists — pass `/init --force {target_name}` to regenerate")
+
+    top_entries = sorted(p.name + ("/" if p.is_dir() else "") for p in Path.cwd().iterdir() if not p.name.startswith("."))[:40]
+    detected_test = _detect_test_cmd(Path.cwd())
+    test_hint = " ".join(detected_test) if detected_test else "(inspect project config)"
+    prompt = (
+        f"Inspect this repository (read key manifests like pyproject.toml, package.json, Cargo.toml, go.mod, Makefile, "
+        f"README, and CI workflows) and write a crisp, factual `{target_name}` in the workspace root.\n"
+        "Keep it under 80 lines, concrete and immediately useful for coding agents:\n"
+        "- Architecture & key directories\n"
+        "- Exact setup, build, test, and lint commands (verified from repo configs)\n"
+        "- Code conventions and common pitfalls\n"
+        "No generic boilerplate or filler.\n\n"
+        f"Top-level entries: {', '.join(top_entries)}\n"
+        f"Detected test runner: {test_hint}"
+    )
+    run_task(agent, ui, prompt)
+    if target.is_file():
+        agent._system_dirty = True
+        ui.dim(f"{target_name} ready — waza will load it automatically in this repo")
+
+
 def context_cmd(agent, ui):
     bd = agent.context_breakdown()
     pct = min(100, round(100 * bd["used"] / bd["budget"])) if bd["budget"] > 0 else 0
@@ -2598,7 +3156,15 @@ def command(agent, ui, line):
     if name == "/help":
         ui.help() if hasattr(ui, "help") else ui.say(help_text())
     elif name == "/tools":
-        ui.say(agent.session.listing() or "no tools made yet")
+        tools_slash_cmd(agent, ui, arg)
+    elif name == "/plan":
+        plan_cmd(agent, ui, arg)
+    elif name == "/review":
+        review_cmd(agent, ui, arg)
+    elif name == "/commit":
+        commit_cmd(agent, ui, arg)
+    elif name == "/init":
+        init_cmd(agent, ui, arg)
     elif name == "/usage":
         ui.say(usage_text(agent))
     elif name == "/cost":
@@ -3536,6 +4102,24 @@ def tools_cmd(args, home, policy=None, python=None):
             if error:
                 print("\n".join("     " + line for line in error.splitlines()[-6:]))
         return 1 if failed else 0
+    if cmd == "export" and rest:
+        try:
+            out_path = tools_export_file(tb, rest[0], rest[1] if len(rest) > 1 else "")
+        except (ValueError, FileNotFoundError, OSError) as e:
+            print(f"export failed: {e}", file=sys.stderr)
+            return 1
+        print(f"exported {rest[0]} to {out_path}")
+        return 0
+    if cmd == "import" and rest:
+        from .agent import BUILTIN, open_session
+
+        session = open_session(home, dict(BUILTIN), 600, policy, python)
+        try:
+            ok, name, msg = tools_import_file(session, rest[0])
+        finally:
+            session.close()
+        print(msg, file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 1
     print(USAGE, file=sys.stderr)
     return 2
 
@@ -3591,7 +4175,7 @@ def main(argv=None, *, _handoff_done=False):
             upd_args.append("now")
         return update_cmd(cli_ui, upd_args)
     home = find_home(a.home)
-    if a.command[:1] == ["tools"] and a.command[1:2] != ["test"]:
+    if a.command[:1] == ["tools"] and a.command[1:2] not in (["test"], ["import"]):
         return tools_cmd(a.command[1:], home)
     policy = None
     saved_bypass_policy = None
@@ -3723,7 +4307,7 @@ def main(argv=None, *, _handoff_done=False):
                         target_ui.dim(f"  {role}: {text}")
 
                 on_start = _announce_resume
-        if not headless:
+        if interactive_tty:
             prev_on_start = on_start
 
             def _on_start(target_ui):
@@ -3761,7 +4345,7 @@ def main(argv=None, *, _handoff_done=False):
         if attach:
             attach(agent)
         warm = getattr(agent.model, "warm", None)
-        if callable(warm):
+        if interactive_tty and callable(warm):
             import threading
 
             threading.Thread(target=warm, name="waza-sdk-warm", daemon=True).start()

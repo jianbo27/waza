@@ -27,7 +27,7 @@ waza --goal "make the tests pass"                 # rounds of work until a check
 waza -m openai/<model>            # any provider/model (default anthropic/claude-opus-5-5)
 waza -m magpie/<id>               # a model of magpie's gateway; waza models lists them
 waza --net                        # let sandboxed code use the network
-waza tools                        # the tools waza has made, most used first
+waza tools                        # list, show, test, rm, export, or sandbox-import made tools
 waza mcp                          # serve the namespace and the made tools over MCP (stdio)
 ```
 

@@ -2,7 +2,7 @@ import { expect, open, test } from "nsh/test";
 
 test("renders waza nsh TUI banner, status rail, and clears composer on submit", async () => {
   const app = await open("./App.tsx");
-  await app.waitFor("waza 0.0.0.1");
+  await app.waitFor("waza 0.0.0.2");
   await app.waitFor("█   █  ▄▀▀▄  ▀▀▀█  ▄▀▀▄");
   await app.waitFor("connecting…");
   await app.waitFor("ctx 0%");

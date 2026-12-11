@@ -44,7 +44,7 @@
         <code id="install-cmd">uv tool install waza</code>
         <button type="button" class="copy" data-copy="install-cmd">Copy</button>
       </div>
-      <p class="hero-links"><a href="https://github.com/jianbo27/waza">Source on GitHub</a> <a href="changelog.html">Changelog (v0.0.0.1)</a> <a href="https://github.com/jianbo27/waza/blob/main/docs/getting-started.md">Getting started</a></p>
+      <p class="hero-links"><a href="https://github.com/jianbo27/waza">Source on GitHub</a> <a href="changelog.html">Changelog (v0.0.0.2)</a> <a href="https://github.com/jianbo27/waza/blob/main/docs/getting-started.md">Getting started</a></p>
     </div>
     <img class="hero-art" src="assets/hero.jpg" width="1376" height="768" alt="A workshop shadow board: painted outlines of hand tools on a pegboard. Some outlines hold tools built from lines of code; others are empty, waiting for theirs.">
     </div>
@@ -166,7 +166,9 @@
         <dt><code>/sandbox net on</code></dt><dd>let code use the network; <code>/sandbox</code> shows the rules</dd>
         <dt><code>/swarm task</code></dt><dd>split a task across parallel sub-agents, each in its own sandbox</dd>
         <dt><code>/usage</code></dt><dd>tokens this session and all time, and code blocks per task over time</dd>
-        <dt><code>/tools</code></dt><dd>the made tools, most used first</dd>
+        <dt><code>/tools</code></dt><dd>inspect, test, retire, export, or sandbox-import saved tools at 0 tokens</dd>
+        <dt><code>/plan</code> · <code>/init</code></dt><dd>read-only planning mode (<code>/plan go</code> to execute) and automatic <code>WAZA.md</code> setup</dd>
+        <dt><code>/review</code> · <code>/commit</code></dt><dd>code review git diffs and draft Conventional Commits with explicit approval</dd>
         <dt><code>/model</code></dt><dd>switch to any Anthropic, OpenAI-compatible, or custom endpoint model</dd>
         <dt><code>/connect</code></dt><dd>add a built-in provider or any custom OpenAI / Anthropic URL and API key</dd>
         <dt><code>/resume</code> · <code>/fork</code> · <code>/search</code></dt><dd>restore, branch, or full-text search saved sessions and their namespaces</dd>

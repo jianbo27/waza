@@ -26,7 +26,7 @@ def _needs_handoff(args: list[str]) -> bool:
     cmd = pos[0]
     if cmd in _NO_WORKER_CMDS:
         return False
-    if cmd == "tools" and (len(pos) < 2 or pos[1] != "test"):
+    if cmd == "tools" and (len(pos) < 2 or pos[1] not in ("test", "import")):
         return False
     return True
 

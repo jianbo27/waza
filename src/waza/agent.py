@@ -323,7 +323,7 @@ def make_swarm(spec, home, flags=lambda: [], env=dict):
 
 
 def project_instructions(start=None, limit=20_000):
-    """AGENTS.md, else CLAUDE.md, in each directory from the git root down to start (the working directory)."""
+    """WAZA.md, else AGENTS.md, else CLAUDE.md, in each directory from the git root down to start."""
     from .sandbox import credential_paths
 
     here = Path(start or Path.cwd()).resolve()
@@ -333,7 +333,7 @@ def project_instructions(start=None, limit=20_000):
     cred_roots = credential_paths()
     found = []
     for d in reversed(dirs[: dirs.index(root) + 1] if root else [here]):
-        for name in ("AGENTS.md", "CLAUDE.md"):
+        for name in ("WAZA.md", "AGENTS.md", "CLAUDE.md"):
             cand = d / name
             if cand.is_symlink() or not cand.is_file():
                 continue
@@ -623,6 +623,7 @@ class Agent:
         self.active_skills: dict[str, Any] = {}
         self.pins: list[str] = []
         self.checkpoints: list[dict[str, Any]] = []
+        self.active_plan: dict[str, str] | None = None
         self.last_failure: dict[str, Any] | None = None
         self._sig_cache: tuple[int, bool, bool] | None = None
         self._say_count = 0
@@ -1084,6 +1085,7 @@ class Agent:
         self.last_said = ""
         self.goal = None
         self.checkpoints = []
+        self.active_plan = None
         self.compactions = 0
         self.last_failure = None
         self.pending_learn = None
