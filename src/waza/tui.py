@@ -457,6 +457,7 @@ class Tui:
         self._warmed = False
         self.agent = None
         self.spinner = None
+        self._waiting: Waiting | None = None
         self._stream_live = None
         self._stream_text: Text | None = None
         self.permission = "ask"  # ask | auto | bypass
@@ -1113,16 +1114,17 @@ class Tui:
         self.console.print(Text("new conversation; variables and tools stay", style=self.theme.faint))
 
     def help(self):
-        """/help: the commands, the arguments faint beside each."""
+        """/help: the commands, with compact left column so 80-col terminals never squeeze descriptions."""
         t = self.theme
         table = Table.grid(padding=(0, 2))
         table.add_column(no_wrap=True)
-        table.add_column(style=t.dim)
+        table.add_column()
         for cmd, text in COMMANDS.items():
             form, _, desc = text.partition("  ") if text.startswith(cmd) else (cmd, "", text)
             args = form[len(cmd) :].strip()
-            table.add_row(Text.assemble((cmd, t.accent), (f" {args}" if args else "", t.faint)), desc)
-        table.add_row(Text.assemble(("!<cmd>", t.accent)), "run a shell command locally (0 tokens)")
+            right = Text.assemble((f"{args}  ", t.faint), (desc, t.dim)) if args else Text(desc, style=t.dim)
+            table.add_row(Text(cmd, style=t.accent), right)
+        table.add_row(Text("!<cmd>", style=t.accent), Text("run a shell command locally (0 tokens)", style=t.dim))
         self.console.print(table)
 
     # --- output ---
@@ -1234,11 +1236,11 @@ class Tui:
             chars = data.get("chars", 0) if isinstance(data, dict) else 0
             if chars and self._stream_live is None:
                 now = time.monotonic()
-                if self.spinner is not None and isinstance(self.spinner.renderable, Waiting):
+                if self.spinner is not None and self._waiting is not None:
                     if now - self._last_spin_update >= 0.12:
                         self._last_spin_update = now
-                        self.spinner.renderable.verb = "Thinking"
-                        self.spinner.renderable.detail = f"reasoning · {chars:,} chars"
+                        self._waiting.verb = "Thinking"
+                        self._waiting.detail = f"reasoning · {chars:,} chars"
                 else:
                     self._last_spin_update = now
                     self._spin("Thinking", f"reasoning · {chars:,} chars")
@@ -1248,11 +1250,11 @@ class Tui:
             lines = data.get("lines", 1) if isinstance(data, dict) else 1
             idx = len(self.code_blocks) + 1
             now = time.monotonic()
-            if self.spinner is not None and isinstance(self.spinner.renderable, Waiting):
+            if self.spinner is not None and self._waiting is not None:
                 if lines <= 1 or now - self._last_spin_update >= 0.12:
                     self._last_spin_update = now
-                    self.spinner.renderable.verb = "Writing"
-                    self.spinner.renderable.detail = f"python #{idx} ({lines}L)"
+                    self._waiting.verb = "Writing"
+                    self._waiting.detail = f"python #{idx} ({lines}L)"
             else:
                 self._last_spin_update = now
                 self._spin("Writing", f"python #{idx} ({lines}L)")
@@ -1547,8 +1549,17 @@ class Tui:
         # No stdout redirection: a block prints into waza's capture, and a spinner stopped mid-block must not take it over.
         if self._work_start is None:
             self._work_start = time.monotonic()
+        if self.spinner is not None and self._waiting is not None:
+            self._waiting.verb = verb
+            self._waiting.detail = detail
+            return
+        if self.spinner is not None:
+            self.spinner.stop()
+            self.spinner = None
+        w = Waiting(verb, detail, start=self._work_start, color_system=self.console.color_system, theme=self.theme)
+        self._waiting = w
         self.spinner = Live(
-            Waiting(verb, detail, start=self._work_start, color_system=self.console.color_system, theme=self.theme),
+            w,
             console=self.console,
             refresh_per_second=16,
             transient=True,
@@ -1562,6 +1573,7 @@ class Tui:
         if self.spinner is not None:
             self.spinner.stop()
             self.spinner = None
+        self._waiting = None
 
 
 def format_elapsed(seconds):

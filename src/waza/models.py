@@ -292,6 +292,62 @@ def levels_for(spec):
 
 
 _listed = {}  # provider -> its model specs, read once per process
+_MODEL_CACHE_TTL = 1800.0  # 30 minutes
+
+
+def _model_cache_path():
+    from pathlib import Path
+
+    return Path.home() / ".cache" / "waza" / "models_cache.json"
+
+
+def _model_cache_key(provider: str) -> str:
+    try:
+        kw, _ = keys.credentials(provider)
+        base = str(kw.get("base_url") or "")
+    except Exception:
+        base = ""
+    return f"{provider}|{base}"
+
+
+def _read_disk_listing(provider: str) -> list[str] | None:
+    if provider == "magpie" or os.environ.get("WAZA_NO_MODEL_CACHE") == "1":
+        return None
+    p = _model_cache_path()
+    if p.is_symlink() or not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+        entry = data.get(_model_cache_key(provider)) if isinstance(data, dict) else None
+        if isinstance(entry, dict) and time.time() - float(entry.get("ts") or 0) <= _MODEL_CACHE_TTL:
+            specs = entry.get("specs")
+            if isinstance(specs, list) and specs:
+                return [str(s) for s in specs]
+    except (OSError, ValueError, TypeError):
+        pass
+    return None
+
+
+def _write_disk_listing(provider: str, specs: list[str]) -> None:
+    if provider == "magpie" or not specs or os.environ.get("WAZA_NO_MODEL_CACHE") == "1":
+        return
+    p = _model_cache_path()
+    if p.is_symlink():
+        return
+    try:
+        p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            data = json.loads(p.read_text(encoding="utf-8", errors="replace")) if p.is_file() else {}
+            if not isinstance(data, dict):
+                data = {}
+        except (OSError, ValueError):
+            data = {}
+        data[_model_cache_key(provider)] = {"ts": time.time(), "specs": specs}
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError:
+        pass
 
 
 def listing(provider, refresh=False):
@@ -300,6 +356,11 @@ def listing(provider, refresh=False):
         with _LISTED_LOCK:
             if provider in _listed:
                 return list(_listed[provider])
+        disk = _read_disk_listing(provider)
+        if disk is not None:
+            with _LISTED_LOCK:
+                _listed[provider] = disk
+            return list(disk)
     try:
         if provider == "magpie":
             from . import magpie
@@ -322,6 +383,7 @@ def listing(provider, refresh=False):
     specs = [f"{provider}/{i}" for i in ids]
     with _LISTED_LOCK:
         _listed[provider] = specs
+    _write_disk_listing(provider, specs)
     return list(specs)
 
 

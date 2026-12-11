@@ -307,7 +307,6 @@ def run_nsh_tui(agent, classic_ui, home=None, auto_download=True, on_start=None,
 
     def _watch():
         proc.wait()
-        srv.close()
         rpc_ui.handle_client_message({"type": "disconnected"})
 
     watcher = threading.Thread(target=_watch, daemon=True)

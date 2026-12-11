@@ -1171,7 +1171,10 @@ class Agent:
         crossing_to_host = old_sandboxed and policy is None
         if crossing_to_host:
             # Never unpickle or exec code from a sandboxed worker inside waza's unsandboxed host process.
-            blob, lost = None, ["(sandbox namespace cleared for host safety)"]
+            has_live_vars = bool(getattr(old, "transcript", None)) or (
+                getattr(old, "proc", None) is not None and (old.inventory() or "(empty)") != "(empty)"
+            )
+            blob, lost = None, (["(sandbox namespace cleared for host safety)"] if has_live_vars else [])
         else:
             try:
                 blob, lost = old.snapshot()

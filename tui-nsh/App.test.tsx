@@ -79,4 +79,9 @@ test("renders waza nsh TUI banner, status rail, and clears composer on submit", 
   await app.type("id:composer", "line2");
   expect(app.value("id:composer")).toBe("line1\nline2");
   await app.keyboard.press("ctrl+u");
+  // Single-Enter execution on incomplete instant slash command clears composer immediately.
+  await app.type("id:composer", "/hel");
+  await app.waitFor("/help");
+  await app.submit("id:composer");
+  expect(app.value("id:composer")).toBe("");
 });

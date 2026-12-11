@@ -122,7 +122,10 @@ class MultimodalImageTests(unittest.TestCase):
                     "_label": "clipboard.png",
                     "_bytes": len(_TINY_PNG),
                 }
-                with mock.patch.object(cli, "_read_clipboard_image", return_value=(fake_blk, None)):
+                with (
+                    mock.patch.object(cli, "_read_clipboard_image", return_value=(fake_blk, None)),
+                    mock.patch.object(cli, "_read_clipboard_text", return_value=None),
+                ):
                     ui.handle_client_message({"type": "paste_image"})
                     # Wait briefly for paste daemon thread
                     import time

@@ -748,13 +748,13 @@ class RpcUi:
         return via or ("nsh clipboard" if sent else None)
 
     def _stream_interval(self) -> float:
-        # Adaptive single-stage coalescing keeps short replies at 30fps and bounds long Markdown re-parse CPU.
+        # Multiples of 16ms align cleanly with nsh-tui-host's 60Hz paint clock without beat-frequency jitter.
         n = self._stream_chars
         if n < 4000:
-            return 0.033
-        if n < 12000:
-            return 0.050
-        return 0.066
+            return 0.016
+        if n < 16000:
+            return 0.032
+        return 0.048
 
     def _stream_flush_loop(self):
         while True:
@@ -1062,9 +1062,15 @@ class RpcUi:
         self.server.send({"type": "clear", "status": self._status_payload()})
 
     def help(self):
-        from .cli import help_text
-
-        self.say(help_text())
+        # Emit compact 10-command chunks so 80-col layouts stay readable and PageUp/PageDown reaches every command.
+        items = list(COMMANDS.items())
+        items.append(("!<cmd>", "!<cmd>  run a shell command directly in the workspace (0 tokens)"))
+        for i in range(0, len(items), 10):
+            lines = []
+            for cmd, text in items[i : i + 10]:
+                form, _, desc = text.partition("  ") if text.startswith(cmd) else (cmd, "", text)
+                lines.append(f"{form} — {desc}" if len(form) > 22 else f"{form:22}  {desc}")
+            self.say("\n".join(lines))
 
     def set_theme(self, name):
         self.theme = themes.get(name)

@@ -1007,8 +1007,13 @@ def sandbox_description(agent, permission: str = "ask") -> tuple[str, str, bool]
         desc = f"{cname} cloud sandbox{tmpl}" + (f" · {sid[:12]}" if sid else "")
     else:
         net = "network allowed" if pol.network else "no network"
-        dirs = ", ".join(tilde(p) for p in pol.write) or "temp only"
-        desc = f"sandboxed · writes in {dirs} and temp · {net}"
+        if not pol.write:
+            scope = "temp only"
+        elif len(pol.write) <= 2:
+            scope = "workspace + tools" if len(pol.write) == 2 else tilde(pol.write[0])
+        else:
+            scope = f"workspace + {len(pol.write) - 1} dirs"
+        desc = f"sandboxed · {scope} · {net}"
     label = pol.label() if agent.policy is None else sandbox_label(agent)
     return label, desc, True
 
@@ -4744,8 +4749,20 @@ def model_picker(agent, ui, provider=None):
     from . import magpie
 
     notes = {f"magpie/{m['id']}": m.get("magpie_label") or m.get("display_name") or "" for m in magpie.cached()}
+    providers = [provider] if provider else keys.connected()
+    uncached = [p for p in providers if p not in models._listed]
+    if uncached:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with _busy(ui):
+            ui.event("working", ("Loading", "models"))
+            if len(uncached) == 1:
+                models.listing(uncached[0])
+            else:
+                with ThreadPoolExecutor(max_workers=min(6, len(uncached))) as pool:
+                    list(pool.map(models.listing, uncached))
     rows = []
-    for p in [provider] if provider else keys.connected():
+    for p in providers:
         for spec in models.listing(p):
             levels = models.levels_for(spec) or None
             level = None

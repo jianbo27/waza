@@ -641,6 +641,74 @@ class GoalAndOutputFixesTest(unittest.TestCase):
         self.assertEqual(skipped, [])
         self.assertIn("keep this line", kept)
 
+    def test_wave1_smoothness_regressions(self):
+        """Classic TUI spinner leak, empty-sandbox bypass transfer, RpcUi.help chunking, and model listing cache."""
+        import io
+        from rich.console import Console
+        from waza import models
+        from waza.models import Reply
+        from waza.rpc import RpcUi
+        from waza.sandbox import Policy
+        from waza.tui import Tui
+
+        # 1. Classic Tui stream_thinking / stream_code must NOT leak Rich Live instances onto console._live_stack.
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ui = Tui(root / ".waza")
+            ui.console = Console(file=buf, force_terminal=True, width=80, color_system=None)
+            ui.event("thinking", None)
+            ui.event("stream_thinking", "a" * 50)
+            ui.event("stream_thinking", "b" * 100)
+            ui.event("stream_code", {"lines": 3})
+            ui.event("stream_code", {"lines": 8})
+            self.assertEqual(len(ui.console._live_stack), 1)
+            ui._stop()
+            self.assertEqual(len(ui.console._live_stack), 0)
+
+            # 2. Classic Tui /help at 80 cols must not put long blank chasms (cmd col stays compact).
+            buf.seek(0)
+            buf.truncate(0)
+            ui.help()
+            help_out = buf.getvalue()
+            self.assertIn("/sandbox", help_out)
+            self.assertIn("!<cmd>", help_out)
+
+            # 3. Switching fresh empty sandbox -> bypass reports zero lost variables.
+            agent = Agent(lambda s, m, **kw: Reply("ok"), home=root / ".waza", learn=False, sandbox=Policy.default(root))
+            try:
+                lost = agent.set_sandbox(None)
+                self.assertEqual(lost, [])
+            finally:
+                agent.close()
+
+            # 4. RpcUi.help() splits long command list into multiple compact say chunks.
+            sent = []
+            srv = mock.MagicMock()
+            srv.send.side_effect = sent.append
+            rpc = RpcUi(srv, home=root / ".waza")
+            rpc.help()
+            say_msgs = [m for m in sent if m.get("type") == "say"]
+            self.assertGreaterEqual(len(say_msgs), 3)
+            self.assertIn("/help", say_msgs[0]["text"])
+            self.assertIn("!<cmd>", say_msgs[-1]["text"])
+
+            # 5. models.listing() disk cache roundtrip avoids hitting network on warm reads.
+            cache_file = root / "models_cache.json"
+            with (
+                mock.patch.object(models, "_model_cache_path", return_value=cache_file),
+                mock.patch.dict(os.environ, {"WAZA_NO_MODEL_CACHE": ""}, clear=False),
+            ):
+                with models._LISTED_LOCK:
+                    models._listed.pop("openai", None)
+                models._write_disk_listing("openai", ["openai/gpt-5", "openai/gpt-5-mini"])
+                self.assertTrue(cache_file.exists())
+                # Clearing in-memory cache still serves straight from disk without network/SDK calls.
+                cached = models.listing("openai")
+                self.assertEqual(cached, ["openai/gpt-5", "openai/gpt-5-mini"])
+                with models._LISTED_LOCK:
+                    models._listed.pop("openai", None)
+
 
 if __name__ == "__main__":
     unittest.main()

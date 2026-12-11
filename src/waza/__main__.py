@@ -51,7 +51,18 @@ def main(argv=None):
 
     from .cli import main as cli_main
 
-    return cli_main(argv, _handoff_done=handoff_done)
+    rc = cli_main(argv, _handoff_done=handoff_done)
+    if argv is None and sys.stdout.isatty():
+        # Interactive CLI already closed agent/worker/TUI cleanly; skip 60-125ms CPython teardown of anthropic/pydantic/httpx.
+        import os
+
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except OSError:
+            pass
+        os._exit(int(rc or 0))
+    return rc
 
 
 if __name__ == "__main__":
