@@ -49,9 +49,39 @@
 <section class="releases paper" aria-label="Release notes">
   <div class="wrap">
 
+    <article class="release" id="v0.0.0.3">
+      <div class="release-meta">
+        <h2 class="release-ver"><a href="#v0.0.0.3">v0.0.0.3</a><span class="release-latest">latest</span></h2>
+        <time datetime="2026-12-11">2026-12-11</time>
+        <p class="release-links">
+          <a href="https://github.com/jianbo27/waza/releases/tag/v0.0.0.3">GitHub tag</a>
+          <a href="https://pypi.org/project/waza/0.0.0.3/">PyPI</a>
+        </p>
+      </div>
+      <div class="release-body">
+        <div class="change-group">
+          <h3>Added</h3>
+          <ul>
+            <li><strong>Direct image paste &amp; drag-and-drop</strong>: press <code>Ctrl+V</code> / <code>Alt+V</code> or drop image paths directly into the prompt to attach screenshots for multimodal turns.</li>
+            <li><strong>Persistent memory (<code>/memory</code>)</strong>: store project-scoped and global notes across sessions in <code>.waza/memory.json</code> and <code>~/.waza/memory.json</code>.</li>
+            <li><strong>MCP client (<code>/mcp</code>)</strong>: connect external MCP servers and call their tools directly from Python blocks.</li>
+            <li><strong>Git worktrees (<code>/worktree</code>)</strong>: create, switch, and clean up isolated git worktrees for parallel tasks.</li>
+          </ul>
+        </div>
+        <div class="change-group">
+          <h3>Fixed &amp; Improved</h3>
+          <ul>
+            <li><strong>Zero-flash streaming &amp; viewport scrolling</strong>: stream into the tail timeline item in-place to eliminate blank flashes on long answers; <code>PageUp</code>/<code>PageDown</code> now scroll smoothly through tall outputs by viewport height.</li>
+            <li><strong>Input, completion &amp; exit speed</strong>: fixed <code>Ctrl+J</code> newlines and <code>Ctrl+V</code> text paste in <code>nsh-tui-host</code>, fixed <code>@file</code> Tab completion corruption, added single-Enter execution for slash commands, cached <code>/model</code> listings on disk with parallel fetching, fixed Classic TUI spinner leaks, and cut <code>Ctrl+D</code> exit latency to ~16ms.</li>
+            <li><strong>Goal, resume &amp; 80-col polish</strong>: fixed <code>/goal clear</code> stopping active runs cleanly, fixed <code>/resume</code> full history hydration, removed empty-sandbox bypass false warnings, and tightened 80-column layouts.</li>
+          </ul>
+        </div>
+      </div>
+    </article>
+
     <article class="release" id="v0.0.0.2">
       <div class="release-meta">
-        <h2 class="release-ver"><a href="#v0.0.0.2">v0.0.0.2</a><span class="release-latest">latest</span></h2>
+        <h2 class="release-ver"><a href="#v0.0.0.2">v0.0.0.2</a></h2>
         <time datetime="2026-12-10">2026-12-10</time>
         <p class="release-links">
           <a href="https://github.com/jianbo27/waza/releases/tag/v0.0.0.2">GitHub tag</a>

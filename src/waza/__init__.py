@@ -1,6 +1,6 @@
 """waza: an agent that acts in Python and makes its own tools."""
 
-__version__ = "0.0.0.2"
+__version__ = "0.0.0.3"
 __all__ = ["Agent", "Goal", "Reply", "Result", "Session", "Toolbox", "__version__"]
 
 _LAZY = {

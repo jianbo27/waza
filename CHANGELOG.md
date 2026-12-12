@@ -2,6 +2,19 @@
 
 All notable changes to **waza** are documented here and published to the [GitHub Pages changelog](https://jianbo27.github.io/waza/changelog.html).
 
+## [0.0.0.3] - 2026-12-11
+
+### Added
+- **Direct multimodal image paste & drag-and-drop**: Press `Ctrl+V` / `Alt+V` or drop image paths directly into the prompt to stage images for Anthropic and OpenAI turns without a separate slash command.
+- **Persistent project & global memory (`/memory`)**: Save, list, and remove durable notes across sessions in `.waza/memory.json` and `~/.waza/memory.json`.
+- **MCP client integration (`/mcp`)**: Connect external MCP servers and invoke their tools directly from Python blocks.
+- **Git worktree isolation (`/worktree`)**: Spin up, switch, and clean up isolated git worktrees for parallel tasks.
+
+### Fixed & Improved
+- **Zero-flash streaming & viewport scrolling**: Stream directly into the tail timeline item in-place to eliminate full-viewport blank flashes on tall `stream → answer` and `stream → action` transitions; `PageUp`/`PageDown` now scroll by viewport height so middle lines of long answers are smoothly reachable.
+- **Input, completion & exit speed**: Fixed `Ctrl+J` multiline input and `Ctrl+V` text paste in `nsh-tui-host`, fixed `@file` Tab completion trailing-character corruption, enabled single-Enter execution for zero-arg/picker slash commands, kept composer and completion popup persistently mounted, added 30-minute disk caching + parallel fetching for `/model`, fixed Classic TUI `Live` spinner leaks, and cut `Ctrl+D` exit latency to ~16ms.
+- **Goal, resume & 80-col polish**: Fixed `/goal clear` stopping active loops without overwriting output, fixed `/resume` hydrating full history, removed empty-sandbox bypass false warnings, and tightened 80-column `/help` and status rail layouts.
+
 ## [0.0.0.2] - 2026-12-10
 
 ### Added

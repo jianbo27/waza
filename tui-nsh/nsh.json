@@ -1,7 +1,7 @@
 {
   "name": "waza",
   "id": "io.github.jianbo27.waza",
-  "version": "0.0.0.2",
+  "version": "0.0.0.3",
   "capabilities": {
     "network": {
       "hosts": ["127.0.0.1"]
