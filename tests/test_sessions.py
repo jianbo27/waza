@@ -13,6 +13,7 @@ from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
 import test_review_isolation  # noqa: F401 - private HOME for the test run
+from aging import age
 
 from waza import Agent, sessions
 from waza.cli import chat
@@ -191,15 +192,24 @@ class SessionsTest(unittest.TestCase):
         a.run("saved normally")
         sid1 = a.session_id
         a.close()
+        folder = sessions.directory(self.home)
         self.assertEqual([s["id"] for s in sessions.list_sessions(self.home)], [sid1])
 
+        def settle():
+            # Age the folder and index (not the session files, which would rewrite the index) and let the listing
+            # cache that state, so the next external change gets a newer folder mtime even on coarse-clock kernels.
+            age(folder / sessions._INDEX_FILE, folder)
+            sessions.list_sessions(self.home)
+
         # Externally dropped file (bypassing save()) is discovered and indexed cleanly
-        ext = sessions.directory(self.home) / "ext-session.json"
+        settle()
+        ext = folder / "ext-session.json"
         ext.write_text(json.dumps({"id": "ext-session", "title": "external", "tasks": ["external"], "messages": []}))
         ids = [s["id"] for s in sessions.list_sessions(self.home)]
         self.assertIn("ext-session", ids)
 
         # External deletion is reconciled cleanly
+        settle()
         ext.unlink()
         self.assertEqual([s["id"] for s in sessions.list_sessions(self.home)], [sid1])
 

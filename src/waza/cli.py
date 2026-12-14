@@ -559,6 +559,25 @@ def _extract_pasted_image_paths(
     return ("Inspect the attached image." if len(images) == 1 else "Inspect the attached images."), images, labels, warnings
 
 
+def _is_regular_file(path: Path) -> bool:
+    """Path.is_file(), except that an error other than "no such file" raises instead of reading as False.
+
+    Up to 3.13, Path.is_file() raised PermissionError for a file in an unreadable directory; 3.14 returns False for
+    every OSError, which would drop such a mention silently instead of warning about it. ENAMETOOLONG counts as missing
+    so a long @word in prose doesn't warn."""
+    import errno
+    import stat
+
+    try:
+        return stat.S_ISREG(path.stat().st_mode)
+    except OSError as e:
+        if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP, errno.ENAMETOOLONG):
+            return False
+        raise
+    except ValueError:  # embedded NUL
+        return False
+
+
 def expand_at_mentions_full(text, cwd=None, *, existing_images: int = 0, detect_dragged: bool = True):
     """Resolve workspace `@path`, `@path:start-end`, `@image.png`, and dragged/pasted image paths.
 
@@ -595,13 +614,13 @@ def expand_at_mentions_full(text, cwd=None, *, existing_images: int = 0, detect_
             try:
                 raw_target = root / rel_str
                 target = raw_target.resolve()
-                if not target.is_file():
+                if not _is_regular_file(target):
                     trimmed = cand.rstrip(",.;:)]?!")
                     if trimmed and trimmed != cand:
                         rel_str, line_range = _resolve_candidate(trimmed)
                         raw_target = root / rel_str
                         target = raw_target.resolve()
-                if not target.is_file():
+                if not _is_regular_file(target):
                     continue
                 symlinked = raw_target.is_symlink()
             except (OSError, RuntimeError, ValueError) as e:  # e.g. a mention inside an unreadable directory

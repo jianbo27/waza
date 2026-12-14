@@ -94,6 +94,8 @@ nsh build --release tui-nsh -o src/waza/nsh_tui          # rebuild embedded nsh 
 
 The sandbox tests run where a sandbox is available: macOS, or Linux with `bwrap` installed.
 
+Before pushing to `main` or tagging a release, run `scripts/ci_local.sh`. It runs what CI runs: the tests on every Python version in the CI matrix, on this machine and on Linux in Docker (as a non-root user, with bubblewrap working), plus the type, lint, wheel and nsh checks. It takes about three minutes; `--no-docker` skips the Linux runs.
+
 ## License
 
 Apache-2.0

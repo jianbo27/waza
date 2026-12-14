@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 import test_review_isolation  # noqa: F401 - private HOME for the test run
+from aging import age_tree
 
 from waza import Agent, cli, compact, keys, models, rpc, sandbox, sessions, skills
 from waza.agent import make_swarm, sh
@@ -469,6 +470,7 @@ class RpcTuiCliFixesTest(unittest.TestCase):
             root = Path(d) / ".waza" / "skills"
             sub = root / "my-skill"
             sub.mkdir(parents=True)
+            age_tree(d)  # so writing SKILL.md below changes sub's mtime even on coarse-clock kernels
             skills._DISCOVER_CACHE.clear()
             self.assertEqual(skills.discover(cwd=d, home=d), [])
             # Now add SKILL.md inside the pre-existing subdirectory

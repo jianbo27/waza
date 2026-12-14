@@ -2,7 +2,9 @@
 
 Every test module imports this module before waza. On import it points HOME at a private temporary directory for the
 whole process, drops the variables that would redirect waza to the real config or cache (XDG_CONFIG_HOME,
-XDG_CACHE_HOME, WAZA_HOME, ...), and turns off automatic update checks. `unittest discover -s tests` imports test
+XDG_CACHE_HOME, WAZA_HOME, ...) or force colour output on (FORCE_COLOR, PYTHON_COLORS, CLICOLOR_FORCE; CI sets none of
+them, and Python 3.14's argparse and unittest colour their output when they are set), and turns off automatic update
+checks. `unittest discover -s tests` imports test
 modules as top-level modules and never runs tests/__init__.py, so the import in each module is what makes this work.
 """
 
@@ -17,7 +19,16 @@ import unittest
 from pathlib import Path
 
 _MARK = "WAZA_TEST_HOME"
-_UNSET = ("XDG_CONFIG_HOME", "XDG_CACHE_HOME", "WAZA_HOME", "WAZA_SKILLS_DIRS", "ANTHROPIC_CONFIG_DIR")
+_UNSET = (
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "WAZA_HOME",
+    "WAZA_SKILLS_DIRS",
+    "ANTHROPIC_CONFIG_DIR",
+    "FORCE_COLOR",
+    "PYTHON_COLORS",
+    "CLICOLOR_FORCE",
+)
 
 
 def isolate_home() -> Path:

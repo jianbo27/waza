@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 import test_review_isolation  # noqa: F401 - private HOME for the test run
+from aging import age_tree
 
 from waza import Agent, cli, compact, models, sandbox, skills, themes
 from waza.models import Mock
@@ -100,6 +101,7 @@ class PerfOptimizationsV070Test(unittest.TestCase):
             s1.mkdir(parents=True)
             f1 = s1 / "SKILL.md"
             f1.write_text("---\nname: alpha\ndescription: v1\n---\nbody1\n", encoding="utf-8")
+            age_tree(root)  # so adding beta below changes the skills dir mtime even on coarse-clock kernels
             first = skills.discover(cwd=root, home=root / "h")
             self.assertEqual([(s.name, s.description) for s in first], [("alpha", "v1")])
             # Warm hit returns same list without scandir

@@ -14,6 +14,7 @@ from prompt_toolkit.utils import get_cwidth
 from rich.console import Console
 
 import test_review_isolation  # noqa: F401 - private HOME for the test run
+from aging import age_tree
 
 from waza import Agent, skills
 from waza.cli import Ui, command
@@ -189,6 +190,7 @@ class V040FeaturesAndPerfTest(unittest.TestCase):
             sdir = root / ".waza" / "skills" / "one"
             sdir.mkdir(parents=True)
             (sdir / "SKILL.md").write_text("---\nname: one\ndescription: first\n---\nbody\n")
+            age_tree(root)  # so adding "two" below changes the skills dir mtime even on coarse-clock kernels
             first = skills.discover(cwd=root, home=root)
             self.assertEqual([s.name for s in first], ["one"])
             # Cached hit

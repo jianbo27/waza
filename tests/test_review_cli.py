@@ -1,5 +1,6 @@
 import base64
 import contextlib
+import errno
 import io
 import json
 import os
@@ -201,6 +202,31 @@ class MentionPermissionTests(unittest.TestCase):
             self.assertTrue(any("PermissionError" in w for w in ui.warned), ui.warned)
         finally:
             agent.close()
+
+
+class MentionStatErrorTests(unittest.TestCase):
+    """The same checks as MentionPermissionTests without chmod, so they run as root and on every OS and Python.
+
+    Python 3.14 made Path.is_file() return False for every OSError; code that relied on it raising PermissionError
+    dropped an unreadable mention silently, and only Linux CI on 3.14 noticed."""
+
+    def test_a_permission_error_warns_instead_of_dropping_the_mention(self):
+        real_stat = Path.stat
+
+        def stat(path, *args, **kwargs):
+            if path.name == "a.txt":
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return real_stat(path, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(Path, "stat", stat):
+            out, labels, warns, _ = cli.expand_at_mentions_full("please read @locked/a.txt", cwd=d)
+        self.assertEqual((out, labels), ("please read @locked/a.txt", []))
+        self.assertTrue(any("cannot read @locked/a.txt" in w for w in warns), warns)
+
+    def test_missing_and_overlong_mentions_stay_silent(self):
+        with tempfile.TemporaryDirectory() as d:
+            _, labels, warns, _ = cli.expand_at_mentions_full("ask @nobody about @" + "x" * 300, cwd=d)
+        self.assertEqual((labels, warns), ([], []))
 
 
 class OneShotWarningTests(unittest.TestCase):
