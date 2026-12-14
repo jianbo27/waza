@@ -14,6 +14,8 @@ import time
 import unittest
 from pathlib import Path
 
+import test_review_isolation  # noqa: F401 - private HOME for the test run
+
 from waza import __main__ as waza_main
 from waza import __version__, handoff, rpc, skills, toolbox, tui, worker
 from waza.agent import _StreamFilter
@@ -164,6 +166,7 @@ class PerfOptimizationTests(unittest.TestCase):
     def test_classic_tui_streaming_appends_in_place_and_warms_model(self):
         from prompt_toolkit.input import DummyInput
         from prompt_toolkit.output import DummyOutput
+        from rich.console import Console
         from waza.agent import Agent
         from waza.models import Mock
 
@@ -176,9 +179,8 @@ class PerfOptimizationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             a = Agent(model=_WarmModel(["ok"]), home=Path(d), sandbox=False)
             try:
-                classic = tui.Tui(Path(d), input=DummyInput(), output=DummyOutput())
-                with contextlib.redirect_stdout(io.StringIO()):
-                    classic.banner(a)
+                classic = tui.Tui(Path(d), input=DummyInput(), output=DummyOutput(), console=Console(file=io.StringIO()))
+                classic.banner(a)
                 self.assertTrue(warmed.wait(timeout=1.0))
 
                 classic.event("stream", "hello ")
@@ -436,6 +438,7 @@ class PerfOptimizationTests(unittest.TestCase):
         import linecache
         from waza.repl import Repl
 
+        linecache.cache.pop("<block 1>", None)
         r = Repl(timeout=5)
         try:
             r.run("x = 1 + 2")

@@ -245,7 +245,7 @@ def run_nsh_tui(agent, classic_ui, home=None, auto_download=True, on_start=None,
         cached_upd = _updater.cached_update()
         if cached_upd:
             rpc_ui._update_latest = str(cached_upd.get("latest") or "")
-            rpc_ui._update_command = str(cached_upd.get("command") or "")
+            rpc_ui._update_command = str(cached_upd.get("command_display") or cached_upd.get("command") or "")
             rpc_ui._update_notes = str(cached_upd.get("notes") or "")
         env["WAZA_TUI_INIT"] = _json.dumps(rpc_ui._status_payload(), separators=(",", ":"), ensure_ascii=False)
     except Exception:
@@ -308,6 +308,7 @@ def run_nsh_tui(agent, classic_ui, home=None, auto_download=True, on_start=None,
     def _watch():
         proc.wait()
         rpc_ui.handle_client_message({"type": "disconnected"})
+        srv.close()
 
     watcher = threading.Thread(target=_watch, daemon=True)
     watcher.start()

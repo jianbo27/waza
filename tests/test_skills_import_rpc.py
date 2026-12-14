@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+import test_review_isolation  # noqa: F401 - private HOME for the test run
+
 from waza import Agent, importers, models, skills
 from waza.agent import is_preamble
 from waza.cli import Ui, command, sandbox_cmd

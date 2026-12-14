@@ -11,6 +11,8 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
+import test_review_isolation  # noqa: F401 - private HOME for the test run
+
 from waza import Agent, config, themes
 from waza.cli import chat
 from waza.models import Mock

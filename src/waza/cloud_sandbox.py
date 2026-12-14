@@ -614,8 +614,16 @@ def __waza_wrap_tool(name, fn):
     return _wrapped
 
 
+def __waza_tool_env():
+    env = dict(__WAZA_BUILTINS__)
+    for tname in __WAZA_TOOLS__:
+        if tname in __WAZA_NS__:
+            env[tname] = __WAZA_NS__[tname]
+    return env
+
+
 def __waza_load_tool(name, source):
-    ns = {}
+    ns = __waza_tool_env()
     exec(compile(source, f"<tool:{name}>", "exec"), ns)
     fn = ns.get(name)
     if callable(fn):
@@ -635,7 +643,7 @@ def __waza_make_tool(fn, test, force=False, new=False):
         test_code = t_src + f"\n{test.__name__}()\n"
     else:
         test_code = __textwrap.dedent(str(test))
-    isolated = {}
+    isolated = __waza_tool_env()
     exec(compile(fn_src, f"<tool:{name}>", "exec"), isolated)
     exec(compile(test_code, f"<test:{name}>", "exec"), isolated)
     __WAZA_TOOLS__[name] = fn_src
@@ -678,7 +686,8 @@ def __waza_record_defs(code):
     lines = code.splitlines()
     for node in tree.body:
         if isinstance(node, (__ast.FunctionDef, __ast.AsyncFunctionDef, __ast.ClassDef)):
-            seg = "\n".join(lines[node.lineno - 1 : getattr(node, "end_lineno", node.lineno)])
+            start = min([d.lineno for d in getattr(node, "decorator_list", ())] + [node.lineno])
+            seg = "\n".join(lines[start - 1 : getattr(node, "end_lineno", node.lineno)])
             if seg:
                 __WAZA_SOURCES__[node.name] = seg
 
@@ -852,7 +861,7 @@ class CloudSession:
                 self._booted = True
                 self._load_tools_into_remote()
                 if self.transcript:
-                    self.archive(list(self.transcript))
+                    self._push_archive(self.transcript)
             except BaseException:
                 self._booted = False
                 if created_driver and self._driver is not None:
@@ -874,7 +883,9 @@ class CloudSession:
             except OSError:
                 continue
             b64 = base64.b64encode(src.encode("utf-8")).decode("ascii")
-            chunks.append(f"__waza_load_tool({name!r}, __b64.b64decode({b64!r}).decode('utf-8'))")
+            chunks.append(
+                f"try:\n    __waza_load_tool({name!r}, __b64.b64decode({b64!r}).decode('utf-8'))\nexcept Exception:\n    pass"
+            )
         if chunks:
             self._driver.exec_python("\n".join(chunks), timeout=60)
 
@@ -884,8 +895,12 @@ class CloudSession:
             return None, out
         tail = out[idx + len(self._sentinel) :].splitlines()
         raw = tail[0] if tail else ""
+        extra_tail = "\n".join(tail[1:]).strip("\n")
+        prefix = out[:idx]
+        if extra_tail:
+            prefix = (prefix.rstrip("\n") + "\n" + extra_tail).lstrip("\n")
         try:
-            return json.loads(raw), out[:idx]
+            return json.loads(raw), prefix
         except ValueError:
             return None, out
 
@@ -903,11 +918,12 @@ class CloudSession:
                 return err_msg, False, None
             self.error = payload.get("error") or (raw_err.strip() if raw_err else None)
             for rec in payload.get("made") or ():
+                if not isinstance(rec, dict):
+                    continue
                 name = str(rec.get("name") or "")
                 source = str(rec.get("source") or "")
                 test_src = str(rec.get("test") or "assert True")
-                if name and name.isidentifier() and not name.startswith(("_", "test_")) and source:
-                    self._save_verified_tool(name, source, test_src)
+                if self._save_verified_tool(name, source, test_src):
                     self.made[name] = True
                     if name not in self.new:
                         self.new.append(name)
@@ -983,22 +999,43 @@ class CloudSession:
             payload, _ = self._parse_sentinel(out)
             return str(payload.get("inv") or "") if payload else ""
 
+    def _push_archive(self, items) -> None:
+        if not self._booted or self._driver is None or not items:
+            return
+        b64 = base64.b64encode(json.dumps(list(items), ensure_ascii=False, default=str).encode("utf-8")).decode("ascii")
+        self._driver.exec_python(
+            f"__WAZA_TRANSCRIPT__.extend(__json.loads(__b64.b64decode({b64!r}).decode('utf-8')))",
+            timeout=30,
+        )
+
     def archive(self, items) -> None:
         self.transcript.extend(items)
         with self._lock:
-            if not self._booted or self._driver is None:
-                return
-            b64 = base64.b64encode(json.dumps(list(items), ensure_ascii=False, default=str).encode("utf-8")).decode("ascii")
-            self._driver.exec_python(
-                f"__WAZA_TRANSCRIPT__.extend(__json.loads(__b64.b64decode({b64!r}).decode('utf-8')))",
-                timeout=30,
-            )
+            self._push_archive(items)
 
-    def _save_verified_tool(self, name: str, source: str, test_src: str) -> None:
-        """Persist a cloud-verified tool to local ~/.waza/tools without executing untrusted code on the host."""
+    def _save_verified_tool(self, name: str, source: str, test_src: str) -> bool:
+        """Persist a cloud-verified tool to local ~/.waza/tools after strict static AST validation on the host."""
+        import ast
+        import keyword
+
+        reserved = {*self.host, "sh", "read", "edit", "read_many", "find_files", "grep", "edit_many", "make_tool", "find_tools", "submit", "transcript", "parallel", "bg", "jobs", "wait", "cancel_job"}
+        if not name or not name.isidentifier() or keyword.iskeyword(name) or name.startswith(("_", "test_")) or name in reserved:
+            return False
+        if not source or not source.strip():
+            return False
+        # Validate statically via AST so an untrusted cloud payload cannot plant broken syntax or top-level exec code.
+        try:
+            src_tree = ast.parse(source)
+            ast.parse(test_src or "assert True")
+        except SyntaxError:
+            return False
+        if len(src_tree.body) != 1 or not isinstance(src_tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)) or src_tree.body[0].name != name:
+            return False
         text = render(name, source, test_src)
         self.toolbox.root.mkdir(parents=True, exist_ok=True)
         dest = self.toolbox.path(name)
+        if dest.is_symlink():
+            return False
         fd, tmp_s = tempfile.mkstemp(dir=self.toolbox.root, prefix=f".{name}.", suffix=".py.tmp")
         tmp = Path(tmp_s)
         try:
@@ -1016,6 +1053,7 @@ class CloudSession:
             entry["updated"] = now
 
         self.toolbox._update(bump)
+        return True
 
     def own(self) -> set[str]:
         """Names in the remote namespace that waza put there."""
@@ -1027,10 +1065,60 @@ class CloudSession:
         retired = self.toolbox.end_task()
         for name in retired:
             self.made.pop(name, None)
+        if retired:
+            with self._lock:
+                if self._booted and self._driver is not None:
+                    drop = "\n".join(
+                        f"__WAZA_NS__.pop({n!r}, None)\n__WAZA_TOOLS__.pop({n!r}, None)" for n in retired
+                    )
+                    try:
+                        self._driver.exec_python(drop, timeout=15)
+                    except Exception:
+                        pass
         return used, retired
 
     def tool_schemas(self) -> list[dict[str, Any]]:
-        return []
+        """Build MCP tool schemas statically via AST inspection without executing untrusted tool code on the host."""
+        import ast
+
+        _TYPE_MAP = {"str": "string", "int": "integer", "float": "number", "bool": "boolean", "list": "array", "dict": "object"}
+        schemas: list[dict[str, Any]] = []
+        for name in self.toolbox.names():
+            if name not in self.made:
+                continue
+            try:
+                src = self.toolbox.read_tool(name)
+                tree = ast.parse(src)
+            except (OSError, UnicodeDecodeError, SyntaxError):
+                continue
+            fn = next((n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name), None)
+            if fn is None:
+                continue
+            doc = (ast.get_docstring(fn) or "").strip() or name
+            args_all = [*fn.args.posonlyargs, *fn.args.args]
+            n_req = len(args_all) - len(fn.args.defaults)
+            props: dict[str, Any] = {}
+            required: list[str] = []
+            for idx, arg in enumerate(args_all):
+                ann = ast.unparse(arg.annotation) if arg.annotation is not None else ""
+                jtype = _TYPE_MAP.get(ann)
+                props[arg.arg] = {"type": jtype} if jtype else {}
+                if idx < n_req:
+                    required.append(arg.arg)
+            for arg, default in zip(fn.args.kwonlyargs, fn.args.kw_defaults, strict=True):
+                ann = ast.unparse(arg.annotation) if arg.annotation is not None else ""
+                jtype = _TYPE_MAP.get(ann)
+                props[arg.arg] = {"type": jtype} if jtype else {}
+                if default is None:
+                    required.append(arg.arg)
+            schemas.append(
+                {
+                    "name": name,
+                    "description": doc,
+                    "inputSchema": {"type": "object", "properties": props, "required": required},
+                }
+            )
+        return schemas
 
     def call_tool(self, name: str, args: dict[str, Any]) -> tuple[str, bool]:
         if name not in self.made or not name.isidentifier():
@@ -1145,13 +1233,22 @@ class CloudSession:
                     st = fp.stat()
                 except OSError:
                     return
+                import stat as _stat
+
+                if not _stat.S_ISREG(st.st_mode):
+                    skipped.append(f"{rel} (special file)")
+                    return
                 if st.st_size > _MAX_SYNC_FILE_BYTES:
                     skipped.append(f"{rel} (>{_MAX_SYNC_FILE_BYTES // 1024 // 1024}MB)")
                     return
                 if total_bytes + st.st_size > _MAX_SYNC_TOTAL_BYTES:
                     skipped.append(f"{rel} (batch cap)")
                     return
-                data = fp.read_bytes()
+                try:
+                    data = fp.read_bytes()
+                except OSError:
+                    skipped.append(f"{rel} (unreadable)")
+                    return
                 remote = f"{dest_root}/{rel.lstrip('/')}"
                 drv.upload_bytes(remote, data)
                 uploaded += 1
@@ -1173,24 +1270,35 @@ class CloudSession:
 
     def sync_from_sandbox(self, remote_path: str, local_path: str | Path | None = None) -> Path:
         """Download a file from the cloud sandbox safely into the current working directory."""
+        import re as _re
+
         with self._lock:
             self._ensure_ready()
             assert self._driver is not None
-            data = self._driver.download_bytes(remote_path)
             cwd = Path.cwd().resolve()
             raw_target = Path(local_path) if local_path else (cwd / Path(remote_path).name)
             if raw_target.is_symlink():
                 raise ValueError(f"refusing to overwrite symlink: {raw_target}")
             target = raw_target.resolve()
+            if target == cwd:
+                raise ValueError(f"refusing to overwrite workspace root: {target}")
             try:
-                target.relative_to(cwd)
+                rel_path = target.relative_to(cwd)
             except ValueError as e:
                 raise ValueError(f"refusing to write outside current directory: {target}") from e
-            from .sandbox import PROTECTED
+            from .sandbox import GIT_CONTROL, PROTECTED
 
-            rel_str = str(target.relative_to(cwd)).replace("\\", "/")
-            if any(rel_str == p or rel_str.startswith(p + "/") for p in PROTECTED):
+            rel_str = str(rel_path).replace("\\", "/")
+            rel_low = rel_str.lower()
+            if (
+                any(rel_low == p.lower() or rel_low.startswith(p.lower() + "/") for p in PROTECTED)
+                or any(part.lower() == ".git" for part in rel_path.parts)
+                or _re.search(GIT_CONTROL, "/" + rel_str, _re.IGNORECASE)
+            ):
                 raise ValueError(f"refusing to overwrite protected path: {rel_str}")
+            data = self._driver.download_bytes(remote_path)
+            if len(data) > _MAX_SYNC_TOTAL_BYTES:
+                raise ValueError(f"remote file too large ({len(data)} bytes > {_MAX_SYNC_TOTAL_BYTES} byte limit)")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
             return target

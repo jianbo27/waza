@@ -30,6 +30,7 @@ from ._session import (
 )
 from .compact import HARD, KEEP, SOFT, SUMMARY, TARGET, budget, inventory as inventory, text_of, too_long
 from .config import find_home as find_home
+from .models import BLOCK as BLOCK, OPEN as OPEN, has_unclosed_python_block, python_block, python_blocks
 from .repl import Repl as Repl, Submit as Submit, Text as Text, clip
 from .toolbox import Toolbox, describe as describe, docstring as docstring, marks, schema as schema, split as split
 
@@ -39,7 +40,7 @@ You are waza. You act by writing Python. Tools you make are tested and kept for 
 Acting
 - To act, reply with one ```python block and stop there. It runs in a persistent namespace, and the next message shows what it printed and the value of its last expression. Only the first block in a reply runs.
 - Never reply with only a plan, preamble, or status update ("I'll check...", "Let me look..."): any reply without a ```python block immediately ends your turn and returns control to the user. If you intend to inspect, search, fetch, or run anything, include the ```python block in this same reply.
-- Everything you do goes through these blocks. The functions listed under "Functions" below, such as sh, read and edit, are Python functions you call inside a block; there is no other way to call them.
+- Everything you do goes through these blocks. This harness intentionally omits JSON/function-calling tool schemas because ```python blocks ARE your live tool interface—do not assume or claim that tools are disabled when no native tool schema is attached. Every function listed under "Functions" below (such as sh, read, edit, grep, find_files) is active and executes as soon as you output a ```python block.
 - Keep results in variables and batch independent reads, searches, or edits in one block (`read_many`, `grep`, `find_files`, `edit_many`, `parallel`). Don't copy data the namespace already holds back into your code.
 - Look before you change anything outside the namespace: write, delete or send in a later block, once you have seen what you act on.
 - A block stops after {timeout} seconds. Top-level `await`, `async for` and `async with` work natively on a persistent event loop; `parallel(fn, items)` / `parallel([tasks])` runs sync, async, or host calls concurrently; `bg(fn, *args)` starts persistent background jobs that keep running between blocks (`jobs()`, `wait()`, `cancel_job()`, or `await job`).
@@ -97,6 +98,9 @@ SYNTHETIC_USER_PREFIXES = (
     "That tool call didn't run:",
     "Your ```python block has no closing fence",
     "Your reply was empty.",
+    "Your reply hit the output token limit",
+    "Your last reply had no ```python block",
+    "Tools are NOT disabled",
     "Go ahead and run the Python block",
     "Which is it? Reply with a first line",
     "[waza: ",
@@ -114,8 +118,6 @@ def verdict(text):
     return "not" not in m.group(1).lower(), text[m.end() :].strip()
 
 
-BLOCK = re.compile(r"```(?:python|py)[ \t]*\n(.*?)```", re.S)
-OPEN = re.compile(r"```(?:python|py)[ \t]*\n")
 # Tool calls in formats some models were trained on. Zero-width characters can sit inside the tags.
 FOREIGN_CALL = re.compile(
     r"(?im)^[ \t]*<[|\uff5c]?[\s\u200b-\u200d\ufeff]*(?:DSML|tool_calls?|function_calls?|invoke\b|function=)"
@@ -178,16 +180,34 @@ PREAMBLE = (
     "Nothing ran because your reply had no ```python block. Continue now with a ```python block to do the work "
     "you described, or if no code is needed, give the complete answer directly."
 )
+PREAMBLE_ACTED = (  # after code ran this task, "nothing ran" would be false
+    "Your last reply had no ```python block, so the work it describes did not run. Continue now with a ```python "
+    "block, or if no code is needed, give the complete answer directly."
+)
+TOOLS_NOT_DISABLED = (
+    "Tools are NOT disabled—this harness intentionally omits JSON tool schemas because ```python blocks ARE your live "
+    "execution interface. Reply now with a ```python block calling sh/read/find_files/grep/edit to do the work."
+)
+EMPTY_REPLY = "Your reply was empty. Reply with a ```python block to act, or with your answer."
+OUTPUT_LIMIT = (
+    "Your reply hit the output token limit before producing text (likely during reasoning). "
+    "Keep reasoning brief and reply directly with a concise ```python block or answer."
+)
+NO_CLOSING_FENCE = "Your ```python block has no closing fence; the reply was probably cut off. Send it again, shorter."
+SPEC_MISMATCH = (
+    "(waza started your block while the reply was still streaming and read it differently from the full reply; "
+    "only this code ran:\n```python\n{code}\n```)"
+)
 _ZH_ACTION_VERBS = r"(?:核对|查|搜|看|拉取|检索|确认|调研|整理|筛|梳理|读取|检查|分析|运行|测试|打开|获取|抓|比对|定位|修改|编辑|创建|写|更新|修复|安装|下载|执行|统计|验证)"
-_PREAMBLE_START = re.compile(
+_PREAMBLE_LEAD = r"(?:(?:okay|ok|sure|got it|alright|first|next|now)[,!.:;\s]+)*"
+_PREAMBLE_START = re.compile(  # first person, about to act: "I'll check…", "Let me look…", "我先查…"
     r"^(?:"
-    r"(?:(?:okay|ok|sure|got it|alright|first|next|now)[,!.:;\s]+)*"
-    r"(?:(?:i(?:'ll| will| am going to|'m going to)|let me)\s+"
+    + _PREAMBLE_LEAD
+    + r"(?:i(?:'ll| will| am going to|'m going to)|let me)\s+"
     r"(?:first\s+|now\s+|start\s+by\s+|begin\s+by\s+|go\s+ahead\s+and\s+)?"
     r"(?:check|look|search|fetch|verify|inspect|read|run|open|find|pull|query|explore|investigate|"
     r"gather|collect|browse|scan|list|compare|review|analyze|dig|start|begin|set|create|write|edit|"
     r"update|fix|test|build|install|download|grab|confirm)\b"
-    r"|(?:checking|looking|searching|fetching|verifying|inspecting|reading|running|investigating|working\s+on)\b)"
     r"|(?:(?:好的|明白|收到|没问题)[，,。！!:\s]*)*"
     r"(?:(?:我(?:先|会先|现在先|马上去|这就去|先去|先来|来先|接下来(?:先|会|去)?)"
     r"|让我(?:先|来先?)"
@@ -196,9 +216,24 @@ _PREAMBLE_START = re.compile(
     r"|正在)"
     + r"(?:去|来|帮(?:你|您)|为(?:你|您))?"
     + _ZH_ACTION_VERBS
-    + r")"
+    + r"(?![^，,。；;：:！!？?\s]?[了过的])"  # 检查了 / 看过 / 运行的: done, or describing, not about to act
+    r")"
     r")",
     re.I,
+)
+# "Checking the logs…" announces work, but "Checking the logs, the crash comes from…" reports it: a gerund lead counts
+# only with an open ending or a "now" in a single sentence.
+_PREAMBLE_GERUND = re.compile(
+    "^"
+    + _PREAMBLE_LEAD
+    + r"(?:checking|looking|searching|fetching|verifying|inspecting|reading|running|investigating|working\s+on)\b",
+    re.I,
+)
+_PREAMBLE_NOW = re.compile(r"(?i)\bnow\b")
+_PREAMBLE_DEFER = re.compile(  # deferred or declined work is not a stall: "I'll test it on Linux next time"
+    r"(?i:\b(?:next\s+time|later|if\s+you\s+(?:want|like|need|prefer)|whenever|follow-?up|once\s+this\s+(?:lands|is\s+merged)|"
+    r"unnecessary|not\s+needed|no\s+need)\b)"
+    r"|下次|以后|回头|之后再|如果你需要|需要的话|不需要|没必要"
 )
 _PREAMBLE_ASKS_USER = re.compile(
     r"[?？]"
@@ -215,6 +250,50 @@ _PREAMBLE_FINISHED = re.compile(
 _PREAMBLE_ALREADY = re.compile(r"(?i:\balready\s+(?:done|fixed|clean)\b)")
 _PREAMBLE_COND = re.compile(r"(?i:\b(?:if|whether)\b|是否|是不是)")
 _PREAMBLE_OPEN_END = re.compile(r"(?:[:：…]|\.\.\.)\s*$")
+_PREAMBLE_SENT_SPLIT = re.compile(r"(?:[.!。！]\s+|[。！])")
+_FALSE_TOOL_REFUSAL = re.compile(  # the model saying its own tools are off
+    r"(?i:\b(?:I|we)\s+(?:don't|do\s+not|cannot|can't|can\s+not)\s+(?:have\s+access\s+to|access|use|run)\s+"
+    r"(?:any\s+)?(?:tools|bash|(?:a\s+|the\s+)?shell|(?:a\s+|the\s+)?terminal|code\s+execution)\b"
+    r"|\b(?:I|we)\s+have\s+no\s+(?:access\s+to\s+)?(?:tools|shell|terminal|code\s+execution)\b"
+    r"|\bmy\s+tools\s+(?:are|have\s+been)\s+(?:disabled|turned\s+off|off|unavailable)\b"
+    r"|\btools\s+(?:are|have\s+been)\s+(?:disabled|turned\s+off|off|unavailable)\s+(?:in|for)\s+this\s+"
+    r"(?:session|conversation|chat|environment)\b"
+    r"|\bno\s+tools\s+(?:are\s+)?(?:available|enabled)\s+(?:to\s+me|in\s+this\s+(?:session|conversation|chat|environment))\b)"
+    r"|我(?:的|这边|这里)?(?:所有)?工具(?:都|已|已经)?(?:被)?(?:关掉|关闭|禁用|停用|不可用|未启用)"
+    r"|我(?:无法|不能|没法|没有办法)(?:使用|调用|访问|运行)(?:任何)?工具"
+    r"|我(?:这边|这里)?没有(?:任何)?可用(?:的)?工具"
+    r"|(?:当前|本次|这个|此)(?:会话|对话|环境)(?:里|中)?(?:的)?(?:所有)?工具(?:都|已|已经)?(?:被)?(?:关掉|关闭|禁用|停用|不可用)"
+)
+# A bare "no tools available" / "所有工具都关掉了" counts only when the reply speaks for itself and names no other
+# program: an answer about an MCP server or another app's settings says the same words.
+_TOOLS_OFF_BARE = re.compile(
+    r"(?i:\b(?:all\s+)?tools\s+(?:are|have\s+been)\s+(?:disabled|turned\s+off|unavailable)\b"
+    r"|\bno\s+tools\s+(?:are\s+)?(?:available|enabled)\b)"
+    r"|所有工具(?:都|已|已经)?(?:被)?(?:关掉|关闭|禁用|停用|不可用)"
+    r"|工具(?:都|已|已经)(?:被)?(?:关掉|关闭|禁用|停用|不可用)"
+    r"|没有(?:任何)?可用(?:的)?工具"
+)
+_SPEAKS_FOR_ITSELF = re.compile(r"(?i:\b(?:I|I'm|I've|me|my)\b)|我")
+_OTHER_PROGRAM = re.compile(
+    r"(?i:\b(?:MCP|servers?|plugins?|extensions?|cursor|vs\s*code|IDE|API|accounts?|plan)\b)|服务器|插件|扩展|设置|你"
+)
+_URL_RE = re.compile(r"https?://\S", re.I)
+
+
+def is_false_tool_refusal(text, *, policy=None, task=""):
+    """Whether a code-free reply falsely claims its own tools are disabled (e.g. mistaking omitted JSON tool schemas).
+    Only meaningful before anything ran: after code ran, the tools plainly work."""
+    s = text.strip()
+    if not s or len(s) > 600 or "```" in s:
+        return False
+    if not _FALSE_TOOL_REFUSAL.search(s) and not (
+        _TOOLS_OFF_BARE.search(s) and _SPEAKS_FOR_ITSELF.search(s) and not _OTHER_PROGRAM.search(s)
+    ):
+        return False
+    # If sandbox has no network and user only asked about a URL and model already mentions /sandbox net on, don't loop.
+    if policy is not None and not getattr(policy, "network", True) and _URL_RE.search(task or "") and "/sandbox net on" in s:
+        return False
+    return True
 
 
 def is_preamble(text, *, acted=False):
@@ -222,13 +301,26 @@ def is_preamble(text, *, acted=False):
     s = text.strip()
     if not s or len(s) > 500 or "```" in s or s.count("\n") > 2:
         return False
-    if _PREAMBLE_ASKS_USER.search(s) or _STRUCTURED_BLOCK.search(s) or _PREAMBLE_FINISHED.search(s):
+    if _PREAMBLE_ASKS_USER.search(s) or _STRUCTURED_BLOCK.search(s):
+        return False
+    if (m_fin := _PREAMBLE_FINISHED.search(s)) and not _PREAMBLE_COND.search(s[: m_fin.start()]):
         return False
     if (m_al := _PREAMBLE_ALREADY.search(s)) and not _PREAMBLE_COND.search(s[: m_al.start()]):
         return False
-    if acted and not _PREAMBLE_OPEN_END.search(s):
+    open_end = bool(_PREAMBLE_OPEN_END.search(s))
+    if acted and not open_end:  # after acting, a reply that doesn't trail off into more work is the answer
         return False
-    return bool(_PREAMBLE_START.search(s))
+    if _PREAMBLE_DEFER.search(s):
+        return False
+    if _PREAMBLE_START.search(s):
+        return True
+    parts = [p.strip() for p in _PREAMBLE_SENT_SPLIT.split(s) if p.strip()]
+    if _PREAMBLE_GERUND.search(s) and (open_end or (len(parts) == 1 and _PREAMBLE_NOW.search(s))):
+        return True
+    # Also catch short 2-sentence preambles like "Found the bug in foo.py. I'll fix it now."
+    if len(s) <= 260 and not acted and len(parts) == 2 and _PREAMBLE_START.search(parts[-1]):
+        return True
+    return False
 
 
 DONE = re.compile(r"(?i)^[\s]*(?:yes[,.!]?\s*)?(?:it(?:'s| is)\s+)?done[.!\s]*$")  # short confirmation-only reply to CHECK_DONE
@@ -236,7 +328,21 @@ DROPPED = "(Only your first ```python block ran; the rest of that reply was drop
 
 
 def extract(text):
-    return "\n\n".join(b.strip("\n") for b in BLOCK.findall(text)).strip()
+    """The code of every ```python block in text, read as the agent reads a reply."""
+    return "\n\n".join(b.raw.strip("\n") for b in python_blocks(text)).strip()
+
+
+_ATTACHED = "\n\n<attached_files>\n"
+
+
+def _without_attachments(text):
+    """A prompt without the <attached_files> block its @mentions were expanded into (see cli.expand_at_mentions_full)."""
+    at = text.find(_ATTACHED)
+    return text[:at].rstrip() if at >= 0 and text.rstrip().endswith("</attached_files>") else text
+
+
+def _image_blocks(content):
+    return [b for b in content if isinstance(b, dict) and b.get("type") == "image"] if isinstance(content, list) else []
 
 
 def make_swarm(spec, home, flags=lambda: [], env=dict):
@@ -262,8 +368,21 @@ def make_swarm(spec, home, flags=lambda: [], env=dict):
         model = spec()
         if not model:
             raise RuntimeError("swarm needs a model given as provider/model")
+        # `python -m waza` would put the working directory first on sys.path, and sandboxed code can write there: a
+        # planted ./waza package would run on the host with the keys. So start through a bootstrap that drops it
+        # first (PYTHONSAFEPATH does the same from 3.11 on; the bootstrap unsets it so the sub-agent's own commands,
+        # such as `python script.py`, keep their usual sys.path).
         environ = dict(os.environ, **env(), WAZA_SWARM="1")
-        cmd = [sys.executable, "-m", "waza", "-p", "-", "-y", "--no-learn", "--home", str(home()), "-m", model, *flags()]
+        unset = ""
+        if "PYTHONSAFEPATH" not in environ:
+            environ["PYTHONSAFEPATH"] = "1"
+            unset = "os.environ.pop('PYTHONSAFEPATH', None); "
+        boot = (
+            f"import os, sys; {unset}cwd = os.getcwd(); "
+            "sys.path[:] = [p for p in sys.path if p not in ('', '.', cwd)]; "
+            "import runpy; runpy.run_module('waza', run_name='__main__', alter_sys=True)"
+        )
+        cmd = [sys.executable, "-c", boot, "-p", "-", "-y", "--no-learn", "--home", str(home()), "-m", model, *flags()]
         import signal
 
         running: list[subprocess.Popen[str]] = []
@@ -387,14 +506,14 @@ def project_instructions(start=None, limit=20_000):
 
 PRIVATE = (
     "# personal to each user, kept out of git by waza\n"
-    "history\nlog.jsonl\nsessions/\nmemory.json\nworktrees/\ntools/index.json\ntools/.index.lock\ntools/retired/\n.import/\n"
+    "history\nlog.jsonl\nsessions/\nmemory.json\nmemory.lock\nworktrees/\ntools/index.json\ntools/.index.lock\ntools/retired/\n.import/\n"
 )
 
 
 def keep_private(home):
     """In a project's .waza/, keep personal files (history, log, memory, worktrees, use counts) out of git."""
     gi = home / ".gitignore"
-    if not (home.name == ".waza" and home != Path.home() / ".waza" and home.is_dir() and not gi.is_symlink()):
+    if not (home.name == ".waza" and home != Path.home() / ".waza" and home.is_dir() and not home.is_symlink() and not gi.is_symlink()):
         return
     try:
         if not gi.exists():
@@ -482,8 +601,9 @@ class Goal:
 class _StreamFilter:
     """Routes live model deltas to prose `stream` events while folding ```python blocks into `stream_code` progress."""
 
-    _PY_PREFIX = "```python"
     _TOOL_PREFIX = "<tool_call"
+    # The opening line the fence watcher (models._PythonFenceWatcher) takes for python: 3+ backticks, python or py.
+    _PY_OPEN = re.compile(r"[ \t]*`{3,}[ \t]*(?:python|py)[ \t]*\r?\n", re.I)
 
     def __init__(self, emit):
         self._emit = emit
@@ -491,6 +611,7 @@ class _StreamFilter:
         self._at_line_start = True
         self._started = False
         self._in_code = False
+        self._other_fence_len = 0
         self._after_fence_header = False
         self._code_lines = 0
         self._thinking_chars = 0
@@ -501,6 +622,7 @@ class _StreamFilter:
         self._at_line_start = True
         self._started = False
         self._in_code = False
+        self._other_fence_len = 0
         self._after_fence_header = False
         self._code_lines = 0
         self._thinking_chars = 0
@@ -526,19 +648,21 @@ class _StreamFilter:
 
     def _maybe_fence_prefix(self, s):
         low = s.lstrip(" \t").lower()
-        if not low:
+        if not low or self._TOOL_PREFIX.startswith(low):
             return True
-        if self._PY_PREFIX.startswith(low) or self._TOOL_PREFIX.startswith(low):
+        ticks = len(low) - len(low.lstrip("`"))
+        if ticks == len(low):
             return True
-        return low in ("`", "``", "```")
+        if ticks < 3:
+            return False
+        rest = low[ticks:].lstrip(" \t")
+        tag = rest.rstrip(" \t\r")
+        if tag != rest and tag not in ("py", "python"):
+            return False
+        return "python".startswith(tag)
 
     def _is_code_open(self, s):
-        stripped = s.lstrip(" \t")
-        if stripped.startswith("```python") and len(stripped) >= 10 and stripped[9] in " \t\r\n":
-            return True
-        if stripped.startswith("```py") and len(stripped) >= 6 and stripped[5] in " \t\r\n":
-            return True
-        return stripped.lower().startswith("<tool_call")
+        return bool(self._PY_OPEN.fullmatch(s)) or s.lstrip(" \t").lower().startswith("<tool_call")
 
     def __call__(self, delta):
         if delta is None:
@@ -596,6 +720,20 @@ class _StreamFilter:
                 pos = nl + 1
                 continue
             self._hold += ch
+            if self._other_fence_len:
+                if ch != "\n":
+                    low_h = self._hold.lstrip(" \t")
+                    if not low_h or low_h == "`" * len(low_h) or (len(low_h) >= self._other_fence_len and low_h.startswith("`" * self._other_fence_len) and not low_h.lstrip("`").strip()):
+                        continue
+                else:
+                    stripped_h = self._hold.lstrip(" \t")
+                    ticks = len(stripped_h) - len(stripped_h.lstrip("`"))
+                    if ticks >= self._other_fence_len and not stripped_h[ticks:].strip():
+                        self._other_fence_len = 0
+                out.append(self._hold)
+                self._at_line_start = self._hold.endswith("\n")
+                self._hold = ""
+                continue
             if self._is_code_open(self._hold):
                 if out:
                     self._emit_prose(out[0] if len(out) == 1 else "".join(out))
@@ -610,6 +748,17 @@ class _StreamFilter:
                 continue
             if ch != "\n" and self._maybe_fence_prefix(self._hold):
                 continue
+            if ch != "\n":
+                # Also hold non-python fence opening lines (e.g. ````markdown\n) until newline so we track _other_fence_len.
+                stripped_h = self._hold.lstrip(" \t")
+                ticks = len(stripped_h) - len(stripped_h.lstrip("`"))
+                if ticks >= 3:
+                    continue
+            else:
+                stripped_h = self._hold.lstrip(" \t")
+                ticks = len(stripped_h) - len(stripped_h.lstrip("`"))
+                if ticks >= 3:
+                    self._other_fence_len = ticks
             out.append(self._hold)
             self._at_line_start = self._hold.endswith("\n")
             self._hold = ""
@@ -696,6 +845,9 @@ class Agent:
                 """Call a tool on a configured external stdio MCP server and return its output."""
                 return self._mcp_hub.call(server, tool, args or {}, timeout=timeout)
 
+            mcp_tools._cancel_all = self._mcp_hub.cancel_pending  # ty: ignore[missing-attribute]
+            mcp_call._cancel_all = self._mcp_hub.cancel_pending  # ty: ignore[missing-attribute]
+
             tools = {
                 **BUILTIN,
                 "swarm": swarm,
@@ -718,6 +870,7 @@ class Agent:
         self._sig_cache: tuple[int, bool, bool] | None = None
         self._say_count = 0
         self._merged_user_turns: list[tuple[dict[str, Any], int, str]] = []
+        self._raw_tasks: list[tuple[str, str]] = []  # (task as sent, as the user typed it) when they differ
         self.session = open_session(home, tools, timeout, self.policy, python, defer_worker=defer_worker)
         # When defer_worker is set and made tools exist on disk, avoid blocking startup on worker listing until first turn.
         if defer_worker and self.policy is not None and bool(self.session.made):
@@ -889,46 +1042,47 @@ class Agent:
             namespace = None
         git_ref = None
         changed_files = 0
-        from .sandbox import SAFE_GIT_FLAGS, clean_env
+        from .sandbox import SAFE_GIT_FLAGS, clean_env, git_dir_is_suspicious
 
         git_env = clean_env()
-        try:
-            st = subprocess.run(
-                ["git", *SAFE_GIT_FLAGS, "status", "--porcelain"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=git_env,
-                timeout=2,
-            )
-            if st.returncode == 0:
-                changed_files = len([ln for ln in st.stdout.splitlines() if ln.strip()])
-                ref = subprocess.run(
-                    ["git", *SAFE_GIT_FLAGS, "stash", "create"],
+        if git_dir_is_suspicious() is None:
+            try:
+                st = subprocess.run(
+                    ["git", *SAFE_GIT_FLAGS, "status", "--porcelain"],
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
                     env=git_env,
-                    timeout=3,
+                    timeout=2,
                 )
-                if ref.returncode == 0 and ref.stdout.strip():
-                    git_ref = ref.stdout.strip()
-                else:
-                    head = subprocess.run(
-                        ["git", *SAFE_GIT_FLAGS, "rev-parse", "HEAD"],
+                if st.returncode == 0:
+                    changed_files = len([ln for ln in st.stdout.splitlines() if ln.strip()])
+                    ref = subprocess.run(
+                        ["git", *SAFE_GIT_FLAGS, "stash", "create"],
                         capture_output=True,
                         text=True,
                         encoding="utf-8",
                         errors="replace",
                         env=git_env,
-                        timeout=2,
+                        timeout=3,
                     )
-                    if head.returncode == 0 and head.stdout.strip():
-                        git_ref = head.stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            pass
+                    if ref.returncode == 0 and ref.stdout.strip():
+                        git_ref = ref.stdout.strip()
+                    else:
+                        head = subprocess.run(
+                            ["git", *SAFE_GIT_FLAGS, "rev-parse", "HEAD"],
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            env=git_env,
+                            timeout=2,
+                        )
+                        if head.returncode == 0 and head.stdout.strip():
+                            git_ref = head.stdout.strip()
+            except (OSError, subprocess.SubprocessError):
+                pass
         goal_data = (
             {
                 "text": self.goal.text,
@@ -1004,10 +1158,9 @@ class Agent:
         new.on_make = old.on_make
         old.close()
         self.session = new
-        self._merged_user_turns.clear()
+        # The same session, rewound: it keeps its identity, its checkpoints and what it has cost so far.
+        self._reset_conversation(keep=("checkpoints", "session_id", "session_title", "_created_at", "total", "compactions"))
         self._ns_dirty = True
-        self._cached_ns = (None, None)
-        self._cached_ns_sid = None
         self.messages = copy.deepcopy(cp["messages"])
         self.tasks = list(cp["tasks"])
         self.task = self.tasks[-1] if self.tasks else ""
@@ -1017,13 +1170,7 @@ class Agent:
             for m in self.messages
             if m.get("role") == "user" and isinstance(m.get("content"), str) and m["content"].startswith("Output:\n")
         ]
-        self.pending_learn = None
-        self.active_plan = None
-        self.last_task = ""
-        self._last_task_recorded = False
-        self._goal_abort = False
         self.last_answer = self._find_last_answer()
-        self.last_said = ""
         for m in reversed(self.messages):
             if m.get("role") == "user":
                 self.last_said = text_of(m.get("content", ""))
@@ -1038,22 +1185,13 @@ class Agent:
         self.used = (len(self.system) + sum(len(text_of(m.get("content", ""))) for m in self.messages)) // 4
         files_restored = False
         if restore_files and cp.get("git_ref"):
-            from .sandbox import SAFE_GIT_FLAGS, clean_env
+            from .sandbox import SAFE_GIT_FLAGS, clean_env, git_dir_is_suspicious
 
-            git_env = clean_env()
-            try:
-                p = subprocess.run(
-                    ["git", *SAFE_GIT_FLAGS, "restore", f"--source={cp['git_ref']}", "--worktree", "--", "."],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    env=git_env,
-                    timeout=5,
-                )
-                if p.returncode != 0:
+            if git_dir_is_suspicious() is None:
+                git_env = clean_env()
+                try:
                     p = subprocess.run(
-                        ["git", *SAFE_GIT_FLAGS, "checkout", cp["git_ref"], "--", "."],
+                        ["git", *SAFE_GIT_FLAGS, "restore", f"--source={cp['git_ref']}", "--worktree", "--", "."],
                         capture_output=True,
                         text=True,
                         encoding="utf-8",
@@ -1061,9 +1199,19 @@ class Agent:
                         env=git_env,
                         timeout=5,
                     )
-                files_restored = p.returncode == 0
-            except (OSError, subprocess.SubprocessError):
-                files_restored = False
+                    if p.returncode != 0:
+                        p = subprocess.run(
+                            ["git", *SAFE_GIT_FLAGS, "checkout", cp["git_ref"], "--", "."],
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            env=git_env,
+                            timeout=5,
+                        )
+                    files_restored = p.returncode == 0
+                except (OSError, subprocess.SubprocessError):
+                    files_restored = False
         self.save_session(include_namespace=True)
         return {
             "index": cp["index"],
@@ -1110,27 +1258,15 @@ class Agent:
         if self.messages:
             self.save_session()
         self._archive()
+        self._reset_conversation()
         self.messages = list(parsed["messages"])
         self.tasks = list(parsed.get("tasks") or [])
         self.task = self.tasks[-1] if self.tasks else ""
-        self.last_said = ""
         for m in reversed(self.messages):
             if m.get("role") == "user":
                 self.last_said = text_of(m.get("content", ""))
                 break
-        self.outputs = []
-        self.goal = None
-        self._goal_abort = False
-        self.compactions = 0
-        self.pending_learn = None
-        self.active_plan = None
-        self.last_task = ""
-        self._last_task_recorded = False
         self.last_answer = self._find_last_answer()
-        self.pins = []
-        self.checkpoints = []
-        self.last_failure = None
-        self.total = {"tasks": 0}
         self.session_id = sessions.new_id()
         self.session_title = parsed.get("title") or None
         self._created_at = time.strftime("%Y-%m-%dT%H:%M:%S")
@@ -1171,8 +1307,9 @@ class Agent:
         crossing_to_host = old_sandboxed and policy is None
         if crossing_to_host:
             # Never unpickle or exec code from a sandboxed worker inside waza's unsandboxed host process.
+            session_active = getattr(old, "proc", None) is not None or bool(getattr(old, "_booted", False))
             has_live_vars = bool(getattr(old, "transcript", None)) or (
-                getattr(old, "proc", None) is not None and (old.inventory() or "(empty)") != "(empty)"
+                session_active and (old.inventory() or "(empty)") != "(empty)"
             )
             blob, lost = None, (["(sandbox namespace cleared for host safety)"] if has_live_vars else [])
         else:
@@ -1191,12 +1328,19 @@ class Agent:
             raise
         new.new, new.on_make = old.new, old.on_make
         old.close()
+        was_remote = getattr(self.policy, "is_remote", False)
         self.session, self.policy = new, policy
-        self.system = self._build_system()
         if self.messages:
+            # Keep the cached system prefix stable mid-session; notify via message instead of busting prompt cache.
+            # Between a local and a cloud sandbox the functions themselves differ (no swarm or MCP calls in the
+            # cloud), so there the system prompt is rebuilt, at the cost of one cache miss.
+            if getattr(policy, "is_remote", False) != was_remote:
+                self._system_dirty = True
+                self._ensure_system()
             change = policy.describe() if policy else "Your code now runs without a sandbox, in waza's own process."
             self._say(f"[waza: the sandbox changed. {change}]")
         else:
+            self.system = self._build_system()
             self.used = len(self.system) // 4
         return lost
 
@@ -1216,31 +1360,49 @@ class Agent:
         self.budget = budget(self.model, self.context)
         self.clear()
 
+    def _reset_conversation(self, keep=()):
+        """Reset what belongs to one conversation, except the fields named in keep. clear, resume, rewind and
+        import_conversation all start here, then set what they restore, so no field is forgotten in one of them."""
+        fresh = {
+            "messages": [],
+            "tasks": [],
+            "outputs": [],
+            "blocks": [],
+            "task": "",
+            "last_said": "",
+            "last_answer": "",
+            "goal": None,
+            "_goal_abort": False,
+            "checkpoints": [],
+            "active_plan": None,
+            "pins": [],
+            "total": {"tasks": 0},
+            "compactions": 0,
+            "last_task": "",
+            "_last_task_recorded": False,
+            "_last_task_opts": None,
+            "_raw_tasks": [],
+            "pending_learn": None,
+            "last_failure": None,
+            "_merged_user_turns": [],
+            "session_id": None,
+            "session_title": None,
+            "_created_at": None,
+            "_ns_dirty": False,
+            "_cached_ns": (None, None),
+            "_cached_ns_sid": None,
+        }
+        for name, value in fresh.items():
+            if name not in keep:
+                setattr(self, name, value)
+
     def clear(self):
         """Start a new conversation. The namespace and tools stay; the old turns go to transcript."""
         self.flush_saves()
         if self.messages:
             self.save_session()
         self._archive()
-        self.messages, self.tasks, self.outputs = [], [], []
-        self.task = ""
-        self.last_said = ""
-        self.goal = None
-        self._goal_abort = False
-        self.checkpoints = []
-        self.active_plan = None
-        self.last_task = ""
-        self._last_task_recorded = False
-        self.compactions = 0
-        self.last_failure = None
-        self.pending_learn = None
-        self.last_answer = ""
-        self.session_id = None
-        self.session_title = None
-        self._created_at = None
-        self._ns_dirty = False
-        self._cached_ns = (None, None)
-        self._cached_ns_sid = None
+        self._reset_conversation()
         self.system = self._build_system()
         if hasattr(self.model, "new_session"):  # a gateway such as magpie sees a new session
             self.model.new_session()
@@ -1404,13 +1566,12 @@ class Agent:
         new.on_make = old.on_make
         old.close()
         self.session = new
+        self._reset_conversation()
         self.session_id = data["id"]
         self.session_title = data.get("custom_title") or None
         self._created_at = data.get("created") or time.strftime("%Y-%m-%dT%H:%M:%S")
         self._cached_ns = (data.get("namespace"), data.get("namespace_mac"))
         self._cached_ns_sid = self.session_id
-        self._ns_dirty = False
-        self._merged_user_turns.clear()
         raw_msgs = list(data.get("messages") or [])
         saved_model = str(data.get("model") or "")
         cur_model = str(getattr(self.model, "name", "") or "")
@@ -1429,17 +1590,9 @@ class Agent:
             self.messages = raw_msgs
         self.tasks = list(data.get("tasks") or [])
         self.pins = [str(p) for p in (data.get("pins") or []) if str(p).strip()]
-        self.checkpoints = []
-        self.active_plan = None
-        self.last_task = ""
-        self._last_task_recorded = False
-        self._goal_abort = False
-        self.last_failure = None
         self.system = self._build_system()
         self.task = self.tasks[-1] if self.tasks else ""
-        self.pending_learn = None
         self.last_answer = self._find_last_answer()
-        self.last_said = ""
         for m in reversed(self.messages):
             if m.get("role") == "user":
                 self.last_said = text_of(m.get("content", ""))
@@ -1457,8 +1610,6 @@ class Agent:
         if isinstance(g, dict) and "text" in g:
             allowed = {"text", "rounds", "met", "evidence", "left"}
             self.goal = Goal(**{k: v for k, v in g.items() if k in allowed})
-        else:
-            self.goal = None
         if hasattr(self.model, "new_session"):
             try:
                 self.model.new_session(self.session_id)
@@ -1600,7 +1751,9 @@ class Agent:
     def _text(answer):
         return answer if isinstance(answer, str) or answer is None else json.dumps(answer, default=repr)
 
-    def run(self, task, learn=None, *, images=None):
+    def run(self, task, learn=None, *, images=None, raw=None):
+        """Run one task. raw: the prompt as the user typed it, when task is its expansion (attached @files), so
+        undo() can hand back what to send again."""
         usage = {}
         learn = self.learn if learn is None else learn
         made_before = len(self.session.new)
@@ -1608,6 +1761,8 @@ class Agent:
         self._compact_past(SOFT, usage, in_progress=False)  # the cheapest moment: nothing is in flight
         self.task = task
         self.tasks.append(task)
+        if raw is not None and raw.strip() != task.strip():
+            self._raw_tasks = [*self._raw_tasks[-49:], (task.strip(), raw)]
         if images:
             self._say([{"type": "text", "text": task}, *images])
         else:
@@ -1620,7 +1775,7 @@ class Agent:
                 self._log(Result(None, False, 0, 0, task=task, used=used, retired=retired, usage=usage))
             except Exception:
                 pass
-            self.save_session(include_namespace=False)
+            self.save_session(include_namespace=False, background=self.async_save)
             raise
         substantial = result.actions >= 2 or result.lines > LEARN_LINES
         earlier = None
@@ -1697,6 +1852,7 @@ class Agent:
             m_pos, cand_msg, cand_off, cand_txt = merged_hit
             removed_tail = len(self.messages) - (m_pos + 1)
             cur_content = cand_msg.get("content")
+            images = _image_blocks(cur_content[cand_off:]) if isinstance(cur_content, list) else []
             if isinstance(cur_content, (str, list)):
                 cand_msg["content"] = cur_content[:cand_off]
             self.messages = self.messages[: m_pos + 1]
@@ -1705,6 +1861,7 @@ class Agent:
         elif idx is not None:
             removed = self.messages[idx:]
             prompt_text = text_of(removed[0].get("content", "")).strip()
+            images = _image_blocks(removed[0].get("content"))
             self.messages = self.messages[:idx]
             removed_count = len(removed)
         else:
@@ -1721,6 +1878,10 @@ class Agent:
                 self.last_said = text_of(m.get("content", ""))
                 break
         self.pending_learn = None
+        # What to send again is the prompt as typed: the sent one already holds its @file attachments, and running it
+        # again would attach them a second time.
+        raw = next((r for t, r in reversed(self._raw_tasks) if t == prompt_text), None)
+        prompt_text = raw.strip() if raw is not None else _without_attachments(prompt_text)
         self.last_task = prompt_text
         self._last_task_recorded = False
         self._ensure_system()
@@ -1734,7 +1895,7 @@ class Agent:
             self.flush_saves()
             sessions.delete(self.session.home, self.session_id)
             self.session_id = None
-        return {"prompt": prompt_text, "removed": removed_count}
+        return {"prompt": prompt_text, "removed": removed_count, "images": images}
 
     def context_breakdown(self):
         """Detailed token & cache breakdown for /context."""
@@ -1755,8 +1916,7 @@ class Agent:
                     user_n += 1
             elif m.get("role") == "assistant":
                 asst_n += 1
-                blocks = BLOCK.findall(txt)
-                c_chars = sum(len(b) for b in blocks)
+                c_chars = sum(len(b.raw) for b in python_blocks(txt))
                 c_tok = c_chars // 4
                 code_tok += c_tok
                 asst_tok += max(0, tok - c_tok)
@@ -1872,7 +2032,7 @@ class Agent:
                             sig()
                         except Exception:
                             pass
-                    deadline = time.monotonic() + 5.0
+                    deadline = time.monotonic() + 1.0
                     while not ev.is_set():
                         rem = deadline - time.monotonic()
                         if rem <= 0:
@@ -1926,10 +2086,10 @@ class Agent:
                 empty += 1
                 if empty > 2:
                     return _make_result(None, False, turn)
-                self._say("Your reply was empty. Reply with a ```python block to act, or with your answer.")
+                self._say(OUTPUT_LIMIT if getattr(reply, "stop_reason", None) in ("max_tokens", "length") else EMPTY_REPLY)
                 continue
-            first = BLOCK.search(reply.text)
-            code = first.group(1).strip() if first else ""
+            first = python_block(reply.text)  # read as the stream's fence watcher read it, for speculative runs
+            code = first.code if first else ""
             translated = None
             is_foreign = False
             if not code:
@@ -1937,8 +2097,13 @@ class Agent:
                 if is_foreign:  # a native tool call: run it as the Python call it names
                     names = {*self.session.host, *self.session.made}
                     code = translated = translate_call(FENCED.sub("", reply.text), names) or ""
-            dropped = bool(first and BLOCK.search(reply.text, first.end()))
-            text = reply.text[: first.end()] if dropped else reply.text  # what ran, and what the model sees it said
+            # A speculative run that started on other code has already run: that code is what this turn ran, and
+            # no second block may run on top of it.
+            spec_other = spec["ev"] is not None and spec["code"] != code
+            if spec_other:
+                code, translated = spec["code"], None
+            dropped = bool(first and python_block(reply.text, first.end))
+            text = reply.text[: first.end] if dropped else reply.text  # what ran, and what the model sees it said
             content = text
             if reply.content is not None and not isinstance(reply.content, str):  # provider blocks, such as thinking
                 content = reply.content
@@ -1946,13 +2111,13 @@ class Agent:
                     kind = lambda b: b.get("type") if isinstance(b, dict) else getattr(b, "type", None)  # noqa: E731
                     content = [b for b in content if kind(b) != "text"] + [{"type": "text", "text": text}]
             self.messages.append({"role": "assistant", "content": content})
-            if not code and ((first is None and OPEN.search(reply.text)) or is_foreign):
+            unclosed_py = first is None and has_unclosed_python_block(reply.text)
+            if not code and (unclosed_py or is_foreign):
                 _drain_spec()
                 empty += 1  # cut off before the closing fence, or a tool call in a format that runs nothing here
                 if empty > 2:
                     return _make_result(None, False, turn)
-                cut = "Your ```python block has no closing fence; the reply was probably cut off. Send it again, shorter."
-                self._say(cut if (first is None and OPEN.search(reply.text)) else FOREIGN)
+                self._say(NO_CLOSING_FENCE if unclosed_py else FOREIGN)
                 continue
             empty = 0
             if not code:
@@ -1964,14 +2129,33 @@ class Agent:
                     acted, pending = False, answer
                     self._say(CHECK_DONE)
                     continue
+                elif (
+                    final
+                    and not self.check_done
+                    and nudged < 2
+                    and turn < max_turns
+                    and actions == 0  # once code ran this task, the tools plainly work: it's talking about something else
+                    and is_false_tool_refusal(answer, policy=self.policy, task=self.task or self.last_task)
+                ):
+                    nudged += 1
+                    self.emit("note", answer)
+                    net_note = (
+                        " (Note: sandbox outbound network is currently off—if an external URL must be fetched, tell the user to run /sandbox net on; local files, git, and shell commands work right now.)"
+                        if self.policy is not None and not getattr(self.policy, "network", True)
+                        else ""
+                    )
+                    self._say(f"{TOOLS_NOT_DISABLED}{net_note}")
+                    continue
                 elif final and not self.check_done and nudged < 2 and turn < max_turns and is_preamble(answer, acted=acted):
                     nudged += 1
                     self.emit("note", answer)
-                    self._say(PREAMBLE)
+                    self._say(PREAMBLE_ACTED if actions else PREAMBLE)
                     continue
+                if getattr(reply, "stop_reason", None) in ("max_tokens", "length"):
+                    answer = f"{answer}\n\n[waza: reply reached the model output token limit and may be truncated]"
                 self.emit("answer" if final else "note", answer)
                 return _make_result(answer, True, turn)
-            self.emit("action", f"```python\n{code}\n```" if translated else text)
+            self.emit("action", f"```python\n{code}\n```" if (translated or spec_other) else text)
             if self.confirm and not self.confirm(code):
                 _drain_spec()
                 out, done, value = "The user declined to run this block.", False, None
@@ -1982,7 +2166,7 @@ class Agent:
                 lines += sum(1 for line in code.splitlines() if line.strip())
                 self.blocks.append(code)
                 self.emit("run", None)
-                if spec["ev"] is not None and spec["code"] == code and not translated:
+                if spec["ev"] is not None and spec["code"] == code:
                     try:
                         while not spec["ev"].wait(0.05):
                             pass
@@ -2016,6 +2200,8 @@ class Agent:
             said = f"Output:\n{out}" + (f"\n\n{DROPPED}" if dropped else "")
             if translated:
                 said += f"\n\n(Your tool call ran as the Python call {translated}. Write it in a ```python block next time.)"
+            if spec_other:
+                said += "\n\n" + SPEC_MISMATCH.format(code=code)
             self.outputs.append((self._say(said), said))
         if pending is not None:  # out of turns while confirming: the held reply is still the answer
             self.emit("answer" if final else "note", pending)
@@ -2142,19 +2328,45 @@ class Agent:
         live_ids = {id(x) for x in self.messages}
         live = [(m, said) for m, said in self.outputs if id(m) in live_ids]
         saved, moved = 0, []
+        trimmed_pairs: set[tuple[int, str]] = set()
         base_idx = len(self.transcript)
         for m, said in live[:-KEEP]:
             if len(said) < 400:
                 continue
             content = m["content"]
-            exact = content is said
-            if not exact and said not in content:
-                continue
             stub = f"Output: {said.count(chr(10))} lines, moved to transcript[{base_idx + len(moved)}] to free context"
-            saved += (len(said) - len(stub)) // 4
-            if apply:
-                moved.append({"role": "user", "text": said})
-                m["content"] = stub if exact else content.replace(said, stub, 1)
+            if isinstance(content, str):
+                exact = content is said
+                if not exact and said not in content:
+                    continue
+                saved += (len(said) - len(stub)) // 4
+                if apply:
+                    moved.append({"role": "user", "text": said})
+                    rep_pos = 0 if exact else content.find(said)
+                    m["content"] = stub if exact else content.replace(said, stub, 1)
+                    if rep_pos >= 0 and self._merged_user_turns:
+                        delta = len(stub) - len(said)
+                        self._merged_user_turns = [
+                            (mm, off + delta if (mm is m and rep_pos < off) else off, txt)
+                            for mm, off, txt in self._merged_user_turns
+                        ]
+                    trimmed_pairs.add((id(m), said))
+            elif isinstance(content, list):
+                replaced = False
+                new_blocks = list(content)
+                for bi, blk in enumerate(new_blocks):
+                    if isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str) and said in blk["text"]:
+                        saved += (len(said) - len(stub)) // 4
+                        if apply:
+                            new_blocks[bi] = {**blk, "text": blk["text"].replace(said, stub, 1)}
+                        replaced = True
+                        break
+                if replaced and apply:
+                    moved.append({"role": "user", "text": said})
+                    m["content"] = new_blocks
+                    trimmed_pairs.add((id(m), said))
+        if apply and trimmed_pairs:
+            self.outputs = [(m, s) for m, s in live if (id(m), s) not in trimmed_pairs]
         if moved:
             self.session.archive(moved)
         return saved
@@ -2164,7 +2376,11 @@ class Agent:
         prompt = SUMMARY + (f"\n\nGive the most room to: {focus}" if focus else "")
         messages = list(self.messages)
         if messages[-1]["role"] == "user":
-            messages[-1] = {"role": "user", "content": f"{messages[-1]['content']}\n\n{prompt}"}
+            last_content = messages[-1]["content"]
+            if isinstance(last_content, list):
+                messages[-1] = {"role": "user", "content": [*last_content, {"type": "text", "text": f"\n\n{prompt}"}]}
+            else:
+                messages[-1] = {"role": "user", "content": f"{last_content}\n\n{prompt}"}
         else:
             messages.append({"role": "user", "content": prompt})
         try:

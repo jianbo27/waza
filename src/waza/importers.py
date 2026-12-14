@@ -52,7 +52,7 @@ def _extract_claude_content(content):
             if isinstance(rc, str) and rc.strip():
                 parts.append(f"[tool result: {rc.strip()[:240]}]")
             elif isinstance(rc, list):
-                txts = [b.get("text", "") for b in rc if isinstance(b, dict) and b.get("type") == "text"]
+                txts = [b.get("text") for b in rc if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)]
                 joined = "\n".join(t for t in txts if t).strip()
                 if joined:
                     parts.append(f"[tool result: {joined[:240]}]")
@@ -121,7 +121,9 @@ def _scan_meta(source, path, st):
             if obj.get("type") == "summary" and isinstance(obj.get("summary"), str) and not title:
                 title = obj["summary"].strip()
             elif obj.get("type") == "user" and not title:
-                msg = obj.get("message") or {}
+                msg = obj.get("message")
+                if not isinstance(msg, dict):
+                    continue
                 txt = _extract_claude_content(msg.get("content"))
                 if txt and not txt.startswith("[tool result:"):
                     title = txt
@@ -205,86 +207,102 @@ def discover(source="all", limit=30, home=None):
 def parse_file(path, source=None):
     """Parse a Claude Code or Codex CLI JSONL session file into {'source', 'id', 'title', 'cwd', 'messages', 'tasks'}."""
     p = Path(path).expanduser()
-    if not p.is_file():
-        return None
-    raw = p.read_text(encoding="utf-8", errors="replace")
-    lines = [ln for ln in raw.splitlines() if ln.strip()]
-    if not lines:
-        return None
-    detected = source
-    if detected is None:
-        for ln in lines[:15]:
-            try:
-                obj = json.loads(ln)
-            except ValueError:
-                continue
-            if not isinstance(obj, dict):
-                continue
-            if obj.get("type") in ("session_meta", "response_item", "event_msg", "turn_context"):
-                detected = "codex"
-                break
-            if obj.get("type") in ("user", "assistant", "summary") and ("message" in obj or "sessionId" in obj):
-                detected = "claude"
-                break
-        detected = detected or ("codex" if ".codex" in p.parts else "claude")
+    try:
+        if not p.is_file():
+            return None
+        detected = source
+        if detected is None:
+            with p.open("r", encoding="utf-8", errors="replace") as f:
+                seen = 0
+                for ln in f:
+                    if not ln.strip():
+                        continue
+                    seen += 1
+                    try:
+                        obj = json.loads(ln)
+                    except ValueError:
+                        obj = None
+                    if isinstance(obj, dict):
+                        if obj.get("type") in ("session_meta", "response_item", "event_msg", "turn_context"):
+                            detected = "codex"
+                            break
+                        if obj.get("type") in ("user", "assistant", "summary") and ("message" in obj or "sessionId" in obj):
+                            detected = "claude"
+                            break
+                    if seen >= 15:
+                        break
+            if seen == 0:
+                return None
+            detected = detected or ("codex" if ".codex" in p.parts else "claude")
 
-    sid = p.stem
-    cwd = ""
-    raw_msgs: list[tuple[str, str]] = []
-    tasks: list[str] = []
+        sid = p.stem
+        cwd = ""
+        raw_msgs: list[tuple[str, str]] = []
+        tasks: list[str] = []
+        any_line = False
 
-    for ln in lines:
-        try:
-            obj = json.loads(ln)
-        except ValueError:
-            continue
-        if not isinstance(obj, dict):
-            continue
-        if detected == "claude":
-            if not cwd and isinstance(obj.get("cwd"), str):
-                cwd = obj["cwd"]
-            if isinstance(obj.get("sessionId"), str) and obj["sessionId"]:
-                sid = obj["sessionId"]
-            if obj.get("isMeta") or obj.get("isSidechain"):
-                continue
-            t = obj.get("type")
-            if t in ("user", "assistant"):
-                msg = obj.get("message") or {}
-                role = msg.get("role") or t
-                txt = _extract_claude_content(msg.get("content"))
-                if txt:
-                    raw_msgs.append((role, txt))
-                    if role == "user" and not txt.startswith("[tool result:"):
-                        tasks.append(txt[:200])
-        else:
-            t = obj.get("type")
-            pl = obj.get("payload")
-            if not isinstance(pl, dict):
-                continue
-            if t == "session_meta":
-                if isinstance(pl.get("id"), str) and pl["id"]:
-                    sid = pl["id"]
-                if isinstance(pl.get("cwd"), str) and pl["cwd"]:
-                    cwd = pl["cwd"]
-            elif t == "turn_context" and not cwd and isinstance(pl.get("cwd"), str):
-                cwd = pl["cwd"]
-            elif t == "response_item" and pl.get("type") == "message":
-                role = pl.get("role")
-                if role in ("user", "assistant"):
-                    txt = _extract_codex_content(pl.get("content"))
-                    if txt:
-                        raw_msgs.append((role, txt))
-                        if role == "user":
+        with p.open("r", encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                if not ln.strip():
+                    continue
+                any_line = True
+                try:
+                    obj = json.loads(ln)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                if detected == "claude":
+                    if not cwd and isinstance(obj.get("cwd"), str):
+                        cwd = obj["cwd"]
+                    if isinstance(obj.get("sessionId"), str) and obj["sessionId"]:
+                        sid = obj["sessionId"]
+                    if obj.get("isMeta") or obj.get("isSidechain"):
+                        continue
+                    t = obj.get("type")
+                    if t in ("user", "assistant"):
+                        msg = obj.get("message")
+                        if not isinstance(msg, dict):
+                            continue
+                        role = msg.get("role") or t
+                        txt = _extract_claude_content(msg.get("content"))
+                        if txt:
+                            raw_msgs.append((role, txt))
+                            if role == "user" and not txt.startswith("[tool result:"):
+                                tasks.append(txt[:200])
+                else:
+                    t = obj.get("type")
+                    pl = obj.get("payload")
+                    if not isinstance(pl, dict):
+                        continue
+                    if t == "session_meta":
+                        if isinstance(pl.get("id"), str) and pl["id"]:
+                            sid = pl["id"]
+                        if isinstance(pl.get("cwd"), str) and pl["cwd"]:
+                            cwd = pl["cwd"]
+                    elif t == "turn_context" and not cwd and isinstance(pl.get("cwd"), str):
+                        cwd = pl["cwd"]
+                    elif t == "response_item" and pl.get("type") == "message":
+                        role = pl.get("role")
+                        if role in ("user", "assistant"):
+                            txt = _extract_codex_content(pl.get("content"))
+                            if txt:
+                                raw_msgs.append((role, txt))
+                                if role == "user":
+                                    tasks.append(txt[:200])
+                    elif t == "event_msg" and pl.get("type") == "user_message":
+                        txt = _strip_boilerplate(str(pl.get("message") or ""))
+                        if txt and (not raw_msgs or raw_msgs[-1] != ("user", txt)):
+                            raw_msgs.append(("user", txt))
                             tasks.append(txt[:200])
-            elif t == "event_msg" and pl.get("type") == "user_message":
-                txt = _strip_boilerplate(str(pl.get("message") or ""))
-                if txt and (not raw_msgs or raw_msgs[-1] != ("user", txt)):
-                    raw_msgs.append(("user", txt))
-                    tasks.append(txt[:200])
-            elif t == "event_msg" and pl.get("type") == "agent_message":
-                txt = _strip_boilerplate(str(pl.get("message") or ""))
-                if txt and (not raw_msgs or raw_msgs[-1] != ("assistant", txt)):
-                    raw_msgs.append(("assistant", txt))
+                    elif t == "event_msg" and pl.get("type") == "agent_message":
+                        txt = _strip_boilerplate(str(pl.get("message") or ""))
+                        if txt and (not raw_msgs or raw_msgs[-1] != ("assistant", txt)):
+                            raw_msgs.append(("assistant", txt))
+    except OSError:
+        return None
+    if not any_line:
+        return None
 
     messages = _merge_messages(raw_msgs)
     if not messages:

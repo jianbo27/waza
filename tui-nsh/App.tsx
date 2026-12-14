@@ -1,7 +1,7 @@
 // waza TUI frontend built on longbridge/nsh.
 // Connects over loopback WebSocket (WAZA_TUI_WS) to Python's RpcUi bridge.
-import { batch, cleanup, Clipboard, computed, effect, keymap, List, mount, signal, Text, View } from "nsh";
-import type { InputRef, ListRef, Signal } from "nsh";
+import { batch, cleanup, Clipboard, computed, effect, host, keymap, List, mount, Scroll, signal, Text, View } from "nsh";
+import type { InputRef, ListRef, ScrollRef, Signal } from "nsh";
 import { Button, Input, TextView } from "nsh/base";
 import type { TextViewStyles } from "nsh/base";
 import process from "process";
@@ -127,11 +127,13 @@ type Status = {
   sandbox: string;
   sandboxDesc: string;
   sandboxed: boolean;
+  sandboxNet?: boolean;
   permission: string;
   themeLabel: string;
   cwd?: string;
   updateLatest?: string;
   goalActive?: boolean;
+  goalRound?: number;
 };
 
 const RENDERED_STATUS_KEYS: readonly (keyof Status)[] = [
@@ -144,11 +146,13 @@ const RENDERED_STATUS_KEYS: readonly (keyof Status)[] = [
   "sandbox",
   "sandboxDesc",
   "sandboxed",
+  "sandboxNet",
   "permission",
   "themeLabel",
   "cwd",
   "updateLatest",
   "goalActive",
+  "goalRound",
 ];
 
 type RecentSession = {
@@ -170,7 +174,7 @@ type AnswerTimelineItem = {
 
 type TimelineItem =
   | { id: string; kind: "user" | "say" | "dim" | "warn" | "note" | "made" | "footer"; text: string }
-  | { id: string; kind: "output"; preview: string; full: string; extraLines: number; expanded: Signal<boolean> }
+  | { id: string; kind: "output"; raw: string; preview: string; full?: string; extraLines: number; expanded: Signal<boolean> }
   | { id: string; kind: "sandbox_net_hint"; text: string; acted: Signal<boolean> }
   | AnswerTimelineItem
   | { id: string; kind: "diff"; text: string; fenced?: string; copied: Signal<boolean> }
@@ -277,6 +281,7 @@ const STATIC_SUBCOMMANDS: Record<string, [string, string][]> = {
   "/tools": [
     ["show", "print a saved tool's source and tests"],
     ["test", "run fresh-namespace tests for one or all saved tools"],
+    ["approve", "approve a saved tool to run outside the sandbox"],
     ["rm", "retire a saved tool"],
     ["export", "export a saved tool to a portable .py file"],
     ["import", "verify a .py tool in the sandbox and keep it"],
@@ -309,6 +314,7 @@ const STATIC_SUBCOMMANDS: Record<string, [string, string][]> = {
   "/mcp": [
     ["list", "list configured external stdio MCP servers"],
     ["tools", "inspect tools exposed by configured MCP servers"],
+    ["trust", "approve a project MCP server from .waza/mcp.json"],
     ["add", "register an external stdio MCP server"],
     ["rm", "remove an external MCP server"],
     ["reload", "restart and reload configured MCP servers"],
@@ -488,14 +494,23 @@ function samePalette(a: Palette, b: Palette): boolean {
 }
 
 function compactModelLabel(raw: string): string {
-  const slash = raw.indexOf("/");
-  if (slash > 0 && raw.length - slash - 1 >= 6) {
-    const prov = raw.slice(0, slash);
-    if (prov === "anthropic" || prov === "openai") {
-      return raw.slice(slash + 1);
-    }
+  // Strip any leading provider/ (and openrouter/<vendor>/) prefix + gateway " → served" suffix for compact status rail display.
+  const arrow = raw.indexOf(" → ");
+  const head = arrow > 0 ? raw.slice(arrow + 3).trim() : raw;
+  const lastSlash = head.lastIndexOf("/");
+  if (lastSlash > 0 && head.length - lastSlash - 1 >= 4) {
+    return head.slice(lastSlash + 1);
   }
-  return raw;
+  return head;
+}
+
+const DRAFT_URL_RE = /https?:\/\/\S/i;
+
+function maskQueuedPrompt(raw: string): string {
+  const s = raw.replace(/\s+/g, " ").trim();
+  const m = /^(\/connect\s+\S+)\s+(.+)$/i.exec(s);
+  if (m) return `${m[1]} ••••`;
+  return s;
 }
 
 const INSTANT_SLASH_CMDS = new Set([
@@ -505,31 +520,55 @@ const INSTANT_SLASH_CMDS = new Set([
   "/clear",
   "/doctor",
   "/perf",
+  "/speed",
   "/undo",
   "/retry",
   "/exit",
   "/quit",
+  "/stop",
+  "/cancel",
   "/model",
+  "/connect",
+  "/permission",
+  "/permissions",
+  "/import",
   "/theme",
   "/resume",
+  "/compact",
+  "/goal",
+  "/test",
+  "/fix",
+  "/copy",
+  "/share",
+  "/export",
+  "/fork",
+  "/init",
+  "/learn",
   "/diff",
   "/context",
   "/tools",
   "/memory",
+  "/mem",
   "/mcp",
   "/worktree",
+  "/wt",
   "/plan",
   "/review",
   "/commit",
   "/sandbox",
   "/skills",
+  "/skill",
   "/checkpoint",
   "/rewind",
   "/pin",
+  "/pins",
   "/vars",
+  "/var",
   "/jobs",
   "/update",
 ]);
+
+const EFFORT_LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 function fencedMarkdown(lang: string, body: string): string {
   let run = 3;
@@ -546,14 +585,22 @@ function fencedMarkdown(lang: string, body: string): string {
   return `${fence}${lang}\n${body}\n${fence}`;
 }
 
-function formatOutputRail(raw: string): { preview: string; full: string; extraLines: number } {
+function renderOutputRail(raw: string): string {
   const lines = raw.split("\n");
-  const render = (arr: string[]) => arr.map((ln, idx) => (idx === 0 ? `⎿ ${ln}` : `│ ${ln}`)).join("\n");
-  const full = render(lines);
+  return lines.map((ln, idx) => (idx === 0 ? `⎿ ${ln}` : `│ ${ln}`)).join("\n");
+}
+
+function formatOutputRail(raw: string): { raw: string; preview: string; full?: string; extraLines: number } {
+  const lines = raw.split("\n");
   if (lines.length <= 16) {
-    return { preview: full, full, extraLines: 0 };
+    const rendered = lines.map((ln, idx) => (idx === 0 ? `⎿ ${ln}` : `│ ${ln}`)).join("\n");
+    return { raw, preview: rendered, full: rendered, extraLines: 0 };
   }
-  return { preview: render(lines.slice(0, 16)), full, extraLines: lines.length - 16 };
+  const preview = lines
+    .slice(0, 16)
+    .map((ln, idx) => (idx === 0 ? `⎿ ${ln}` : `│ ${ln}`))
+    .join("\n");
+  return { raw, preview, extraLines: lines.length - 16 };
 }
 
 const WELCOME_QUICK_ACTIONS: readonly string[] = ["/resume", "/model", "/skills", "/theme", "/help"];
@@ -875,7 +922,7 @@ function TimelineRow(props: {
               <View style={{ flexDirection: "row", gap: 8 }}>
                 <View style={{ width: 8, flexShrink: 0 }} />
                 <Text style={{ color: p.dim, flex: 1, minWidth: 0, userSelect: "text" }}>
-                  {() => (it.expanded() ? it.full : it.preview)}
+                  {() => (it.expanded() ? (it.full ??= renderOutputRail(it.raw)) : it.preview)}
                 </Text>
               </View>
               {it.extraLines > 0 ? (
@@ -1006,33 +1053,127 @@ function TimelineRow(props: {
   );
 }
 
+// ConfirmBar hotkeys arm only after this long without a keystroke, so type-ahead can't answer a block nobody has seen.
+const CONFIRM_ARM_MS = 500;
+const CONFIRM_CODE_MAX_H = 240;
+
+// Every printable keystroke as nsh/keymap names it (US layout, as the terminal host reports keys) and the text it types:
+// while a ConfirmBar is up the composer is hidden, so these carry type-ahead back into the draft.
+const TYPE_AHEAD_KEYS: [string, string][] = (() => {
+  const out: [string, string][] = [["space", " "]];
+  for (const c of "abcdefghijklmnopqrstuvwxyz") out.push([c, c], [`shift+${c}`, c.toUpperCase()]);
+  const shiftedDigits = ")!@#$%^&*(";
+  for (let d = 0; d < 10; d++) out.push([String(d), String(d)], [`shift+${d}`, shiftedDigits[d]]);
+  const punct: [string, string, string][] = [
+    ["`", "`", "~"],
+    ["minus", "-", "_"],
+    ["plus", "=", "+"],
+    ["[", "[", "{"],
+    ["]", "]", "}"],
+    ["\\", "\\", "|"],
+    [";", ";", ":"],
+    ["'", "'", '"'],
+    [",", ",", "<"],
+    [".", ".", ">"],
+    ["/", "/", "?"],
+  ];
+  for (const [k, plain, shifted] of punct) out.push([k, plain], [`shift+${k}`, shifted]);
+  return out;
+})();
+
 function ConfirmBar(props: {
   req: ConfirmReq;
   palette: () => Palette;
   mdStyles: () => TextViewStyles;
   expanded: Signal<boolean>;
+  armed: () => boolean;
   onResolve: (d: "y" | "n" | "a" | "cancel") => void;
-  onCopyLatest: () => void;
+  // A key that did not answer: `text` goes into the composer draft (null: backspace) and the arming window restarts.
+  onTypeAhead: (text: string | null) => void;
+  onCopyCode: (code: string, blockIndex: number) => void;
 }) {
-  keymap.bind({
-    y: () => props.onResolve("y"),
-    n: () => props.onResolve("n"),
-    a: () => props.onResolve("a"),
-    return: () => props.onResolve("y"),
-    escape: () => props.onResolve("cancel"),
-    "ctrl+y": () => props.onCopyLatest(),
+  let scrollRef: ScrollRef | null = null;
+  const scrollY = signal(0);
+  const viewH = signal(0);
+  const contentH = signal(0);
+  const maxScroll = () => Math.max(0, contentH() - viewH());
+  const scrollTo = (y: number) => {
+    if (!scrollRef || !props.expanded()) return;
+    const next = Math.max(0, Math.min(maxScroll(), y));
+    scrollRef.scrollTo({ y: next, animated: false });
+    scrollY.set(next);
+  };
+  const page = () => Math.max(16, viewH() - 16);
+  const moreLines = computed(() => (props.expanded() ? Math.ceil((maxScroll() - scrollY()) / 16) : 0));
+
+  effect(() => {
+    // Toggling expanded remounts <Scroll> at y=0, so keep scrollY in sync.
+    props.expanded();
+    scrollY.set(0);
   });
 
+  const answer = (decision: "y" | "n" | "a" | "cancel", text: string) => () => {
+    if (props.armed()) props.onResolve(decision);
+    else props.onTypeAhead(text);
+  };
+  const bindings: Record<string, () => void> = {};
+  for (const [keystroke, text] of TYPE_AHEAD_KEYS) bindings[keystroke] = () => props.onTypeAhead(text);
+  Object.assign(bindings, {
+    y: answer("y", "y"),
+    n: answer("n", "n"),
+    "shift+a": answer("a", "A"),
+    return: answer("y", ""),
+    escape: answer("cancel", ""),
+    "ctrl+y": () => props.onCopyCode(props.req.code, props.req.index),
+  });
+  keymap.bind(bindings, { when: "always" });
+  keymap.bind(
+    {
+      backspace: () => props.onTypeAhead(null),
+      up: () => scrollTo(scrollY() - 16),
+      down: () => scrollTo(scrollY() + 16),
+      pageup: () => scrollTo(scrollY() - page()),
+      pagedown: () => scrollTo(scrollY() + page()),
+      home: () => scrollTo(0),
+      end: () => scrollTo(maxScroll()),
+    },
+    { when: "always", repeat: true }
+  );
+
   const codeLines = props.req.code.split("\n");
-  const maxPreviewLines = 14;
-  const previewCode =
-    codeLines.length > maxPreviewLines
-      ? `${codeLines.slice(0, maxPreviewLines).join("\n")}\n# … +${codeLines.length - maxPreviewLines} more lines`
-      : props.req.code;
   return (
     <ModalFrame borderColor={() => props.palette().warn}>
       <Text style={{ fontWeight: "bold", color: props.palette().warn }}>{`Approve py #${props.req.index} (${codeLines.length}L)`}</Text>
-      {() => (props.expanded() ? <TextView markdown={fencedMarkdown("python", previewCode)} styles={props.mdStyles()} /> : null)}
+      {() =>
+        props.expanded() ? (
+          <Scroll
+            ref={(r) => {
+              scrollRef = r;
+            }}
+            style={{ maxHeight: CONFIRM_CODE_MAX_H }}
+            onLayout={({ bounds }) => viewH.set(bounds.size.height)}
+            onScroll={({ offset, contentSize, size }) => {
+              scrollY.set(offset.y);
+              contentH.set(contentSize.height);
+              viewH.set(size.height);
+            }}
+          >
+            <View onLayout={({ bounds }) => contentH.set(bounds.size.height)}>
+              <TextView markdown={fencedMarkdown("python", props.req.code)} styles={props.mdStyles()} />
+            </View>
+          </Scroll>
+        ) : null
+      }
+      {() =>
+        moreLines() > 0 ? (
+          <Text style={{ color: props.palette().faint }}>{`↓ ${moreLines()} more lines · pgdn / ↓ to scroll`}</Text>
+        ) : null
+      }
+      {() =>
+        props.armed() ? null : (
+          <Text style={{ color: props.palette().faint }}>keys arm after a pause in typing · typed text stays in your draft</Text>
+        )
+      }
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 16 }}>
         <Button
           onPress={() => props.onResolve("y")}
@@ -1056,7 +1197,7 @@ function ConfirmBar(props: {
           hoverStyle={{ backgroundColor: props.palette().selBg }}
           activeStyle={{ backgroundColor: props.palette().surface }}
         >
-          <Text style={{ color: props.palette().accent, flexShrink: 0 }}>[a] auto session</Text>
+          <Text style={{ color: props.palette().accent, flexShrink: 0 }}>[shift+a] auto session</Text>
         </Button>
         <Button
           onPress={() => props.onResolve("cancel")}
@@ -1073,6 +1214,14 @@ function ConfirmBar(props: {
           activeStyle={{ backgroundColor: props.palette().surface }}
         >
           <Text style={{ color: props.palette().faint, flexShrink: 0 }}>{() => (props.expanded() ? "[ctrl+o] hide code" : "[ctrl+o] view code")}</Text>
+        </Button>
+        <Button
+          onPress={() => props.onCopyCode(props.req.code, props.req.index)}
+          style={{ flexShrink: 0 }}
+          hoverStyle={{ backgroundColor: props.palette().selBg }}
+          activeStyle={{ backgroundColor: props.palette().surface }}
+        >
+          <Text style={{ color: props.palette().faint, flexShrink: 0 }}>[ctrl+y] copy</Text>
         </Button>
       </View>
     </ModalFrame>
@@ -1167,6 +1316,10 @@ function PickerModal(props: {
     pagedown: () => win.move(PAGE, false),
     escape: () => props.onResolve(null, -1, null),
   };
+  if (hasLevels) {
+    bindings.tab = () => stepLevel(1);
+    bindings["shift+tab"] = () => stepLevel(-1);
+  }
   for (const [rawKey, actionName] of Object.entries(props.req.keys || {})) {
     bindings[mapKeyName(rawKey)] = () => submit(actionName);
   }
@@ -1179,7 +1332,7 @@ function PickerModal(props: {
 
   const curHint = computed(() => {
     const raw = selectedRow()?.opt.hint || props.req.hint;
-    if (filter().length > 0) return raw.replace(/\s*·\s*←→[^·]*/g, "");
+    if (filter().length > 0) return raw.replace(/←→/g, "tab");
     return raw;
   });
 
@@ -1728,6 +1881,8 @@ function ComposerBox(props: {
   hasPrediction: () => boolean;
   queued: () => number;
   modelText: () => string;
+  modelMaxWidth: () => number;
+  effortText: () => string;
   ctxPctText: () => string;
   ctxTone: () => string;
   showCompactBtn: () => boolean;
@@ -1736,6 +1891,7 @@ function ComposerBox(props: {
   sandboxTone: () => string;
   permText: () => string;
   permTone: () => string;
+  onRailWidth: (width: number) => void;
   onRunCmd: (cmd: string) => void;
   onCyclePerm: () => void;
   onRef: (r: InputRef | null) => void;
@@ -1869,15 +2025,40 @@ function ComposerBox(props: {
           paddingHorizontal: 8,
         }}
       >
-        <View style={{ flex: 1, minWidth: 0, flexDirection: "row", gap: 8, overflow: "hidden" }}>
+        <View
+          style={{ flex: 1, minWidth: 0, flexDirection: "row", gap: 8, overflow: "hidden" }}
+          onLayout={({ bounds }) => props.onRailWidth(bounds.size.width)}
+        >
           <Button
             onPress={() => props.onRunCmd("/model")}
             style={{ flexShrink: 1, minWidth: 0 }}
             hoverStyle={{ backgroundColor: props.palette().selBg }}
           >
-            <Text style={{ color: props.palette().dim, fontWeight: "bold", numberOfLines: 1, textOverflow: "ellipsis" }}>
-              {props.modelText}
-            </Text>
+            <View style={{ flexDirection: "row", gap: 8, minWidth: 0 }}>
+              <Text
+                style={{
+                  color: props.palette().dim,
+                  fontWeight: "bold",
+                  flexShrink: 1,
+                  minWidth: 0,
+                  maxWidth: props.modelMaxWidth() || undefined,
+                  numberOfLines: 1,
+                  textOverflow: "ellipsis",
+                }}
+              >
+                {props.modelText}
+              </Text>
+              <Text
+                style={{
+                  display: props.effortText() ? "flex" : "none",
+                  color: props.palette().faint,
+                  flexShrink: 0,
+                  numberOfLines: 1,
+                }}
+              >
+                {props.effortText}
+              </Text>
+            </View>
           </Button>
           <Text style={{ color: props.palette().faint, flexShrink: 0 }}>·</Text>
           <Button
@@ -1899,10 +2080,10 @@ function ComposerBox(props: {
               </Button>
             ) : null
           }
-          <Text style={{ color: props.palette().faint, flexShrink: 0 }}>·</Text>
+          <Text style={{ display: props.toolsText() ? "flex" : "none", color: props.palette().faint, flexShrink: 0 }}>·</Text>
           <Button
             onPress={() => props.onRunCmd("/tools")}
-            style={{ flexShrink: 0 }}
+            style={{ display: props.toolsText() ? "flex" : "none", flexShrink: 0 }}
             hoverStyle={{ backgroundColor: props.palette().selBg }}
           >
             <Text style={{ color: props.palette().faint, flexShrink: 0, numberOfLines: 1 }}>{props.toolsText}</Text>
@@ -1976,6 +2157,8 @@ function parseAtFragment(text: string, cursor = text.length): { start: number; e
 }
 
 const MAX_PROMPT_HISTORY = 2000;
+// Matches rpc.py _INTERRUPT_REARM_S.
+const INTERRUPT_REARM_MS = 5000;
 const MAX_FILE_MATCHES = 80;
 
 function readInitialStatusEnv(): Record<string, unknown> | null {
@@ -2006,6 +2189,7 @@ function App() {
     sandbox: "sandbox",
     sandboxDesc: "sandboxed · no network",
     sandboxed: true,
+    sandboxNet: false,
     permission: "ask",
     themeLabel: "Graphite Cyan",
   });
@@ -2034,12 +2218,15 @@ function App() {
   const pickReq = signal<PickReq | null>(null);
   const confirmReq = signal<ConfirmReq | null>(null);
   const confirmExpanded = signal(false);
+  const confirmArmed = signal(false);
   const lineReq = signal<LineReq | null>(null);
   const connected = signal(false);
   // Updated ONLY on programmatic text replacement (Enter/Tab/History/Ctrl-C/Modal), NEVER on user keystrokes.
   const progDraft = signal("");
   const lineCount = signal(1);
   const histActive = signal(false);
+  const draftHasUrl = signal(false);
+  const scrolledUp = signal(false);
 
   let draftText = "";
   let cursorStart = 0;
@@ -2055,9 +2242,14 @@ function App() {
   let lastMeasuredHeight = 0;
   let workingStartedAt = 0;
   let lastStreamSpinAt = 0;
+  let lastInterruptAt = 0;
+  let interruptSentAt = 0;
+  let confirmArmTimer: ReturnType<typeof setTimeout> | null = null;
   let inputRef: InputRef | null = null;
   let listRef: ListRef | null = null;
   let listViewportHeight = 320;
+  let listContentHeight = 0;
+  let listScrollY = 0;
   let streamBuf = "";
   let liveStreamItem: AnswerTimelineItem | null = null;
   const promptHistory: string[] = [];
@@ -2103,6 +2295,10 @@ function App() {
     if (ctrlCTimer) {
       clearTimeout(ctrlCTimer);
       ctrlCTimer = null;
+    }
+    if (confirmArmTimer) {
+      clearTimeout(confirmArmTimer);
+      confirmArmTimer = null;
     }
     if (hydrateScrollTimer) {
       clearTimeout(hydrateScrollTimer);
@@ -2334,6 +2530,38 @@ function App() {
     latestAnswerFlag = null;
   };
 
+  const clearConfirmArmTimer = () => {
+    if (confirmArmTimer) {
+      clearTimeout(confirmArmTimer);
+      confirmArmTimer = null;
+    }
+  };
+
+  const restartConfirmArming = () => {
+    confirmArmed.set(false);
+    clearConfirmArmTimer();
+    confirmArmTimer = setTimeout(() => {
+      confirmArmTimer = null;
+      if (confirmReq()) confirmArmed.set(true);
+    }, CONFIRM_ARM_MS);
+  };
+
+  const handleConfirmTypeAhead = (text: string | null) => {
+    if (!confirmReq()) return;
+    restartConfirmArming();
+    const start = Math.min(cursorStart, cursorEnd);
+    const end = Math.max(cursorStart, cursorEnd);
+    if (text === null) {
+      const from = start === end ? Math.max(0, start - 1) : start;
+      if (end > from) setComposerText(draftText.slice(0, from) + draftText.slice(end), { suppressCompletions: true, cursor: from });
+    } else if (text) {
+      setComposerText(`${draftText.slice(0, start)}${text}${draftText.slice(end)}`, {
+        suppressCompletions: true,
+        cursor: start + text.length,
+      });
+    }
+  };
+
   const prepareServerModal = () => {
     clearStream();
     setWorkingState(null);
@@ -2341,6 +2569,7 @@ function App() {
     confirmReq.set(null);
     pickReq.set(null);
     lineReq.set(null);
+    inputRef?.blur();
     if (progDraft() !== draftText) progDraft.set(draftText);
   };
 
@@ -2503,6 +2732,11 @@ function App() {
     updateLineCount();
   };
 
+  const syncDraftUrlFlag = (value: string) => {
+    const has = value.includes("://") && DRAFT_URL_RE.test(value);
+    if (has !== draftHasUrl()) draftHasUrl.set(has);
+  };
+
   const handleComposerChange = (value: string) => {
     // Zero-op fast path: keep user typing 100% native inside Rust <Input> without echoing SetProp("value") back!
     const prevLen = draftText.length;
@@ -2512,10 +2746,11 @@ function App() {
       cursorEnd = value.length;
     } else {
       const delta = value.length - prevLen;
-      const nextPos = Math.max(0, Math.min(value.length, cursorStart + delta));
+      const nextPos = Math.max(0, Math.min(value.length, Math.max(cursorStart, cursorEnd) + delta));
       cursorStart = nextPos;
       cursorEnd = nextPos;
     }
+    syncDraftUrlFlag(value);
     compNavigated = false;
     if (histCursor >= 0 && value !== promptHistory[histCursor]) {
       histCursor = -1;
@@ -2551,6 +2786,11 @@ function App() {
   const handleComposerSelection = (start: number, end: number) => {
     cursorStart = Math.max(0, Math.min(start, draftText.length));
     cursorEnd = Math.max(0, Math.min(end, draftText.length));
+    if (histActive() && lastLineCount > 1 && cursorStart > 0 && cursorStart < draftText.length) {
+      histCursor = -1;
+      savedDraft = "";
+      histActive.set(false);
+    }
     if ((compActive || draftText.indexOf("@") !== -1) && draftText.charCodeAt(0) !== 47 && !compDismissed()) {
       syncCompletionsNow(draftText, cursorStart);
     }
@@ -2560,6 +2800,7 @@ function App() {
     const suppress = Boolean(opts?.suppressCompletions);
     const prevText = draftText;
     draftText = next;
+    syncDraftUrlFlag(next);
     const caret = opts?.cursor !== undefined ? Math.max(0, Math.min(opts.cursor, next.length)) : next.length;
     cursorStart = caret;
     cursorEnd = caret;
@@ -2637,6 +2878,259 @@ function App() {
   };
 
   const wsUrl = (process.env as Record<string, string | undefined>).WAZA_TUI_WS;
+  const onServerFrame = (ev: { data: unknown }) => {
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(typeof ev.data === "string" ? ev.data : "");
+    } catch {
+      return;
+    }
+    const t = String(msg.type || "");
+    batch(() => {
+      if (t === "init") {
+        if (msg.status) mergeStatus(msg.status as Record<string, unknown>);
+        if (Array.isArray(msg.commands)) {
+          commands.set(
+            (msg.commands as { cmd: string; help: string }[]).map((c) => {
+              const help = c.help.split("  ").slice(-1)[0];
+              return {
+                cmd: c.cmd,
+                low: c.cmd.toLowerCase(),
+                help,
+                helpLow: help.toLowerCase(),
+              };
+            })
+          );
+        }
+        if (msg.dynamicSubs && typeof msg.dynamicSubs === "object") {
+          dynamicSubs.set(msg.dynamicSubs as Record<string, [string, string][]>);
+        }
+      } else if (t === "init_extra") {
+        if (Array.isArray(msg.history)) {
+          const loaded: string[] = [];
+          for (const h of msg.history) {
+            if (typeof h === "string" && h.trim()) loaded.push(h);
+          }
+          if (loaded.length && promptHistory.length && loaded[loaded.length - 1] === promptHistory[0]) {
+            loaded.pop();
+          }
+          if (loaded.length) {
+            promptHistory.unshift(...loaded);
+            if (histCursor >= 0) histCursor += loaded.length;
+            if (promptHistory.length > MAX_PROMPT_HISTORY) {
+              const dropped = promptHistory.length - MAX_PROMPT_HISTORY;
+              promptHistory.splice(0, dropped);
+              if (histCursor >= 0) {
+                histCursor = Math.max(-1, histCursor - dropped);
+                if (histCursor < 0) savedDraft = "";
+                histActive.set(histCursor >= 0);
+              }
+            }
+          }
+        }
+        if (msg.dynamicSubs && typeof msg.dynamicSubs === "object") {
+          dynamicSubs.update((prev) => ({ ...prev, ...(msg.dynamicSubs as Record<string, [string, string][]>) }));
+        }
+        if (msg.files) ingestFiles(msg.files);
+        if (msg.recentSession && typeof msg.recentSession === "object") {
+          const rs = msg.recentSession as Record<string, unknown>;
+          if (rs.id && rs.title) {
+            recentSession.set({
+              id: String(rs.id),
+              title: String(rs.title),
+              age: String(rs.age || ""),
+            });
+          }
+        }
+      } else if (t === "files") {
+        ingestFiles(msg.files);
+      } else if (t === "dynamic_subs") {
+        if (msg.dynamicSubs && typeof msg.dynamicSubs === "object") {
+          dynamicSubs.update((prev) => ({ ...prev, ...(msg.dynamicSubs as Record<string, [string, string][]>) }));
+        }
+      } else if (t === "status") {
+        mergeStatus(msg);
+      } else if (t === "busy") {
+        const isBusy = Boolean(msg.busy);
+        busy.set(isBusy);
+        if (!isBusy) {
+          interruptSentAt = 0;
+          const leftover = streamBuf.trim();
+          if (leftover) {
+            replaceStreamWith({ id: nextId(), kind: "note", text: leftover });
+          } else {
+            clearStream();
+          }
+          setWorkingState(null);
+        } else if (!workingActive() && !streamActive()) {
+          setWorkingState("Working", "");
+        }
+      } else if (t === "queue_cleared") {
+        queuedPrompts.set([]);
+      } else if (t === "queue_pop") {
+        queuedPrompts.update((q) => (q.length > 0 ? q.slice(1) : q));
+      } else if (t === "working") {
+        setWorkingState(String(msg.verb || "Working"), String(msg.detail || ""));
+      } else if (t === "stream") {
+        appendStream(String(msg.text || ""));
+      } else if (t === "stream_clear") {
+        clearStream();
+      } else if (t === "copy") {
+        void Clipboard.writeText(String(msg.text || ""));
+      } else if (t === "toast") {
+        const text = String(msg.text || "");
+        const rawTone = String(msg.tone || "success");
+        const tone = rawTone === "warn" || rawTone === "dim" ? rawTone : "success";
+        if (text) showToast(text, typeof msg.ms === "number" && msg.ms > 0 ? msg.ms : 4500, tone);
+      } else if (t === "confirm_close") {
+        clearConfirmArmTimer();
+        confirmReq.set(null);
+      } else if (t === "pick_close") {
+        pickReq.set(null);
+      } else if (t === "line_close") {
+        lineReq.set(null);
+      } else if (t === "sync_state") {
+        resetTimelineState();
+      } else if (t === "action") {
+        if (!busy()) setWorkingState(null);
+        finalizeStreamAsAction(msg);
+      } else if (t === "expand_code") {
+        const id = Number(msg.id || 0);
+        const sig = blockSignals.get(id);
+        if (sig) {
+          sig.set(true);
+          const idx = items().findIndex((it) => it.kind === "action" && it.blockId === id);
+          if (idx >= 0) {
+            setTimeout(() => listRef?.scrollToIndex({ index: idx, animated: false, viewPosition: 0 }), 0);
+          }
+        } else if (msg.code) {
+          push(makeActionItem({ ...msg, folded: false, prose: "" }, true));
+        }
+      } else if (t === "answer") {
+        setWorkingState(null);
+        finalizeStreamAsAnswer(String(msg.text || ""));
+      } else if (t === "diff") {
+        if (!busy()) setWorkingState(null);
+        push({ id: nextId(), kind: "diff", text: String(msg.text || ""), copied: signal(false) });
+      } else if (t === "output") {
+        clearStream();
+        if (!busy()) setWorkingState(null);
+        const rail = formatOutputRail(String(msg.text || ""));
+        push({ id: nextId(), kind: "output", ...rail, expanded: signal(false) });
+      } else if (t === "sandbox_net_hint") {
+        push({ id: nextId(), kind: "sandbox_net_hint", text: String(msg.text || "network blocked by sandbox"), acted: signal(false) });
+      } else if (
+        t === "user" ||
+        t === "say" ||
+        t === "dim" ||
+        t === "warn" ||
+        t === "note" ||
+        t === "made" ||
+        t === "footer"
+      ) {
+        const entryText = String(msg.text || "");
+        if (!busy()) setWorkingState(null);
+        const entry: TimelineItem = { id: nextId(), kind: t, text: entryText };
+        if (t === "note") replaceStreamWith(entry);
+        else push(entry);
+      } else if (t === "prediction") {
+        const nextPred = String(msg.text || "");
+        if (!draftText || !nextPred || nextPred.toLowerCase().startsWith(draftText.toLowerCase())) {
+          activePred = nextPred;
+          prediction.set(nextPred);
+        }
+      } else if (t === "confirm_req") {
+        prepareServerModal();
+        confirmExpanded.set(!Boolean(msg.folded ?? true));
+        confirmReq.set(msg as unknown as ConfirmReq);
+        restartConfirmArming();
+      } else if (t === "pick_req") {
+        prepareServerModal();
+        pickReq.set(msg as unknown as PickReq);
+      } else if (t === "line_req") {
+        prepareServerModal();
+        lineReq.set(msg as unknown as LineReq);
+      } else if (t === "staged_images") {
+        const rawImgs = Array.isArray(msg.images) ? (msg.images as Record<string, unknown>[]) : [];
+        stagedImages.set(
+          rawImgs.map((im) => ({
+            id: Number(im.id || 0),
+            label: String(im.label || "Image"),
+            kb: Number(im.kb || 1),
+          }))
+        );
+      } else if (t === "paste_text") {
+        const clip = String(msg.text || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+        if (clip && !modalOpen()) {
+          const start = Math.min(cursorStart, cursorEnd);
+          const end = Math.max(cursorStart, cursorEnd);
+          setComposerText(`${draftText.slice(0, start)}${clip}${draftText.slice(end)}`, {
+            suppressCompletions: true,
+            focus: true,
+            cursor: start + clip.length,
+          });
+        }
+      } else if (t === "hydrate") {
+        clearStream();
+        setWorkingState(null);
+        historyOpen.set(false);
+        queuedPrompts.set([]);
+        stagedImages.set([]);
+        resetTimelineState();
+        activePred = "";
+        prediction.set("");
+        listContentHeight = 0;
+        listScrollY = 0;
+        scrolledUp.set(false);
+        const rawAll = Array.isArray(msg.items) ? (msg.items as Record<string, unknown>[]) : [];
+        // Same cap as rpc.py _HYDRATE_MAX_ITEMS: the host trims first and reports `omitted`; this slice is a backstop.
+        const maxHydrate = 1200;
+        const clientOmitted = Math.max(0, rawAll.length - maxHydrate);
+        const rawItems = clientOmitted > 0 ? rawAll.slice(clientOmitted) : rawAll;
+        const omitted = clientOmitted + (typeof msg.omitted === "number" && msg.omitted > 0 ? msg.omitted : 0);
+        const built: TimelineItem[] = [];
+        if (omitted > 0) {
+          built.push({ id: nextId(), kind: "dim", text: `… ${omitted} earlier entries omitted` });
+        }
+        for (const raw of rawItems) {
+          const k = String(raw.kind || "");
+          if (k === "action") {
+            built.push(makeActionItem(raw, false));
+          } else if (k === "output") {
+            const rail = formatOutputRail(String(raw.text || ""));
+            built.push({ id: nextId(), kind: "output", ...rail, expanded: signal(false) });
+          } else if (k === "answer") {
+            built.push(makeAnswerItem(String(raw.text || "")));
+          } else if (k === "user" || k === "say" || k === "dim" || k === "warn" || k === "note" || k === "made" || k === "footer") {
+            built.push({ id: nextId(), kind: k, text: String(raw.text || "") });
+          }
+        }
+        items.set(built);
+        if (msg.status) mergeStatus(msg.status as Record<string, unknown>);
+        if (hydrateScrollTimer) clearTimeout(hydrateScrollTimer);
+        hydrateScrollTimer = setTimeout(() => {
+          hydrateScrollTimer = null;
+          listRef?.scrollToEnd({ animated: false });
+        }, 0);
+      } else if (t === "clear") {
+        clearStream();
+        setWorkingState(null);
+        historyOpen.set(false);
+        queuedPrompts.set([]);
+        stagedImages.set([]);
+        items.set([]);
+        resetTimelineState();
+        activePred = "";
+        prediction.set("");
+        scrolledUp.set(false);
+        listContentHeight = 0;
+        listScrollY = 0;
+        if (msg.status) mergeStatus(msg.status as Record<string, unknown>);
+      } else if (t === "exit") {
+        process.exit(0);
+      }
+    });
+  };
   if (wsUrl) {
     ws = new WebSocket(wsUrl);
     ws.onopen = () => connected.set(true);
@@ -2644,244 +3138,10 @@ function App() {
       if (!exiting) connected.set(false);
       process.exit(0);
     };
-    ws.onmessage = (ev) => {
-      let msg: Record<string, unknown>;
-      try {
-        msg = JSON.parse(typeof ev.data === "string" ? ev.data : "");
-      } catch {
-        return;
-      }
-      const t = String(msg.type || "");
-      batch(() => {
-        if (t === "init") {
-          if (msg.status) mergeStatus(msg.status as Record<string, unknown>);
-          if (Array.isArray(msg.commands)) {
-            commands.set(
-              (msg.commands as { cmd: string; help: string }[]).map((c) => {
-                const help = c.help.split("  ").slice(-1)[0];
-                return {
-                  cmd: c.cmd,
-                  low: c.cmd.toLowerCase(),
-                  help,
-                  helpLow: help.toLowerCase(),
-                };
-              })
-            );
-          }
-          if (msg.dynamicSubs && typeof msg.dynamicSubs === "object") {
-            dynamicSubs.set(msg.dynamicSubs as Record<string, [string, string][]>);
-          }
-        } else if (t === "init_extra") {
-          if (Array.isArray(msg.history)) {
-            const loaded: string[] = [];
-            for (const h of msg.history) {
-              if (typeof h === "string" && h.trim()) loaded.push(h);
-            }
-            if (loaded.length && promptHistory.length && loaded[loaded.length - 1] === promptHistory[0]) {
-              loaded.pop();
-            }
-            if (loaded.length) {
-              promptHistory.unshift(...loaded);
-              if (histCursor >= 0) histCursor += loaded.length;
-              if (promptHistory.length > MAX_PROMPT_HISTORY) {
-                const dropped = promptHistory.length - MAX_PROMPT_HISTORY;
-                promptHistory.splice(0, dropped);
-                if (histCursor >= 0) {
-                  histCursor = Math.max(-1, histCursor - dropped);
-                  if (histCursor < 0) savedDraft = "";
-                  histActive.set(histCursor >= 0);
-                }
-              }
-            }
-          }
-          if (msg.dynamicSubs && typeof msg.dynamicSubs === "object") {
-            dynamicSubs.update((prev) => ({ ...prev, ...(msg.dynamicSubs as Record<string, [string, string][]>) }));
-          }
-          if (msg.files) ingestFiles(msg.files);
-          if (msg.recentSession && typeof msg.recentSession === "object") {
-            const rs = msg.recentSession as Record<string, unknown>;
-            if (rs.id && rs.title) {
-              recentSession.set({
-                id: String(rs.id),
-                title: String(rs.title),
-                age: String(rs.age || ""),
-              });
-            }
-          }
-        } else if (t === "files") {
-          ingestFiles(msg.files);
-        } else if (t === "dynamic_subs") {
-          if (msg.dynamicSubs && typeof msg.dynamicSubs === "object") {
-            dynamicSubs.update((prev) => ({ ...prev, ...(msg.dynamicSubs as Record<string, [string, string][]>) }));
-          }
-        } else if (t === "status") {
-          mergeStatus(msg);
-        } else if (t === "busy") {
-          const isBusy = Boolean(msg.busy);
-          busy.set(isBusy);
-          if (!isBusy) {
-            const leftover = streamBuf.trim();
-            if (leftover) {
-              replaceStreamWith({ id: nextId(), kind: "note", text: leftover });
-            } else {
-              clearStream();
-            }
-            setWorkingState(null);
-          } else if (!workingActive() && !streamActive()) {
-            setWorkingState("Working", "");
-          }
-        } else if (t === "queue_cleared") {
-          queuedPrompts.set([]);
-        } else if (t === "working") {
-          setWorkingState(String(msg.verb || "Working"), String(msg.detail || ""));
-        } else if (t === "stream") {
-          appendStream(String(msg.text || ""));
-        } else if (t === "stream_clear") {
-          clearStream();
-        } else if (t === "copy") {
-          void Clipboard.writeText(String(msg.text || ""));
-        } else if (t === "toast") {
-          const text = String(msg.text || "");
-          const rawTone = String(msg.tone || "success");
-          const tone = rawTone === "warn" || rawTone === "dim" ? rawTone : "success";
-          if (text) showToast(text, typeof msg.ms === "number" && msg.ms > 0 ? msg.ms : 4500, tone);
-        } else if (t === "confirm_close") {
-          confirmReq.set(null);
-        } else if (t === "pick_close") {
-          pickReq.set(null);
-        } else if (t === "line_close") {
-          lineReq.set(null);
-        } else if (t === "sync_state") {
-          resetTimelineState();
-        } else if (t === "action") {
-          if (!busy()) setWorkingState(null);
-          finalizeStreamAsAction(msg);
-        } else if (t === "expand_code") {
-          const id = Number(msg.id || 0);
-          const sig = blockSignals.get(id);
-          if (sig) {
-            sig.set(true);
-            const idx = items().findIndex((it) => it.kind === "action" && it.blockId === id);
-            if (idx >= 0) {
-              setTimeout(() => listRef?.scrollToIndex({ index: idx, animated: false, viewPosition: 0 }), 0);
-            }
-          } else if (msg.code) {
-            push(makeActionItem({ ...msg, folded: false, prose: "" }, true));
-          }
-        } else if (t === "answer") {
-          setWorkingState(null);
-          finalizeStreamAsAnswer(String(msg.text || ""));
-        } else if (t === "diff") {
-          if (!busy()) setWorkingState(null);
-          push({ id: nextId(), kind: "diff", text: String(msg.text || ""), copied: signal(false) });
-        } else if (t === "output") {
-          clearStream();
-          if (!busy()) setWorkingState(null);
-          const rail = formatOutputRail(String(msg.text || ""));
-          push({ id: nextId(), kind: "output", ...rail, expanded: signal(false) });
-        } else if (t === "sandbox_net_hint") {
-          push({ id: nextId(), kind: "sandbox_net_hint", text: String(msg.text || "network blocked by sandbox"), acted: signal(false) });
-        } else if (
-          t === "user" ||
-          t === "say" ||
-          t === "dim" ||
-          t === "warn" ||
-          t === "note" ||
-          t === "made" ||
-          t === "footer"
-        ) {
-          const entryText = String(msg.text || "");
-          if (t === "user" && queuedPrompts().length > 0 && queuedPrompts()[0] === entryText) {
-            queuedPrompts.update((q) => q.slice(1));
-          }
-          if (!busy()) setWorkingState(null);
-          const entry: TimelineItem = { id: nextId(), kind: t, text: entryText };
-          if (t === "note") replaceStreamWith(entry);
-          else push(entry);
-        } else if (t === "prediction") {
-          const nextPred = String(msg.text || "");
-          if (!draftText || !nextPred || nextPred.toLowerCase().startsWith(draftText.toLowerCase())) {
-            activePred = nextPred;
-            prediction.set(nextPred);
-          }
-        } else if (t === "confirm_req") {
-          prepareServerModal();
-          confirmExpanded.set(!Boolean(msg.folded ?? true));
-          confirmReq.set(msg as unknown as ConfirmReq);
-        } else if (t === "pick_req") {
-          prepareServerModal();
-          pickReq.set(msg as unknown as PickReq);
-        } else if (t === "line_req") {
-          prepareServerModal();
-          lineReq.set(msg as unknown as LineReq);
-        } else if (t === "staged_images") {
-          const rawImgs = Array.isArray(msg.images) ? (msg.images as Record<string, unknown>[]) : [];
-          stagedImages.set(
-            rawImgs.map((im) => ({
-              id: Number(im.id || 0),
-              label: String(im.label || "Image"),
-              kb: Number(im.kb || 1),
-            }))
-          );
-        } else if (t === "paste_text") {
-          const clip = String(msg.text || "");
-          if (clip && !modalOpen()) {
-            const before = draftText.slice(0, cursorStart);
-            const after = draftText.slice(cursorEnd);
-            setComposerText(`${before}${clip}${after}`, {
-              suppressCompletions: true,
-              focus: true,
-              cursor: cursorStart + clip.length,
-            });
-          }
-        } else if (t === "hydrate") {
-          clearStream();
-          setWorkingState(null);
-          historyOpen.set(false);
-          queuedPrompts.set([]);
-          stagedImages.set([]);
-          resetTimelineState();
-          activePred = "";
-          prediction.set("");
-          const rawItems = Array.isArray(msg.items) ? (msg.items as Record<string, unknown>[]) : [];
-          const built: TimelineItem[] = [];
-          for (const raw of rawItems) {
-            const k = String(raw.kind || "");
-            if (k === "action") {
-              built.push(makeActionItem(raw, false));
-            } else if (k === "output") {
-              const rail = formatOutputRail(String(raw.text || ""));
-              built.push({ id: nextId(), kind: "output", ...rail, expanded: signal(false) });
-            } else if (k === "answer") {
-              built.push(makeAnswerItem(String(raw.text || "")));
-            } else if (k === "user" || k === "say" || k === "dim" || k === "warn" || k === "note" || k === "made" || k === "footer") {
-              built.push({ id: nextId(), kind: k, text: String(raw.text || "") });
-            }
-          }
-          items.set(built);
-          if (msg.status) mergeStatus(msg.status as Record<string, unknown>);
-          if (hydrateScrollTimer) clearTimeout(hydrateScrollTimer);
-          hydrateScrollTimer = setTimeout(() => {
-            hydrateScrollTimer = null;
-            listRef?.scrollToEnd({ animated: false });
-          }, 0);
-        } else if (t === "clear") {
-          clearStream();
-          setWorkingState(null);
-          historyOpen.set(false);
-          queuedPrompts.set([]);
-          stagedImages.set([]);
-          items.set([]);
-          resetTimelineState();
-          activePred = "";
-          prediction.set("");
-          if (msg.status) mergeStatus(msg.status as Record<string, unknown>);
-        } else if (t === "exit") {
-          process.exit(0);
-        }
-      });
-    };
+    ws.onmessage = onServerFrame;
   }
+  // The same JSON frames can arrive as host events: how headless tests (nsh/test `app.host.send`) drive the TUI.
+  host.on("frame", (data) => onServerFrame({ data: typeof data === "string" ? data : JSON.stringify(data) }));
 
   const slashMatches = computed((): CompletionEntry[] => {
     const text = slashQuery();
@@ -2905,8 +3165,26 @@ function App() {
       return [...b0, ...b1, ...b2];
     }
     const base = low.slice(0, space);
+    const rawTyped = text.slice(space + 1);
     const typed = low.slice(space + 1);
     if (base === "/resume" && /^\d+$/.test(typed.trim())) return [];
+    // Complete `/model <provider/model> <effort>` after the model spec.
+    if (base === "/model") {
+      const sp2 = rawTyped.indexOf(" ");
+      if (sp2 > 0) {
+        const modelSpec = rawTyped.slice(0, sp2).trim();
+        const effTyped = rawTyped.slice(sp2 + 1).trimStart().toLowerCase();
+        if (modelSpec && !effTyped.includes(" ")) {
+          return EFFORT_LEVELS.filter((lv) => lv.startsWith(effTyped)).map((lv) => ({
+            kind: "slash",
+            insert: `${base} ${modelSpec} ${lv}`,
+            label: `${base} ${modelSpec} ${lv}`,
+            help: "reasoning effort",
+          }));
+        }
+        return [];
+      }
+    }
     const subs = dynamicSubs()[base] ?? STATIC_SUBCOMMANDS[base];
     if (!subs) return [];
     const words = typed.split(" ").filter(Boolean);
@@ -2989,10 +3267,11 @@ function App() {
       if (stagedImages().length > 0) {
         const autoPrompt = stagedImages().length === 1 ? "Inspect the attached image." : "Inspect the attached images.";
         setComposerText("");
-        if (isComposerBusy()) {
+        const queued = isComposerBusy();
+        if (queued) {
           queuedPrompts.update((q) => [...q, autoPrompt]);
         }
-        send({ type: "submit", text: autoPrompt });
+        send({ type: "submit", text: autoPrompt, queued });
         listRef?.scrollToEnd({ animated: false });
         return;
       }
@@ -3050,10 +3329,13 @@ function App() {
     setComposerText("");
     prediction.set("");
     const normCmd = valLow.replace(/\s+/g, " ");
-    if (isComposerBusy() && normCmd !== "/goal clear" && normCmd !== "/stop" && normCmd !== "/cancel") {
-      queuedPrompts.update((q) => [...q, val]);
+    // The host pops exactly the submits tagged `queued`: its own busy view differs from ours by a round trip.
+    const queued = isComposerBusy() && normCmd !== "/goal clear" && normCmd !== "/stop" && normCmd !== "/cancel";
+    if (queued) {
+      queuedPrompts.update((q) => [...q, maskQueuedPrompt(val)]);
     }
-    send({ type: "submit", text: val });
+    send({ type: "submit", text: val, queued });
+    scrolledUp.set(false);
     listRef?.scrollToEnd({ animated: false });
   };
 
@@ -3090,9 +3372,24 @@ function App() {
 
   const handleInsertNewline = () => {
     if (modalOpen()) return;
-    const before = draftText.slice(0, cursorStart);
-    const after = draftText.slice(cursorEnd);
-    setComposerText(`${before}\n${after}`, { suppressCompletions: true, focus: true, cursor: cursorStart + 1 });
+    const start = Math.min(cursorStart, cursorEnd);
+    const end = Math.max(cursorStart, cursorEnd);
+    setComposerText(`${draftText.slice(0, start)}\n${draftText.slice(end)}`, {
+      suppressCompletions: true,
+      focus: true,
+      cursor: start + 1,
+    });
+  };
+
+  const triggerInterrupt = () => {
+    const now = Date.now();
+    lastInterruptAt = now;
+    // Repeated Esc/Ctrl+C while the turn winds down must not SIGINT the host again (it would cut the worker's
+    // interrupt grace short and restart it); the host drops repeats too.
+    if (interruptSentAt && now - interruptSentAt < INTERRUPT_REARM_MS) return;
+    interruptSentAt = now;
+    setWorkingState("Stopping", "cancelling turn…");
+    send({ type: "interrupt" });
   };
 
   const scrollTimelinePage = (dir: -1 | 1) => {
@@ -3100,6 +3397,21 @@ function App() {
     const total = items().length;
     if (!listRef || total === 0) return;
     const pagePx = Math.max(96, Math.floor(listViewportHeight * 0.85));
+    if (listContentHeight > listViewportHeight) {
+      const maxY = Math.max(0, listContentHeight - listViewportHeight);
+      const nextY = Math.max(0, Math.min(maxY, listScrollY + dir * pagePx));
+      listScrollY = nextY;
+      if (dir > 0 && nextY >= maxY - 24) {
+        listRef.scrollToEnd({ animated: false });
+        if (scrolledUp()) scrolledUp.set(false);
+      } else {
+        listRef.scrollToOffset({ offset: nextY, animated: false });
+        const up = maxY - nextY > 48;
+        if (up !== scrolledUp()) scrolledUp.set(up);
+      }
+      refocusComposer();
+      return;
+    }
     void listRef.measureScrollPosition().then((pos) => {
       if (!listRef) return;
       if (!pos) {
@@ -3209,7 +3521,7 @@ function App() {
       return;
     }
     if (isComposerBusy()) {
-      send({ type: "interrupt" });
+      triggerInterrupt();
     }
     refocusComposer();
   };
@@ -3256,6 +3568,7 @@ function App() {
         }
         if (confirmReq()) {
           const req = confirmReq()!;
+          clearConfirmArmTimer();
           confirmReq.set(null);
           send({ type: "confirm_res", reqId: req.reqId, decision: "cancel" });
           return;
@@ -3267,7 +3580,11 @@ function App() {
           return;
         }
         if (isComposerBusy()) {
-          send({ type: "interrupt" });
+          triggerInterrupt();
+          return;
+        }
+        // Brief cooldown after cancelling a turn so double-tapping Ctrl+C doesn't wipe draft or arm quit.
+        if (Date.now() - lastInterruptAt < 500) {
           return;
         }
         if (draftText.length > 0) {
@@ -3334,10 +3651,7 @@ function App() {
   const useSingleNav = computed(() => lineCount() <= 1 || histActive() || hasCompletions());
 
   // Fine-grained status rail memos so token/ctx ticks never re-evaluate unrelated buttons or styles.
-  const modelText = computed(() => {
-    const s = status();
-    return `${compactModelLabel(s.model)}${s.effort ? ` ${s.effort}` : ""}`;
-  });
+  const modelText = computed(() => compactModelLabel(status().model));
   const ctxPctText = computed(() => `ctx ${status().ctxPct}%`);
   const ctxTone = computed(() => {
     const pct = status().ctxPct;
@@ -3345,15 +3659,64 @@ function App() {
     return pct >= 90 ? p.alert : pct >= 70 ? p.warn : p.faint;
   });
   const showCompactBtn = computed(() => status().ctxPct >= 80 && !isComposerBusy() && !modalOpen());
+  const sandboxLabel = (s: Status, short: boolean) => {
+    if (s.permission === "bypass") return "";
+    if (s.sandboxed && s.sandbox === "sandbox" && s.sandboxNet === false) {
+      return short ? "● no-net" : "● sandbox · no-net";
+    }
+    return `${s.sandboxed ? "●" : "○"} ${s.sandbox}`;
+  };
+  // The rail's measured width in terminal cells (8px each; 0 until laid out). nsh may shrink any item of an overfull
+  // row, so drop low-priority items until it fits (1 = the effort level, 2 = also "N saved", 3 = also the short no-net
+  // label) and cap the model name to what is left: ctx %, the sandbox and the permission mode then stay whole.
+  const railWidth = signal(0);
+  const railCols = computed(() => Math.floor(railWidth() / 8));
+  const railEffortCols = (drop: number) => (drop < 1 && status().effort ? status().effort.length + 1 : 0);
+  const railFixedCols = (drop: number) => {
+    const s = status();
+    const tools = s.tools > 0 && drop < 2 ? `${s.tools} saved`.length : 0;
+    const widths = [
+      1,
+      ctxPctText().length,
+      showCompactBtn() ? 7 : 0,
+      tools ? 1 : 0,
+      tools,
+      1,
+      sandboxLabel(s, drop >= 3).length,
+      s.permission === "bypass" ? 8 : s.permission.length + 2,
+    ].filter((n) => n > 0);
+    return widths.reduce((a, b) => a + b, 0) + widths.length; // each item plus the gap before it
+  };
+  const railDrop = computed(() => {
+    const cols = railCols();
+    if (cols <= 0) return 0;
+    const model = Math.min(modelText().length, 16);
+    for (let drop = 0; drop < 3; drop++) {
+      if (model + railEffortCols(drop) + railFixedCols(drop) <= cols) return drop;
+    }
+    return 3;
+  });
+  const modelMaxWidth = computed(() => {
+    const cols = railCols();
+    if (cols <= 0) return 0;
+    const drop = railDrop();
+    return Math.max(4, cols - railFixedCols(drop) - railEffortCols(drop)) * 8;
+  });
+  const effortText = computed(() => (railDrop() >= 1 ? "" : status().effort || ""));
   const toolsText = computed(() => {
     const n = status().tools;
-    return n === 1 ? "1 tool" : `${n} tools`;
+    return n > 0 && railDrop() < 2 ? `${n} saved` : "";
   });
-  const sandboxText = computed(() => {
-    const s = status();
-    if (s.permission === "bypass") return "";
-    return `${s.sandboxed ? "●" : "○"} ${s.sandbox}`;
-  });
+  const sandboxText = computed(() => sandboxLabel(status(), railDrop() >= 3));
+  const showDraftNetHint = computed(
+    () =>
+      !modalOpen() &&
+      !isComposerBusy() &&
+      status().sandboxed &&
+      status().sandbox === "sandbox" &&
+      status().sandboxNet === false &&
+      draftHasUrl()
+  );
   const sandboxTone = computed(() => (status().sandboxed ? paletteSig().faint : paletteSig().warn));
   const permText = computed(() => status().permission);
   const permTone = computed(() => {
@@ -3363,6 +3726,7 @@ function App() {
   });
   const cwdText = computed(() => (status().cwd ? shortPath(status().cwd || "") : ""));
   const goalActiveSig = computed(() => Boolean(status().goalActive));
+  const goalRoundSig = computed(() => Number(status().goalRound || 0));
 
   return (
     <View style={{ flex: 1, flexDirection: "column", paddingHorizontal: 8, gap: 0, backgroundColor: pageBg(paletteSig()) }}>
@@ -3399,7 +3763,7 @@ function App() {
                 hoverStyle={{ backgroundColor: paletteSig().selBg }}
               >
                 <Text style={{ color: paletteSig().warn, fontWeight: "bold", flexShrink: 0, numberOfLines: 1 }}>
-                  · goal active ×
+                  {() => (goalRoundSig() > 0 ? `· goal r${goalRoundSig()} ×` : "· goal active ×")}
                 </Text>
               </Button>
             ) : null
@@ -3446,7 +3810,15 @@ function App() {
           listRef = r;
         }}
         onLayout={({ bounds }) => {
-          if (bounds.height > 0) listViewportHeight = bounds.height;
+          if (bounds.size.height > 0) listViewportHeight = bounds.size.height;
+        }}
+        scrollEventThrottle={50}
+        onScroll={({ offset, contentSize, size }) => {
+          listScrollY = offset.y;
+          listContentHeight = contentSize.height;
+          if (size.height > 0) listViewportHeight = size.height;
+          const up = listContentHeight > listViewportHeight + 48 && listContentHeight - listViewportHeight - listScrollY > 48;
+          if (up !== scrolledUp()) scrolledUp.set(up);
         }}
         focusable={false}
         each={items()}
@@ -3480,6 +3852,27 @@ function App() {
       </List>
 
       {() =>
+        scrolledUp() && !modalOpen() ? (
+          <View style={{ flexDirection: "row", justifyContent: "flex-end", paddingHorizontal: 8, flexShrink: 0 }}>
+            <Button
+              testID="jump-bottom-btn"
+              onPress={() => {
+                listRef?.scrollToEnd({ animated: false });
+                scrolledUp.set(false);
+                refocusComposer();
+              }}
+              hoverStyle={{ backgroundColor: paletteSig().selBg }}
+              activeStyle={{ backgroundColor: paletteSig().surface }}
+            >
+              <Text style={{ color: paletteSig().accent, fontWeight: "bold", flexShrink: 0 }}>
+                {() => (showWorking() ? "↓ streaming below · jump to bottom" : "↓ jump to bottom")}
+              </Text>
+            </Button>
+          </View>
+        ) : null
+      }
+
+      {() =>
         showWorking() ? (
           <WorkingStrip
             frame={spinFrame}
@@ -3488,7 +3881,7 @@ function App() {
             detail={workingDetail}
             elapsed={elapsed}
             onStop={() => {
-              send({ type: "interrupt" });
+              triggerInterrupt();
               refocusComposer();
             }}
           />
@@ -3501,10 +3894,13 @@ function App() {
           palette={paletteSig}
           mdStyles={mdStyles}
           expanded={confirmExpanded}
-          onCopyLatest={handleCopyLatest}
+          armed={confirmArmed}
+          onTypeAhead={handleConfirmTypeAhead}
+          onCopyCode={(code, blockIdx) => copyContent(code, null, `py #${blockIdx}`)}
           onResolve={(decision) => {
             const req = confirmReq();
             if (!req) return;
+            clearConfirmArmTimer();
             confirmReq.set(null);
             send({ type: "confirm_res", reqId: req.reqId, decision });
           }}
@@ -3612,6 +4008,25 @@ function App() {
         );
       }}
 
+      {() =>
+        showDraftNetHint() ? (
+          <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8, paddingHorizontal: 8, flexShrink: 0 }}>
+            <Text style={{ color: paletteSig().warn, flex: 1, minWidth: 0, numberOfLines: 1, textOverflow: "ellipsis" }}>
+              sandbox has no outbound network for URLs
+            </Text>
+            <Button
+              testID="draft-enable-net-btn"
+              onPress={() => runQuickCmd("/sandbox net on")}
+              style={{ flexShrink: 0 }}
+              hoverStyle={{ backgroundColor: paletteSig().selBg }}
+              activeStyle={{ backgroundColor: paletteSig().surface }}
+            >
+              <Text style={{ color: paletteSig().accent, fontWeight: "bold", flexShrink: 0 }}>enable net</Text>
+            </Button>
+          </View>
+        ) : null
+      }
+
       <View style={{ display: modalOpen() ? "none" : "flex", position: "relative", flexShrink: 0 }}>
         <CompletionPopup
           visible={hasCompletions}
@@ -3638,6 +4053,8 @@ function App() {
             hasPrediction={hasPrediction}
             queued={queuedCount}
             modelText={modelText}
+            modelMaxWidth={modelMaxWidth}
+            effortText={effortText}
             ctxPctText={ctxPctText}
             ctxTone={ctxTone}
             showCompactBtn={showCompactBtn}
@@ -3646,6 +4063,7 @@ function App() {
             sandboxTone={sandboxTone}
             permText={permText}
             permTone={permTone}
+            onRailWidth={(w) => railWidth.set(w)}
             onRunCmd={runQuickCmd}
             onCyclePerm={() => {
               if (!modalOpen()) send({ type: "cycle_permission" });

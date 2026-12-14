@@ -163,7 +163,7 @@
       <dl class="commands">
         <dt><code>/plan</code> · <code>/init</code></dt><dd>read-only planning mode (<code>/plan go</code> to execute) and automatic <code>WAZA.md</code> setup</dd>
         <dt><code>/review</code> · <code>/commit</code></dt><dd>review git diffs for bugs and draft Conventional Commits with explicit approval</dd>
-        <dt><code>/tools</code></dt><dd>inspect, test, retire, export, or sandbox-import saved tools at 0 tokens</dd>
+        <dt><code>/tools</code></dt><dd>inspect, test, approve, retire, export, or sandbox-import saved tools at 0 tokens</dd>
         <dt><code>/goal goal</code></dt><dd>work in rounds until a check, run as code, shows the goal is met</dd>
         <dt><code>/sandbox</code></dt><dd>toggle local network (<code>net on</code>) or switch to E2B / Daytona cloud sandboxes</dd>
         <dt><code>/swarm task</code></dt><dd>split a task across parallel sub-agents, each in its own sandbox</dd>
@@ -226,7 +226,7 @@
           <tr><th scope="row">Long sessions</th><td>Compaction; variables survive it and earlier turns stay searchable in <code>transcript</code></td><td>Compaction that summarizes older messages and keeps recent ones; branch summaries</td></tr>
           <tr><th scope="row">MCP</th><td>Both a server (<code>waza mcp</code>) and a stdio client (<code>/mcp</code> + <code>mcp_call()</code> directly from Python)</td><td>Is a client: connects to servers</td></tr>
           <tr><th scope="row">Models</th><td>Anthropic, OpenAI, custom Anthropic/OpenAI endpoints, <a href="https://github.com/yetone/magpie">magpie</a>, or a Python function</td><td>Many providers and subscriptions</td></tr>
-          <tr><th scope="row">Size</th><td>About 21,700 lines of Python plus a ~3,500-line <code>nsh</code> TUI, for Python 3.10+</td><td>About 148,000 lines of TypeScript in the coding agent and the packages it uses, for Node 22.19+</td></tr>
+          <tr><th scope="row">Size</th><td>About 24,100 lines of Python plus a ~4,100-line <code>nsh</code> TUI, for Python 3.10+</td><td>About 148,000 lines of TypeScript in the coding agent and the packages it uses, for Node 22.19+</td></tr>
         </tbody>
       </table>
     </div>

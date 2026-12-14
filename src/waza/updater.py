@@ -532,9 +532,30 @@ def run_update(
     use_cmd = list(command) if command is not None else det_cmd
     display = " ".join(use_cmd) if command is not None else det_display
     env = clean_env(keep=("SSH_AUTH_SOCK",) if use_method == "git" else ())
+    # Never let a planted cwd/pip.py or cwd/uv.toml hijack host-side package upgrades.
+    env["PYTHONSAFEPATH"] = "1"
+    env["UV_NO_CONFIG"] = "1"
+    if use_method == "git" and use_cmd and use_cmd[0] == "git" and "core.hooksPath=/dev/null" not in use_cmd:
+        use_cmd = ["git", *SAFE_GIT_FLAGS, *use_cmd[1:]]
 
-    if use_method == "git" and len(use_cmd) >= 3 and use_cmd[1] == "-C":
-        repo = use_cmd[2]
+    repo: str | None = None
+    if use_method == "git":
+        for i, tok in enumerate(use_cmd):
+            if tok == "-C" and i + 1 < len(use_cmd):
+                repo = use_cmd[i + 1]
+                break
+    if use_method == "git" and repo is not None:
+        from .sandbox import git_dir_is_suspicious
+
+        if susp := git_dir_is_suspicious(repo):
+            return {
+                "ok": False,
+                "method": use_method,
+                "command": display,
+                "output": "",
+                "new_version": None,
+                "error": f"refused to run git update in {repo}: {susp}",
+            }
         try:
             st = subprocess.run(
                 ["git", *SAFE_GIT_FLAGS, "-C", repo, "status", "--porcelain"],
@@ -543,6 +564,7 @@ def run_update(
                 encoding="utf-8",
                 errors="replace",
                 env=env,
+                cwd=tempfile.gettempdir(),
                 timeout=5,
             )
         except (OSError, subprocess.SubprocessError) as e:
@@ -593,6 +615,7 @@ def run_update(
             encoding="utf-8",
             errors="replace",
             env=env,
+            cwd=tempfile.gettempdir(),
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:

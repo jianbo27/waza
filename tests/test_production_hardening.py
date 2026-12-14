@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import http.client
+import io
 import json
 import os
 import socket
@@ -19,6 +20,9 @@ from unittest import mock
 from prompt_toolkit.input import DummyInput
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.utils import get_cwidth
+from rich.console import Console
+
+import test_review_isolation  # noqa: F401 - private HOME for the test run
 
 from waza import cli, keys, rpc, sandbox, sessions, skills, toolbox, tui, updater
 from waza.agent import Agent, keep_private, project_instructions
@@ -423,7 +427,7 @@ class TuiAndRpcHardeningTest(unittest.TestCase):
                 a.model.name = "anthropic/claude-sonnet-4-6"  # type: ignore[attr-defined]
                 a.total = {"in": 42000, "cached": 35000, "out": 3200}
                 a.used = 42000
-                classic = tui.Tui(Path(d), input=DummyInput(), output=DummyOutput())
+                classic = tui.Tui(Path(d), input=DummyInput(), output=DummyOutput(), console=Console(file=io.StringIO()))
                 classic.attach(a)
                 classic._term_width = 80
                 classic.notify_update({"latest": "0.9.0", "current": "0.8.0"})

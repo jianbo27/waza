@@ -8,13 +8,13 @@ Two kinds of tools sit in the namespace. Built-in/host tools come from whoever r
 
 `read(path, start=1, lines=400)` returns lines of a text file with their numbers, and says how to read on when there are more.
 
-`read_many(paths, max_lines=200)` reads several files in one call, returning each file's numbered contents with headings.
+`read_many(paths, start=1, lines=200)` reads several files in one call, returning each file's numbered contents with headings.
 
 `edit(path, old, new, count=1)` replaces `old` with `new` in a file. It raises an error, and changes nothing, when `old` isn't in the file or occurs a different number of times than `count`; `count=0` replaces every occurrence. A plain `str.replace` that finds nothing changes nothing without a word, which is how an edit gets lost.
 
 `edit_many(edits)` applies a sequence of `(path, old, new[, count])` edits atomically per file (and skips nothing silently).
 
-`grep(pattern, path=".", glob="*", max_matches=100)` searches text files with regex and returns `path:line: text` matches.
+`grep(pattern, path=".", glob=None, ignore_case=False, max_results=60, context=0)` searches text files with regex and returns `path:line: text` matches.
 
 `find_files(pattern="*", path=".", max_results=200)` lists matching files under `path` while skipping `.git` and dependency caches.
 
@@ -79,12 +79,13 @@ You can edit it by hand. Keep the layout: the function, two blank lines, then `d
 waza tools               # every tool, most useful first, with use counts
 waza tools show NAME     # print the file
 waza tools test          # run every tool's test in a fresh namespace; exit 1 if any fail
-waza tools rm NAME               # retire a tool
-waza tools export NAME [PATH]    # export a tool as a portable .py file
-waza tools import PATH           # verify inside the sandbox via make_tool and install
+waza tools approve NAME [NAME...]  # approve saved tool(s) to run outside the sandbox
+waza tools rm NAME                 # retire a tool
+waza tools export NAME [PATH] [--force]  # export a tool as a portable .py file
+waza tools import PATH             # verify inside the sandbox via make_tool and install
 ```
 
-Inside an interactive session, `/tools [show NAME | test [NAME] | rm NAME | export NAME [PATH] | import PATH]` exposes the same operations at 0 tokens.
+Inside an interactive session, `/tools [show NAME | test [NAME] | approve NAME [NAME...] | rm NAME | export NAME [PATH] [--force] | import PATH]` exposes the same operations at 0 tokens.
 
 `waza tools test` provides the built-in host tools (`sh`, `read`, `read_many`, `edit`, `edit_many`, `grep`, `find_files`) and runs in the sandbox unless you pass `--no-sandbox`. Tools that depend on `swarm` or on an embedding program's host tools fail there; test them from that program with `Toolbox.check`.
 
@@ -125,9 +126,9 @@ waza                      # tools made now go to .waza/tools/
 git add .waza/tools
 ```
 
-waza writes `.waza/.gitignore` so that `index.json` (use counts), `.index.lock`, `retired/`, `sessions/`, `memory.json`, `worktrees/`, `.import/`, `log.jsonl` and `history` stay per person. Remove `tools/index.json` from it if you want shared ranking.
+waza writes `.waza/.gitignore` so that `index.json` (use counts), `.index.lock`, `retired/`, `sessions/`, `memory.json`, `memory.lock`, `worktrees/`, `.import/`, `log.jsonl` and `history` stay per person. Remove `tools/index.json` from it if you want shared ranking.
 
-Everyone who runs waza in the repository runs these tools, in the sandbox unless they turn it off. Review them like any other code you commit.
+Everyone who runs waza in the repository runs these tools inside the sandbox. When running *outside* the sandbox (`--no-sandbox` / `/permission bypass`), waza only loads tool files whose exact contents were created outside the sandbox or explicitly approved with `waza tools approve NAME` (or `/tools approve NAME` after inspecting via `waza tools show NAME`); approvals live in `~/.config/waza/approved-tools.json`. Review committed tools like any other code.
 
 ## Async and concurrent helpers
 

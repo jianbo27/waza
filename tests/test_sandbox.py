@@ -1,4 +1,5 @@
 import os
+import pwd
 import signal
 import socket
 import tempfile
@@ -6,6 +7,8 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+
+import test_review_isolation  # noqa: F401 - private HOME for the test run
 
 from waza import Agent, Session
 from waza import worker as worker_module
@@ -223,7 +226,14 @@ class SandboxTest(unittest.TestCase):
         s = self.session()
         self.assertEqual(s.run("open('notes.txt', 'w').write('ok')")[0], "2")
         self.assertEqual(s.run("import tempfile\nopen(tempfile.mktemp(), 'w').write('ok')")[0], "2")
-        outside = Path(self.saved[1]) / f"waza-sandbox-test-{os.getpid()}.txt"  # the real home directory
+        # The account's real home directory: $HOME is a temporary directory during the tests, and the sandbox may write
+        # to /tmp (macOS) or give the worker a private one (Linux).
+        real_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+        if any(real_home.is_relative_to(Path(t).resolve()) for t in ("/tmp", "/private/tmp", tempfile.gettempdir())):
+            self.skipTest(f"home directory {real_home} is under a temporary directory")
+        if not os.access(real_home, os.W_OK):
+            self.skipTest(f"home directory {real_home} is not writable")
+        outside = real_home / f"waza-sandbox-test-{os.getpid()}.txt"
         try:
             out = s.run(f"open({str(outside)!r}, 'w').write('x')")[0]
             self.assertFalse(outside.exists())

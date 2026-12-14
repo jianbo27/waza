@@ -13,6 +13,8 @@ from prompt_toolkit.input import DummyInput
 from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
+import test_review_isolation  # noqa: F401 - private HOME for the test run
+
 import waza
 from waza import cli, models, nsh_host
 from waza.agent import Agent, _StreamFilter
@@ -399,7 +401,7 @@ class TestV080StreamingAndCopy(unittest.TestCase):
 
             def wait(self, timeout=None):
                 self.calls += 1
-                if timeout is not None:
+                if self.calls == 1 and timeout is not None:
                     raise subprocess.TimeoutExpired("python", timeout)
                 return -9
 

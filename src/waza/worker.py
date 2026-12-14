@@ -46,15 +46,27 @@ def unpack(text):
 _JSON_PRIMITIVES = (type(None), bool, int, str)
 
 
-def jsonable(value):
-    """value itself when it has a JSON form, else its repr."""
+def _is_fast_jsonable(value, depth: int = 0) -> bool:
+    if depth > 6:
+        return False
     t = type(value)
     if t in _JSON_PRIMITIVES:
-        return value
+        return True
     if t is float:
         import math
 
-        return value if math.isfinite(value) else repr(value)
+        return math.isfinite(value)
+    if t is list or t is tuple:
+        return len(value) <= 64 and all(_is_fast_jsonable(v, depth + 1) for v in value)
+    if t is dict:
+        return len(value) <= 64 and all(type(k) is str and _is_fast_jsonable(v, depth + 1) for k, v in value.items())
+    return False
+
+
+def jsonable(value):
+    """value itself when it has a JSON form, else its repr."""
+    if _is_fast_jsonable(value):
+        return value
     try:
         json.dumps(value, allow_nan=False)
         return value
@@ -79,6 +91,7 @@ class Worker:
         self._pending: dict[int, tuple[threading.Event, list[Any]]] = {}
         self._cid = 0
         self._eof = False
+        self._sigint_sent = False  # the running op got its SIGINT; guarded() resets it
         self._reader = threading.Thread(target=self._read_loop, name="waza-worker-rx", daemon=True)
         self._reader.start()
 
@@ -90,15 +103,7 @@ class Worker:
                     break
                 msg = json.loads(line)
                 if msg.get("interrupt"):
-                    try:
-                        if os.name != "nt":
-                            os.kill(os.getpid(), signal.SIGINT)
-                        else:
-                            import _thread
-
-                            _thread.interrupt_main()
-                    except OSError:
-                        pass
+                    self._interrupt()
                 elif "cid" in msg:
                     cid = msg["cid"]
                     with self._pending_lock:
@@ -119,6 +124,28 @@ class Worker:
                     ev.set()
                 self._pending.clear()
             self._ops.put(None)
+
+    def _interrupt(self):
+        """Ctrl-C for the block running now: SIGINT for its own thread, and its sh() commands stopped, those in its
+        parallel() threads too. bg() jobs, and processes earlier blocks started, go on."""
+        block = getattr(self.session, "block", None)  # taken before the signal unwinds the block
+        if not self._sigint_sent:
+            # Once the block has had it, waza asking again mustn't cut short the cleanup it is doing.
+            self._sigint_sent = signal.getsignal(signal.SIGINT) != signal.SIG_IGN
+            try:
+                tid = threading.main_thread().ident
+                if hasattr(signal, "pthread_kill") and tid is not None:  # to the thread running the block, so a sleep there wakes
+                    signal.pthread_kill(tid, signal.SIGINT)
+                else:
+                    import _thread
+
+                    _thread.interrupt_main()
+            except OSError:
+                pass
+        if block is not None:
+            from ._session import cancel_sh
+
+            cancel_sh(block)
 
     def send(self, msg):
         raw = json.dumps(msg, separators=(",", ":")).encode() + b"\n"
@@ -185,13 +212,16 @@ class Worker:
         saved_1, saved_2 = self._saved_fds
         os.dup2(cap_fd, 1)
         os.dup2(cap_fd, 2)
-        signal.signal(signal.SIGINT, signal.default_int_handler)
         try:
-            result = fn()
-        except KeyboardInterrupt:
-            result = KeyboardInterrupt
+            self._sigint_sent = False
+            try:
+                signal.signal(signal.SIGINT, signal.default_int_handler)
+                result = fn()
+            except KeyboardInterrupt:
+                result = KeyboardInterrupt
+            finally:
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
         finally:
-            signal.signal(signal.SIGINT, signal.SIG_IGN)
             os.dup2(saved_1, 1)
             os.dup2(saved_2, 2)
         st_size = os.fstat(cap_fd).st_size
@@ -212,12 +242,12 @@ class Worker:
 
     # --- operations: each returns the reply ---
 
-    def op_init(self, home, native, remote, timeout):
+    def op_init(self, home, native, remote, timeout, sandboxed=True):
         from ._session import BUILTIN, Session
 
         host = {name: BUILTIN[name] for name in native}
         host.update({name: self.remote(name, doc) for name, doc in remote.items()})
-        self.session = Session(home, host, timeout)
+        self.session = Session(home, host, timeout, sandboxed=sandboxed)
         self.session.on_make = lambda name: self.send({"made": name})
         return {"made": list(self.session.made), "listing": self.session.listing()}
 
@@ -374,6 +404,7 @@ class WorkerSession:
         self.made, self.new, self.transcript = {}, [], []
         self.on_make = None
         self.error = None
+        self._notice: str | None = None  # an interrupt cost the namespace: said with the next block's output
         self.proc: subprocess.Popen[bytes] | None = None
         self.errlog = None
         self._lifecycle_lock = threading.Lock()
@@ -441,16 +472,18 @@ class WorkerSession:
         import subprocess
         import tempfile
         from ._session import BUILTIN
+        from .handoff import python_m
 
         with self._lifecycle_lock:
             if self._closed:
                 return
-        argv = [self.python, "-m", "waza.worker"]
-        env = dict(os.environ)
-        if self.policy is not None:
-            argv, env = self.policy.wrap(argv, self.tmp), self.policy.environment(self.tmp)
+        env = dict(os.environ) if self.policy is None else self.policy.environment(self.tmp)
         if self.python != sys.executable:  # put waza itself, and nothing else from waza's environment, on its path
             env["PYTHONPATH"] = os.pathsep.join(filter(None, [self._shim(), env.get("PYTHONPATH")]))
+        # Not a waza/ planted in the working directory; the code that runs there can still import from it.
+        argv, env = python_m("waza.worker", [], env, python=self.python, keep_cwd=True)
+        if self.policy is not None:
+            argv = self.policy.wrap(argv, self.tmp)
         with self._lifecycle_lock:
             if self._closed:
                 return
@@ -480,7 +513,9 @@ class WorkerSession:
             self._remote = {n: f for n, f in self.host.items() if n not in native_set}
             remote = {n: f.__doc__ or "" for n, f in self._remote.items()}
             init_limit = min(self.timeout, 30) if self.timeout else 30
-            init_res = self._ask("init", limit=init_limit, home=str(self.home), native=native, remote=remote, timeout=self.timeout)
+            init_res = self._ask(
+                "init", limit=init_limit, home=str(self.home), native=native, remote=remote, timeout=self.timeout, sandboxed=self.policy is not None
+            )
             self.made = dict.fromkeys(init_res["made"])
             with self._lifecycle_lock:
                 self._listing_cache = init_res.get("listing")
@@ -518,7 +553,9 @@ class WorkerSession:
             proc, self.proc = self.proc, None
             errlog, self.errlog = self.errlog, None
         if proc is not None:
-            if proc.poll() is None:
+            # Kill the worker's process group BEFORE reaping proc, so any lingering grandchildren in the group
+            # are stopped even if the worker process itself already exited or is a zombie.
+            if proc.returncode is None:
                 try:
                     if os.name != "nt":
                         os.killpg(proc.pid, signal.SIGKILL)
@@ -562,9 +599,10 @@ class WorkerSession:
         if bt is not None and bt.is_alive() and bt is not threading.current_thread():
             bt.join(timeout=2.0)
         self._kill()
-        if self._tool_pool is not None:
-            self._tool_pool.shutdown(wait=False, cancel_futures=True)
-            self._tool_pool = None
+        with self._lifecycle_lock:
+            pool, self._tool_pool = self._tool_pool, None
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
         import shutil
 
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -608,7 +646,13 @@ class WorkerSession:
                 line = bytes(self.buf[:nl])
                 del self.buf[: nl + 1]
                 self._scan = 0
-                return json.loads(line)
+                try:
+                    msg = json.loads(line)
+                except (ValueError, UnicodeDecodeError):
+                    raise Died("The Python worker sent a corrupted message.") from None
+                if not isinstance(msg, dict):
+                    raise Died("The Python worker sent an invalid message.")
+                return msg
             self._scan = len(self.buf)
             wait = None if deadline is None else max(0, deadline - time.monotonic())
             try:
@@ -642,8 +686,14 @@ class WorkerSession:
                 else:
                     proc.kill()
             except OSError:
-                pass
-            code = proc.wait()
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                code = proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                code = None
         tail = []
         if errlog is not None:
             try:
@@ -663,22 +713,30 @@ class WorkerSession:
 
         def _dispatch(call_msg):
             nonlocal active
-            with active_lock:
-                active += 1
-            if self._tool_pool is None:
-                from concurrent.futures import ThreadPoolExecutor
+            with self._lifecycle_lock:
+                if self._closed:
+                    return
+                if self._tool_pool is None:
+                    from concurrent.futures import ThreadPoolExecutor
 
-                self._tool_pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="waza-host-tool")
+                    self._tool_pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="waza-host-tool")
+                pool = self._tool_pool
+                with active_lock:
+                    active += 1
 
-            def _run():
-                nonlocal active
+                def _run():
+                    nonlocal active
+                    try:
+                        self._serve(call_msg, expected_proc=proc)
+                    finally:
+                        with active_lock:
+                            active -= 1
+
                 try:
-                    self._serve(call_msg, expected_proc=proc)
-                finally:
+                    pool.submit(_run)
+                except RuntimeError:
                     with active_lock:
                         active -= 1
-
-            self._tool_pool.submit(_run)
 
         while True:
             t_before = time.monotonic()
@@ -706,8 +764,10 @@ class WorkerSession:
                     self.on_make(msg["made"])
             elif "fail" in msg:
                 raise RuntimeError(f"worker: {msg['fail']}")
-            else:
+            elif "reply" in msg:
                 return msg["reply"]
+            else:
+                raise Died("The Python worker sent an unexpected reply.")
 
     def _serve(self, msg, expected_proc=None):
         cid = msg.get("cid")
@@ -740,38 +800,51 @@ class WorkerSession:
         try:
             return self._ask(op, limit=self.timeout + GRACE if self.timeout else None, **args)
         except KeyboardInterrupt:
-            self._interrupt()
+            lost = self._interrupt()
+            if lost:
+                raise KeyboardInterrupt(lost) from None
             raise
         except Hung:
             raise Died(self._restart(f"The block didn't stop at the {self.timeout}s time limit, so waza ended it.")) from None
         except Died as e:
             raise Died(self._restart(str(e))) from None
 
-    def _signal_interrupt(self):
-        """Signal the worker to interrupt its active block without touching its reply pipe."""
+    def _signal_interrupt(self, again=False):
+        """Signal the worker to interrupt its active block without touching its reply pipe. again: a reminder, which
+        the worker passes on only if the first one found no block to stop."""
         self._cancel_remote()
+        sent_inband = False
         try:
             self._send({"interrupt": True})
+            sent_inband = True
         except (Died, OSError):
             pass
-        # On Linux bwrap (--unshare-pid --new-session), proc.pid is bwrap rather than the Python worker,
-        # so rely on the in-band interrupt frame above instead of killing bwrap directly.
-        if self.policy is None or sys.platform == "darwin":
+        # Fall back to direct SIGINT only when the in-band interrupt frame could not be sent (avoid racing two
+        # SIGINTs that could abort a block's finally:/cleanup handler).
+        if not sent_inband and not again and (self.policy is None or sys.platform == "darwin"):
             try:
                 os.kill(self._pipes()[0].pid, signal.SIGINT)
             except (Died, OSError):
                 pass
 
     def _interrupt(self):
-        """Pass Ctrl-C on to the block and wait for it to wind down; restart the worker if it won't."""
+        """Pass Ctrl-C on to the block and let it wind down: ask again after a second, and only after five start a new
+        worker, which costs the namespace. Returns what that restart said, or None."""
         self._signal_interrupt()
         try:
-            self._recv_reply(time.monotonic() + 5)
-        except KeyboardInterrupt:
-            self._restart("interrupted")
-            raise
+            try:
+                self._recv_reply(time.monotonic() + 1.0)
+                return None
+            except Hung:
+                self._signal_interrupt(again=True)
+            self._recv_reply(time.monotonic() + 4.0)
+            return None
+        except KeyboardInterrupt:  # Ctrl-C again: don't wait
+            self._notice = self._restart("Interrupted again, so waza ended the block.")
+            raise KeyboardInterrupt(self._notice) from None
         except (Hung, Died, OSError):
-            self._restart("interrupted")
+            self._notice = self._restart("The interrupted block didn't stop, so waza ended it.")
+            return self._notice
 
     def _recv_reply(self, deadline):
         while True:
@@ -790,7 +863,9 @@ class WorkerSession:
         try:
             return self._ask(op, limit=limit, **args)
         except KeyboardInterrupt:
-            self._interrupt()
+            lost = self._interrupt()
+            if lost:
+                raise KeyboardInterrupt(lost) from None
             raise
         except Hung:
             raise Died(self._restart(f"Worker operation {op!r} timed out after {limit}s.")) from None
@@ -803,14 +878,12 @@ class WorkerSession:
         """Run a block. Returns (output, submitted, value)."""
         try:
             self._ensure_ready()
-            with self._lifecycle_lock:
-                self._listing_cache = None
             r = self._guarded("run", code=code)
         except Died as e:
             self.error = e
-            return str(e), False, None
+            return self._with_notice(str(e)), False, None
         self.error = r["error"] or None
-        out = r["out"]
+        out = self._with_notice(r["out"])
         if self.policy is not None:
             from .sandbox import BLOCKED
 
@@ -821,12 +894,14 @@ class WorkerSession:
     def call_tool(self, name, args):
         try:
             self._ensure_ready()
-            with self._lifecycle_lock:
-                self._listing_cache = None
             r = self._guarded("call_tool", name=name, args=args)
         except Died as e:
-            return str(e), True
-        return r["out"], r["failed"]
+            return self._with_notice(str(e)), True
+        return self._with_notice(r["out"]), r["failed"]
+
+    def _with_notice(self, out):
+        notice, self._notice = self._notice, None
+        return f"{notice}\n{out}" if notice else out
 
     def tools_text(self):
         from .toolbox import describe
@@ -838,16 +913,17 @@ class WorkerSession:
     def listing(self):
         with self._lifecycle_lock:
             cached = self._listing_cache
-            self._listing_cache = None
         if cached is not None:
             return cached
         self._ensure_ready()
         with self._lifecycle_lock:
             cached = self._listing_cache
-            self._listing_cache = None
         if cached is not None:
             return cached
-        return self._meta_ask("listing")
+        res = self._meta_ask("listing")
+        with self._lifecycle_lock:
+            self._listing_cache = res
+        return res
 
     def inventory(self):
         return self._meta_ask("inventory")
@@ -859,11 +935,12 @@ class WorkerSession:
     def end_task(self):
         if not self._ready_ev.is_set():
             return [], []
-        with self._lifecycle_lock:
-            self._listing_cache = None
         used, retired = self._meta_ask("end_task")
-        for name in retired:
-            self.made.pop(name, None)
+        if retired:
+            for name in retired:
+                self.made.pop(name, None)
+            with self._lifecycle_lock:
+                self._listing_cache = None
         return used, retired
 
     def tool_schemas(self):

@@ -5,6 +5,8 @@ import sys
 import tempfile
 import unittest
 
+import test_review_isolation  # noqa: F401 - private HOME for the test run
+
 
 class McpTest(unittest.TestCase):
     def setUp(self):

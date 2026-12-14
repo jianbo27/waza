@@ -10,6 +10,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import test_review_isolation  # noqa: F401 - private HOME for the test run
+
 from waza import cli, rpc, tui, updater
 
 

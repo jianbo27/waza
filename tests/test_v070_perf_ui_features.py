@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import test_review_isolation  # noqa: F401 - private HOME for the test run
+
 from waza import Agent, cli, compact, models, sandbox, skills, themes
 from waza.models import Mock
 from waza.rpc import LoopbackWsServer, RpcUi, _ws_recv

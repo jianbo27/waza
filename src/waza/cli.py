@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -79,7 +80,9 @@ def tilde(path):
     return "~" + path[len(home) :] if path == home or path.startswith(home + "/") else path
 
 
+_SCAN_FILES_LOCK = threading.Lock()
 _SCAN_FILES_CACHE: dict[tuple[str, int], tuple[tuple, float, list[str]]] = {}
+_NESTED_IGNORE_ROOTS: dict[str, tuple] = {}
 _SCAN_FILES_TTL = 15.0
 
 
@@ -150,37 +153,48 @@ def _scan_workspace_files(root, limit=2000, *, force=False):
     now = time.monotonic()
     cache_key = (root_s, limit)
     if not force:
-        hit = _SCAN_FILES_CACHE.get(cache_key)
+        with _SCAN_FILES_LOCK:
+            hit = _SCAN_FILES_CACHE.get(cache_key)
         if hit is not None and hit[0] == sig and (now - hit[1]) < _SCAN_FILES_TTL:
             return list(hit[2])
     files: list[str] | None = None
     if git_idx_mtime:
-        matcher = load_matcher(root_s)
-        if matcher is not None:
-            files = _scan_files_fast(root_s, limit, include_dotfiles=True, matcher=matcher)
+        with _SCAN_FILES_LOCK:
+            known_nested = _NESTED_IGNORE_ROOTS.get(root_s) == sig
+        if not known_nested:
+            matcher = load_matcher(root_s)
+            if matcher is not None:
+                files = _scan_files_fast(root_s, limit, include_dotfiles=True, matcher=matcher)
+                if files is None:
+                    with _SCAN_FILES_LOCK:
+                        if len(_NESTED_IGNORE_ROOTS) >= 32:
+                            _NESTED_IGNORE_ROOTS.clear()
+                        _NESTED_IGNORE_ROOTS[root_s] = sig
         if files is None:
-            from .sandbox import SAFE_GIT_FLAGS, clean_env
+            from .sandbox import SAFE_GIT_FLAGS, clean_env, git_dir_is_suspicious
 
-            try:
-                p = subprocess.run(
-                    ["git", *SAFE_GIT_FLAGS, "ls-files", "--cached", "--others", "--exclude-standard"],
-                    cwd=root_s,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    env=clean_env(),
-                    timeout=0.4,
-                )
-                if p.returncode == 0:
-                    files = [ln for ln in p.stdout.splitlines() if ln][:limit]
-            except (OSError, subprocess.SubprocessError):
-                pass
+            if git_dir_is_suspicious(root_s) is None:
+                try:
+                    p = subprocess.run(
+                        ["git", *SAFE_GIT_FLAGS, "ls-files", "--cached", "--others", "--exclude-standard"],
+                        cwd=root_s,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        env=clean_env(),
+                        timeout=0.4,
+                    )
+                    if p.returncode == 0:
+                        files = [ln for ln in p.stdout.splitlines() if ln][:limit]
+                except (OSError, subprocess.SubprocessError):
+                    pass
     if not files:
         files = _scan_files_fast(root_s, limit) or []
-    if len(_SCAN_FILES_CACHE) >= 32:
-        _SCAN_FILES_CACHE.clear()
-    _SCAN_FILES_CACHE[cache_key] = (sig, now, files)
+    with _SCAN_FILES_LOCK:
+        if len(_SCAN_FILES_CACHE) >= 32:
+            _SCAN_FILES_CACHE.clear()
+        _SCAN_FILES_CACHE[cache_key] = (sig, now, files)
     return list(files)
 
 
@@ -193,8 +207,9 @@ waza                      open the terminal UI
   waza tools                the tools waza has made, most used first
   waza tools show NAME      a tool's source and tests
   waza tools test           re-run every tool's tests
+  waza tools approve NAME   approve a saved tool to run outside the sandbox
   waza tools rm NAME        retire a tool
-  waza tools export NAME [PATH]  export a tool's source and tests to a .py file
+  waza tools export NAME [PATH] [--force]  export a tool's source and tests to a .py file
   waza tools import PATH    verify a .py tool in a fresh sandboxed namespace and keep it
   waza mcp                  serve the namespace and the made tools over MCP (stdio)
   waza connect              the providers waza can use, and the ones it can add
@@ -209,13 +224,13 @@ directory and temp, with no network. --net allows the network; --no-sandbox turn
 # Slash commands, typed in the terminal UI.
 COMMANDS = {
     "/help": "list the commands",
-    "/tools": "/tools [show|test|rm|export|import]  inspect, test, retire, export, or import made tools (0 tokens)",
+    "/tools": "/tools [show|test|approve|rm|export|import]  inspect, test, approve, retire, export, or import made tools (0 tokens)",
     "/plan": "/plan [TASK|go|clear]  read-only planning mode before editing; /plan go executes the plan",
     "/review": "/review [BASE|--staged|PATH]  code review current git changes for bugs, edge cases, and security",
     "/commit": "/commit [-a|--all] [HINT]  draft a conventional commit message from git diff and commit on approval",
     "/init": "/init [--force] [WAZA.md|AGENTS.md]  inspect this repository and write project instructions",
     "/memory": "/memory [add|global|search|rm|clear]  persistent project & global memory across sessions (0 tokens)",
-    "/mcp": "/mcp [list|tools [SERVER]|add NAME CMD...|rm NAME|reload]  external MCP servers callable from Python (0 tokens)",
+    "/mcp": "/mcp [list|tools [SERVER]|trust NAME|add [--global] NAME CMD...|rm NAME|reload]  external MCP servers callable from Python (0 tokens)",
     "/worktree": "/worktree [list|new [NAME]|switch NAME|rm NAME]  isolate work in a git worktree & branch (0 tokens)",
     "/usage": "tokens this session and all time, and how much code tasks take over time",
     "/cost": "estimated USD cost this session and all time, including prompt-cache savings",
@@ -320,10 +335,13 @@ def _load_image_block(path: Path, label: str = "") -> tuple[dict | None, str | N
     """Read an image file safely (no symlinks, no secret dirs, magic-byte verified) into a canonical image block."""
     import base64
 
-    if path.is_symlink():
-        return None, f"refused symlink image {label or path.name}"
-    if not path.is_file():
-        return None, f"image not found: {label or path}"
+    try:
+        if path.is_symlink():
+            return None, f"refused symlink image {label or path.name}"
+        if not path.is_file():
+            return None, f"image not found: {label or path}"
+    except OSError as e:
+        return None, f"could not read image {label or path.name}: {e.strerror or e}"
     if _is_sensitive_path(path):
         return None, f"skipped sensitive file {label or path.name}"
     try:
@@ -467,22 +485,35 @@ def _extract_pasted_image_paths(
     existing_count: int = 0,
     seen_paths: set[str] | None = None,
 ) -> tuple[str, list[dict], list[str], list[str]]:
-    """Detect dragged or pasted image file paths (quoted, backslash-escaped, file://, or path-prefixed) in prompt text."""
+    """Attach image files dragged or pasted into the terminal (quoted, backslash-escaped, file://, or path-prefixed).
+
+    A prompt made only of path tokens (the drag-and-drop case) has them attached and replaced by a default
+    instruction. In a prompt with prose, only a whole-token absolute path in the form a terminal pastes it
+    (quoted, backslash-escaped, or file://) is attached, and the text is returned exactly as typed.
+    """
     from urllib.parse import unquote, urlparse
 
     if not text:
         return text, [], [], []
+    # Skip @mention tokens already handled by the @file scanner.
+    matches = [m for m in _DRAGGED_IMAGE_RE.finditer(text) if not (m.start() > 0 and text[m.start() - 1] == "@")]
+    if not matches:
+        return text, [], [], []
+    rest, cursor = [], 0
+    for m in matches:
+        rest.append(text[cursor : m.start()])
+        cursor = m.end()
+    rest.append(text[cursor:])
+    paths_only = not "".join(rest).strip()
+
     images: list[dict] = []
     labels: list[str] = []
     warnings: list[str] = []
     seen = set(seen_paths) if seen_paths else set()
-    spans_to_strip: list[tuple[int, int]] = []
+    handled = 0
 
-    for m in _DRAGGED_IMAGE_RE.finditer(text):
+    for m in matches:
         start, end = m.span()
-        # Skip @mention tokens already handled by the @file scanner.
-        if start > 0 and text[start - 1] == "@":
-            continue
         if m.group("quoted"):
             raw_path = m.group(2)
         elif m.group("uri"):
@@ -491,17 +522,22 @@ def _extract_pasted_image_paths(
             raw_path = re.sub(r"\\(.)", r"\1", m.group("bare"))
         if not raw_path:
             continue
-        p = Path(raw_path).expanduser()
-        if not p.is_absolute():
-            p = cwd / p
-        if not p.exists() and not p.is_symlink():
-            continue
+        if not paths_only:
+            whole_token = (start == 0 or text[start - 1].isspace()) and (end == len(text) or text[end].isspace())
+            pasted_form = bool(m.group("quoted") or m.group("uri") or "\\" in m.group("bare"))
+            if not (whole_token and pasted_form and raw_path.startswith(("/", "~/"))):
+                continue
         try:
+            p = Path(raw_path).expanduser()
+            if not p.is_absolute():
+                p = cwd / p
+            if not p.exists() and not p.is_symlink():
+                continue
             norm_key = str(p.resolve())
-        except OSError:
-            norm_key = str(p)
+        except (OSError, RuntimeError, ValueError):
+            continue
         if norm_key in seen:
-            spans_to_strip.append((start, end))
+            handled += 1
             continue
         seen.add(norm_key)
         if existing_count + len(images) >= _MAX_ATTACH_IMAGES:
@@ -514,26 +550,19 @@ def _extract_pasted_image_paths(
         if blk is not None:
             images.append(blk)
             labels.append(f"{p.name} (image)")
-            spans_to_strip.append((start, end))
+            handled += 1
 
     if not images:
         return text, [], [], warnings
-    # Keep surrounding user prose clean; if only paths were dropped, supply a clear default instruction.
-    out_parts: list[str] = []
-    cursor = 0
-    for s, e in spans_to_strip:
-        out_parts.append(text[cursor:s])
-        cursor = e
-    out_parts.append(text[cursor:])
-    cleaned = " ".join("".join(out_parts).split()).strip()
-    if not cleaned:
-        cleaned = "Inspect the attached image." if len(images) == 1 else "Inspect the attached images."
-    return cleaned, images, labels, warnings
+    if not paths_only or handled < len(matches):
+        return text, images, labels, warnings
+    return ("Inspect the attached image." if len(images) == 1 else "Inspect the attached images."), images, labels, warnings
 
 
-def expand_at_mentions_full(text, cwd=None, *, existing_images: int = 0):
+def expand_at_mentions_full(text, cwd=None, *, existing_images: int = 0, detect_dragged: bool = True):
     """Resolve workspace `@path`, `@path:start-end`, `@image.png`, and dragged/pasted image paths.
 
+    detect_dragged=False skips the dragged-image scan (for prompts waza builds from diffs, test output, or plans).
     Returns (expanded_text, attached_labels, warnings, image_blocks).
     """
     if not text:
@@ -563,17 +592,22 @@ def expand_at_mentions_full(text, cwd=None, *, existing_images: int = 0):
                 return tok, None
 
             rel_str, line_range = _resolve_candidate(cand)
-            raw_target = root / rel_str
-            target = raw_target.resolve()
-            if not target.is_file():
-                trimmed = cand.rstrip(",.;:)]?!")
-                if trimmed and trimmed != cand:
-                    rel_str, line_range = _resolve_candidate(trimmed)
-                    raw_target = root / rel_str
-                    target = raw_target.resolve()
-            if not target.is_file():
+            try:
+                raw_target = root / rel_str
+                target = raw_target.resolve()
+                if not target.is_file():
+                    trimmed = cand.rstrip(",.;:)]?!")
+                    if trimmed and trimmed != cand:
+                        rel_str, line_range = _resolve_candidate(trimmed)
+                        raw_target = root / rel_str
+                        target = raw_target.resolve()
+                if not target.is_file():
+                    continue
+                symlinked = raw_target.is_symlink()
+            except (OSError, RuntimeError, ValueError) as e:  # e.g. a mention inside an unreadable directory
+                warnings.append(f"cannot read @{rel_str}: {getattr(e, 'strerror', None) or e}")
                 continue
-            if raw_target.is_symlink() and raw_target.suffix.lower() in _IMAGE_EXTS:
+            if symlinked and raw_target.suffix.lower() in _IMAGE_EXTS:
                 warnings.append(f"refused symlink image @{rel_str}")
                 continue
             try:
@@ -632,12 +666,14 @@ def expand_at_mentions_full(text, cwd=None, *, existing_images: int = 0):
             budget_left -= len(content)
             attached.append((header, content))
 
-    text_after_imgs, dragged_imgs, dragged_labels, dragged_warns = _extract_pasted_image_paths(
-        text, root, existing_count=existing_images + len(attached_images), seen_paths=seen_image_paths
-    )
-    attached_images.extend(dragged_imgs)
-    image_labels.extend(dragged_labels)
-    warnings.extend(dragged_warns)
+    text_after_imgs = text
+    if detect_dragged:
+        text_after_imgs, dragged_imgs, dragged_labels, dragged_warns = _extract_pasted_image_paths(
+            text, root, existing_count=existing_images + len(attached_images), seen_paths=seen_image_paths
+        )
+        attached_images.extend(dragged_imgs)
+        image_labels.extend(dragged_labels)
+        warnings.extend(dragged_warns)
 
     labels = [hdr for hdr, _ in attached] + image_labels
     if not attached:
@@ -653,7 +689,7 @@ def expand_at_mentions(text, cwd=None):
     Returns (expanded_text, attached_labels, warnings). Skips missing paths, paths outside cwd,
     binary files, and sensitive secret files (.env, private keys).
     """
-    expanded, labels, warnings, _ = expand_at_mentions_full(text, cwd=cwd)
+    expanded, labels, warnings, _ = expand_at_mentions_full(text, cwd=cwd, detect_dragged=False)  # images are dropped here
     return expanded, labels, warnings
 
 SWARM = (
@@ -1018,7 +1054,7 @@ def sandbox_description(agent, permission: str = "ask") -> tuple[str, str, bool]
     return label, desc, True
 
 
-def run_task(agent, ui, task, *, readonly: bool = False, images: list[dict] | None = None):
+def run_task(agent, ui, task, *, readonly: bool = False, images: list[dict] | None = None, detect_images: bool = True):
     if isinstance(agent.model, models.Unconnected):  # nothing to ask yet: say how to get a model
         ui.warn(waiting_line(agent.model))
         return None
@@ -1027,12 +1063,26 @@ def run_task(agent, ui, task, *, readonly: bool = False, images: list[dict] | No
     if not sync_permission(agent, ui):
         return None
     agent.last_task = task
-    agent._last_task_readonly = bool(readonly)
     taker = getattr(ui, "take_staged_images", None)
     staged_images = taker() if callable(taker) else []
-    pre_count = len(staged_images) + len(images or ())
-    prompt, attached, warnings, mention_images = expand_at_mentions_full(task, existing_images=pre_count)
-    all_images = [*staged_images, *(images or []), *mention_images][:_MAX_ATTACH_IMAGES]
+    pre_count = len(staged_images)
+    prompt, attached, warnings, mention_images = expand_at_mentions_full(
+        task, existing_images=pre_count, detect_dragged=detect_images
+    )
+    # /retry reuses these options only while last_task is still this prompt (not after /resume, /undo, /clear).
+    agent._last_task_opts = ({task.strip(), prompt.strip()}, bool(readonly), bool(detect_images))
+    all_images: list[dict] = []
+    seen_img_keys: set[tuple[str, str]] = set()
+    for blk in [*staged_images, *(images or []), *mention_images]:
+        src = blk.get("source") if isinstance(blk, dict) else None
+        key = (str(src.get("media_type") or ""), str(src.get("data") or "")) if isinstance(src, dict) else ("", "")
+        if key[1] and key in seen_img_keys:
+            continue
+        if key[1]:
+            seen_img_keys.add(key)
+        all_images.append(blk)
+        if len(all_images) >= _MAX_ATTACH_IMAGES:
+            break
     if staged_images:
         attached = [*(f"{img.get('_label', 'image')} (image)" for img in staged_images), *attached]
     for w in warnings:
@@ -1054,7 +1104,7 @@ def run_task(agent, ui, task, *, readonly: bool = False, images: list[dict] | No
         agent.confirm = _ro_confirm
     try:
         with _busy(ui):
-            r = agent.run(prompt, images=all_images or None)
+            r = agent.run(prompt, images=all_images or None, raw=task)
     except KeyboardInterrupt:
         agent._last_task_recorded = len(agent.messages) > before_msgs or getattr(agent, "_say_count", 0) > before_say
         ui.warn("interrupted — run /retry to try again")
@@ -1068,9 +1118,10 @@ def run_task(agent, ui, task, *, readonly: bool = False, images: list[dict] | No
             agent.confirm = orig_confirm
     agent._last_task_recorded = len(agent.messages) > before_msgs or getattr(agent, "_say_count", 0) > before_say
     if r.actions > 0:
-        refresh = getattr(ui, "refresh_files", None)
-        if callable(refresh):
-            refresh()
+        for fn_name in ("refresh_files", "refresh_subs"):
+            fn = getattr(ui, fn_name, None)
+            if callable(fn):
+                fn()
     if not r.completed:
         ui.warn(f"stopped after {r.turns} turns without an answer")
     getattr(ui, "footer", ui.dim)(footer(r, time.monotonic() - start))
@@ -1639,7 +1690,11 @@ def import_cmd(agent, ui, arg):
     first = words[0]
     rest = words[1].strip() if len(words) > 1 else ""
     cand = Path(arg).expanduser()
-    if cand.is_file():
+    try:
+        is_import_file = cand.is_file()
+    except OSError:
+        is_import_file = False
+    if is_import_file:
         return _import_apply(agent, ui, cand)
     low = first.lower()
     if low == "last":
@@ -1657,6 +1712,8 @@ def import_cmd(agent, ui, arg):
         if q.isdigit() and 1 <= int(q) <= len(items):
             chosen = items[int(q) - 1]
             return _import_apply(agent, ui, chosen.path, source=low)
+        if q.isdigit() and (rest.startswith("#") or len(q) < 8):
+            return ui.warn(f"no {low} session #{q} (there are {len(items)})")
         match = next((s for s in items if q in s.id.lower() or q in s.title.lower() or q in s.cwd.lower()), None)
         if match is None:
             return ui.warn(f"no {low} session matching {rest!r}")
@@ -1666,6 +1723,8 @@ def import_cmd(agent, ui, arg):
     if q.isdigit() and 1 <= int(q) <= len(items):
         chosen = items[int(q) - 1]
         return _import_apply(agent, ui, chosen.path, source=chosen.source)
+    if q.isdigit() and (arg.startswith("#") or len(q) < 8):
+        return ui.warn(f"no Claude/Codex session #{q} (there are {len(items)})")
     match = next((s for s in items if q in s.id.lower() or q in s.title.lower() or q in s.cwd.lower()), None)
     if match is None:
         return ui.warn(f"no Claude/Codex session matching {arg!r}")
@@ -1980,8 +2039,7 @@ def share_cmd(agent, ui, arg):
             return ui.dim("nothing to share yet")
         target = Path(rest).expanduser() if rest else Path(f"waza-{sid}.html")
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(_render_html_report(agent, sid), encoding="utf-8")
+            _write_export(target, _render_html_report(agent, sid), overwrite=True)
             ui.say(f"exported standalone HTML report to {target}")
         except OSError as e:
             ui.warn(f"share html failed: {e}")
@@ -2067,6 +2125,9 @@ def checkpoint_cmd(agent, ui, arg):
     """/checkpoint [NAME]: save a named checkpoint of conversation, namespace, pins, and git tracked state."""
     cp = agent.checkpoint(arg or None)
     git_note = f" · git snapshot ({cp['changed_files']} changed)" if cp.get("git_ref") else ""
+    refresh_subs = getattr(ui, "refresh_subs", None)
+    if callable(refresh_subs):
+        refresh_subs()
     ui.say(f"saved checkpoint #{cp['index']} {cp['name']!r} ({len(cp['messages'])} msgs{git_note})")
 
 
@@ -2267,7 +2328,7 @@ def fix_cmd(agent, ui, arg):
         f"Failure output:\n```text\n{snippet}\n```\n\n"
         "Diagnose the root cause, fix the code, and re-run the command to verify it passes."
     )
-    run_task(agent, ui, prompt)
+    run_task(agent, ui, prompt, detect_images=False)
 
 
 def _render_markdown_export(agent, sid):
@@ -2309,8 +2370,7 @@ def export_cmd(agent, ui, arg):
     sid = getattr(agent, "session_id", None) or datetime.now().strftime("%Y%m%d-%H%M%S")
     target = Path(arg.strip()).expanduser() if arg.strip() else Path(f"waza-{sid}.md")
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(_render_markdown_export(agent, sid), encoding="utf-8")
+        _write_export(target, _render_markdown_export(agent, sid), overwrite=True)
         ui.say(f"exported {len(agent.messages)} messages to {target}")
     except OSError as e:
         ui.warn(f"export failed: {e}")
@@ -2319,7 +2379,10 @@ def export_cmd(agent, ui, arg):
 def diff_cmd(ui, arg):
     import shlex
     import subprocess
-    from .sandbox import SAFE_GIT_FLAGS, clean_env
+    from .sandbox import SAFE_GIT_FLAGS, clean_env, git_dir_is_suspicious
+
+    if susp := git_dir_is_suspicious():
+        return ui.warn(f"refused to run git: {susp}")
 
     try:
         extra = shlex.split(arg) if arg.strip() else []
@@ -2439,7 +2502,10 @@ def _strip_sensitive_diff(diff_text: str) -> tuple[str, list[str]]:
 def _collect_git_diff(diff_args: list[str], *, max_chars: int = 18_000) -> tuple[str, str, list[str], str | None]:
     """Return (status_text, diff_text, skipped_sensitive_paths, error_message)."""
     import subprocess
-    from .sandbox import SAFE_GIT_FLAGS, clean_env
+    from .sandbox import SAFE_GIT_FLAGS, clean_env, git_dir_is_suspicious
+
+    if susp := git_dir_is_suspicious():
+        return "", "", [], f"refused to run git: {susp}"
 
     git_env = clean_env()
     try:
@@ -2533,7 +2599,53 @@ def _parse_portable_tool(text: str, filename_stem: str = "") -> tuple[str, str, 
     return name, fn_source, test_body
 
 
-def tools_export_file(tb, name: str, target: str = "") -> Path:
+def _write_export(path: Path, text: str, *, overwrite: bool) -> None:
+    """Write an exported file without following a symlink at (or a symlinked directory on the way to) the target.
+
+    Sandboxed code can write the workspace, so it can plant `./NAME.py -> ~/.zshrc` and wait for an export.
+    """
+    import secrets
+    import stat
+
+    parent = path.parent
+    real_parent = parent.resolve()
+    if not path.is_absolute() and Path(os.path.abspath(parent)) != real_parent:
+        cwd = Path.cwd().resolve()
+        if real_parent != cwd and cwd not in real_parent.parents:
+            raise OSError(f"refused: {parent} leads through a symlink to {real_parent}, outside the workspace")
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(f"refused to write through symlink {path}")
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"refused: {path} exists and is not a regular file")
+        if not overwrite:
+            raise FileExistsError(f"{path} already exists")
+    parent.mkdir(parents=True, exist_ok=True)
+    data = text.encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    if not overwrite:
+        with os.fdopen(os.open(real_parent / path.name, flags, 0o666), "wb") as f:
+            f.write(data)
+        return
+    # Write a fresh file and rename it over the target: rename replaces a symlink, it never writes through one.
+    tmp = real_parent / f".{path.name}.{secrets.token_hex(4)}.tmp"
+    try:
+        with os.fdopen(os.open(tmp, flags, 0o666), "wb") as f:
+            f.write(data)
+        os.replace(tmp, real_parent / path.name)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def tools_export_file(tb, name: str, target: str = "", *, force: bool = False) -> Path:
     if not name or not name.isidentifier():
         raise ValueError(f"{name!r} is not a valid tool name")
     try:
@@ -2541,10 +2653,17 @@ def tools_export_file(tb, name: str, target: str = "") -> Path:
     except OSError:
         raise FileNotFoundError(f"no tool named {name}") from None
     out_path = Path(target).expanduser() if target else Path(f"{name}.py")
-    if out_path.exists() and out_path.is_dir():
+    if out_path.is_dir():
         out_path = out_path / f"{name}.py"
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(content, encoding="utf-8")
+    try:
+        _write_export(out_path, content, overwrite=force)
+    except FileExistsError:
+        try:
+            same = not out_path.is_symlink() and out_path.read_text(encoding="utf-8") == content
+        except (OSError, UnicodeDecodeError):
+            same = False
+        if not same:
+            raise FileExistsError(f"{out_path} already exists (add --force to overwrite it)") from None
     return out_path
 
 
@@ -2586,9 +2705,9 @@ def tools_import_file(session, source_path: str) -> tuple[bool, str, str]:
 
 
 def tools_slash_cmd(agent, ui, arg: str):
-    """/tools [show|test|rm|export|import]: inspect, test, retire, export, or import made tools (0 tokens)."""
+    """/tools [show|test|approve|rm|export|import]: inspect, test, approve, retire, export, or import made tools (0 tokens)."""
     import shlex
-    from .toolbox import Toolbox
+    from .toolbox import Toolbox, approve_sources
 
     tb = Toolbox(agent.session.home / "tools")
     raw = arg.strip()
@@ -2597,12 +2716,14 @@ def tools_slash_cmd(agent, ui, arg: str):
         if not names:
             return ui.say("no tools made yet")
         stats = tb.stats()
+        unapproved = set(getattr(getattr(agent.session, "toolbox", None), "unapproved", ()))
         rows = [f"{len(names)} tools in {tb.root}"]
         for n in tb.ranked(names):
             sig, doc = outline(tb.path(n), n)
             s = stats.get(n, {})
             tier = tb.tier(s, stats.get("_tasks", 0))
-            rows.append(f"  {sig}\n      {doc}  [{tier} · used {s.get('uses', 0)}, failed {s.get('fails', 0)}, v{s.get('version', 1)}]")
+            unapp = f" · unapproved (/tools approve {n})" if n in unapproved else ""
+            rows.append(f"  {sig}\n      {doc}  [{tier} · used {s.get('uses', 0)}, failed {s.get('fails', 0)}, v{s.get('version', 1)}{unapp}]")
         return ui.say("\n".join(rows))
 
     try:
@@ -2634,6 +2755,9 @@ def tools_slash_cmd(agent, ui, arg: str):
             except Exception:
                 pass
             agent.refresh_system()
+            refresh_subs = getattr(ui, "refresh_subs", None)
+            if callable(refresh_subs):
+                refresh_subs()
             ui.say(f"retired tool `{rest[0]}`")
         else:
             ui.warn(f"no tool named {rest[0]}")
@@ -2673,9 +2797,13 @@ def tools_slash_cmd(agent, ui, arg: str):
 
     if sub == "export":
         if not rest:
-            return ui.warn("usage: /tools export NAME [PATH]")
+            return ui.warn("usage: /tools export NAME [PATH] [--force]")
+        force = any(t in ("--force", "-f") for t in rest)
+        rest = [t for t in rest if t not in ("--force", "-f")]
+        if not rest:
+            return ui.warn("usage: /tools export NAME [PATH] [--force]")
         try:
-            out_path = tools_export_file(tb, rest[0], rest[1] if len(rest) > 1 else "")
+            out_path = tools_export_file(tb, rest[0], rest[1] if len(rest) > 1 else "", force=force)
         except (ValueError, FileNotFoundError, OSError) as e:
             return ui.warn(f"export failed: {e}")
         return ui.say(f"exported tool `{rest[0]}` to {out_path}")
@@ -2692,12 +2820,45 @@ def tools_slash_cmd(agent, ui, arg: str):
         if ok:
             if hasattr(agent.session, "_listing_cache"):
                 agent.session._listing_cache = None
+            refresh_subs = getattr(ui, "refresh_subs", None)
+            if callable(refresh_subs):
+                refresh_subs()
             ui.say(f"imported `{name}` (sandbox tests passed): {msg}")
         else:
             ui.warn(f"tool import rejected{f' (`{name}`)' if name else ''}: {msg}")
         return
 
-    ui.warn("usage: /tools [show NAME | test [NAME] | rm NAME | export NAME [PATH] | import PATH]")
+    if sub == "approve":
+        if not rest or any(not n.isidentifier() for n in rest):
+            return ui.warn("usage: /tools approve NAME [NAME...]")
+        sources: list[tuple[str, str]] = []
+        for target in rest:
+            try:
+                sources.append((target, tb.read_tool(target)))
+            except (OSError, UnicodeDecodeError):
+                return ui.warn(f"no readable tool named {target}")
+        try:
+            approve_sources([src for _, src in sources])
+        except OSError as e:
+            return ui.warn(f"could not save approval: {e}")
+        approved_names: list[str] = []
+        session_tb = getattr(agent.session, "toolbox", None)
+        for target, _ in sources:
+            if session_tb is not None and hasattr(agent.session, "repl"):
+                session_tb.unapproved.discard(target)
+                loaded = session_tb.load(agent.session.repl.ns, target)
+                if loaded and hasattr(agent.session, "made") and isinstance(agent.session.made, dict):
+                    agent.session.made.update(loaded)
+            approved_names.append(target)
+        if hasattr(agent.session, "_listing_cache"):
+            agent.session._listing_cache = None
+        agent.refresh_system(notice=f"approved tool(s): {', '.join(approved_names)}; they can now be called in Python")
+        refresh_subs = getattr(ui, "refresh_subs", None)
+        if callable(refresh_subs):
+            refresh_subs()
+        return ui.say("approved tool" + ("s" if len(approved_names) != 1 else "") + ": " + ", ".join(f"`{n}`" for n in approved_names))
+
+    ui.warn("usage: /tools [show NAME | test [NAME] | approve NAME | rm NAME | export NAME [PATH] [--force] | import PATH]")
 
 
 def plan_cmd(agent, ui, arg: str):
@@ -2729,7 +2890,7 @@ def plan_cmd(agent, ui, arg: str):
             f"Approved plan:\n{active['plan']}"
             f"{extra_note}"
         )
-        r = run_task(agent, ui, prompt)
+        r = run_task(agent, ui, prompt, detect_images=False)
         if r is not None and r.completed:
             agent.active_plan = None
         return
@@ -2804,7 +2965,7 @@ def review_cmd(agent, ui, arg: str):
         f"Git diff:\n```diff\n{diff_text or '(no tracked diff)'}\n```"
         f"{untracked_note}"
     )
-    run_task(agent, ui, prompt, readonly=True)
+    run_task(agent, ui, prompt, readonly=True, detect_images=False)
 
 
 def _draft_commit_message(agent, diff_text: str, status_text: str, hint: str = "") -> str:
@@ -2919,14 +3080,24 @@ def commit_cmd(agent, ui, arg: str):
         return ui.dim("non-interactive UI: copy the message above and run `git commit` manually")
 
     if action == "edit":
-        edited = (ui.line("Commit message: ", default=msg.splitlines()[0]) or "").strip() if hasattr(ui, "line") else ""
+        subject, _, body = msg.partition("\n")
+        edited = (ui.line("Commit message: ", default=subject) or "").strip() if hasattr(ui, "line") else ""
         if not edited:
             return ui.dim("commit cancelled")
-        msg = edited
+        # The prompt is prefilled with the subject only; keep the drafted body unless a full message was typed.
+        keep_body = bool(body.strip()) and "\n" not in edited
+        msg = edited + (f"\n\n{body.strip()}" if keep_body else "")
+        if keep_body:
+            ui.dim("kept the drafted message body below the edited subject")
         action = "commit"
 
     if action != "commit":
         return ui.dim("commit cancelled")
+
+    from .sandbox import git_dir_is_suspicious
+
+    if susp := git_dir_is_suspicious():
+        return ui.warn(f"refused to run git commit: {susp}")
 
     git_env = clean_env(
         keep=(
@@ -3003,7 +3174,7 @@ def init_cmd(agent, ui, arg: str):
         f"Top-level entries: {', '.join(top_entries)}\n"
         f"Detected test runner: {test_hint}"
     )
-    run_task(agent, ui, prompt)
+    run_task(agent, ui, prompt, detect_images=False)
     if target.is_file() and not target.is_symlink():
         from .agent import project_instructions
 
@@ -3091,7 +3262,7 @@ def memory_cmd(agent, ui, arg: str):
 
 
 def mcp_slash_cmd(agent, ui, arg: str):
-    """/mcp [list|tools [SERVER]|add [--global] NAME CMD [ARGS...]|rm NAME|reload]: manage external MCP servers (0 tokens)."""
+    """/mcp [list|tools [SERVER]|trust NAME|add [--global] NAME CMD [ARGS...]|rm NAME|reload]: manage external MCP servers (0 tokens)."""
     import shlex
     from . import mcp_client
 
@@ -3106,12 +3277,20 @@ def mcp_slash_cmd(agent, ui, arg: str):
                 "or edit .waza/mcp.json / ~/.config/waza/mcp.json"
             )
         lines = [f"{len(configs)} external MCP server{'s' if len(configs) != 1 else ''}:"]
+        untrusted: list[str] = []
         for name in sorted(configs):
             c = configs[name]
             cmd_s = " ".join([c["command"], *c["args"]])
-            lines.append(f"  {name} ({c['scope']})  {cmd_s}")
+            trusted = bool(c.get("trusted", True))
+            if not trusted:
+                untrusted.append(name)
+            state = f"{c['scope']} · untrusted" if not trusted else c["scope"]
+            lines.append(f"  {name} ({state})  {cmd_s}")
         ui.say("\n".join(lines))
-        ui.dim("/mcp tools [SERVER] inspects tools · call from Python via mcp_call(server, tool, args)")
+        if untrusted:
+            ui.dim(f"waiting for approval: {', '.join(untrusted)} · review its command, then run `/mcp trust {untrusted[0]}`")
+        else:
+            ui.dim("/mcp tools [SERVER] inspects tools · call from Python via mcp_call(server, tool, args)")
         return
 
     try:
@@ -3148,6 +3327,9 @@ def mcp_slash_cmd(agent, ui, arg: str):
         if hub is not None:
             hub.reload()
         agent.refresh_system(notice=f"added MCP server '{sname}'; inspect with mcp_tools('{sname}') and call with mcp_call('{sname}', tool, args)")
+        refresh_subs = getattr(ui, "refresh_subs", None)
+        if callable(refresh_subs):
+            refresh_subs()
         return ui.say(f"added MCP server `{sname}` ({scope}) in {tilde(cfg_path)}; run `/mcp tools {sname}` to inspect")
 
     if sub in ("rm", "remove", "del"):
@@ -3159,20 +3341,56 @@ def mcp_slash_cmd(agent, ui, arg: str):
         if hub is not None:
             hub.reload()
         agent.refresh_system(notice=f"removed MCP server '{rest[0]}'")
+        refresh_subs = getattr(ui, "refresh_subs", None)
+        if callable(refresh_subs):
+            refresh_subs()
         return ui.say(f"removed MCP server `{rest[0]}` ({removed_scope})")
+
+    if sub == "trust":
+        if not rest:
+            pending = hub.untrusted() if hub is not None else sorted(n for n, c in mcp_client.load_servers(home).items() if not c.get("trusted", True))
+            hint = f" (waiting for approval: {', '.join(pending)})" if pending else ""
+            return ui.warn(f"usage: /mcp trust NAME{hint}")
+        target = rest[0]
+        try:
+            if hub is not None:
+                cfg = hub.trust(target)
+            else:
+                configs = mcp_client.load_servers(home)
+                if target not in configs:
+                    avail = ", ".join(sorted(configs)) or "(none configured)"
+                    raise KeyError(f"unknown MCP server {target!r}; configured: {avail}")
+                cfg = configs[target]
+                mcp_client.trust_server(home, target, cfg)
+        except (KeyError, OSError) as e:
+            return ui.warn(f"could not approve MCP server: {e}")
+        cmd_s = " ".join([cfg["command"], *cfg.get("args", ())])
+        env_keys = sorted((cfg.get("env") or {}).keys())
+        env_note = f" (env keys: {', '.join(env_keys)})" if env_keys else ""
+        agent.refresh_system(notice=f"approved MCP server '{target}'; inspect with mcp_tools('{target}') and call with mcp_call('{target}', tool, args)")
+        refresh_subs = getattr(ui, "refresh_subs", None)
+        if callable(refresh_subs):
+            refresh_subs()
+        return ui.say(f"approved MCP server `{target}`: {cmd_s}{env_note}; run `/mcp tools {target}` to inspect")
 
     if sub == "reload":
         names = hub.reload() if hub is not None else sorted(mcp_client.load_servers(home))
         agent.refresh_system()
+        refresh_subs = getattr(ui, "refresh_subs", None)
+        if callable(refresh_subs):
+            refresh_subs()
         return ui.say("reloaded MCP servers: " + (", ".join(names) if names else "(none)"))
 
-    ui.warn("usage: /mcp [list | tools [SERVER] | add [--global] NAME CMD [ARGS...] | rm NAME | reload]")
+    ui.warn("usage: /mcp [list | tools [SERVER] | trust NAME | add [--global] NAME CMD [ARGS...] | rm NAME | reload]")
 
 
 def _git_primary_root() -> tuple[Path | None, str | None]:
     """Return the primary git repository root (works even from inside a linked worktree)."""
     import subprocess
-    from .sandbox import SAFE_GIT_FLAGS, clean_env
+    from .sandbox import SAFE_GIT_FLAGS, clean_env, git_dir_is_suspicious
+
+    if susp := git_dir_is_suspicious():
+        return None, f"refused to run git: {susp}"
 
     git_env = clean_env()
     try:
@@ -3212,7 +3430,10 @@ def _git_primary_root() -> tuple[Path | None, str | None]:
 
 def _list_git_worktrees() -> tuple[list[dict], str | None]:
     import subprocess
-    from .sandbox import SAFE_GIT_FLAGS, clean_env
+    from .sandbox import SAFE_GIT_FLAGS, clean_env, git_dir_is_suspicious
+
+    if susp := git_dir_is_suspicious():
+        return [], f"refused to run git: {susp}"
 
     try:
         cp = subprocess.run(
@@ -3456,6 +3677,9 @@ def worktree_cmd(agent, ui, arg: str):
             return ui.warn(f"git worktree remove failed: {e}")
         if cp.returncode != 0:
             return ui.warn((cp.stderr or cp.stdout or "git worktree remove failed").strip())
+        refresh_subs = getattr(ui, "refresh_subs", None)
+        if callable(refresh_subs):
+            refresh_subs()
         return ui.say(f"removed worktree `{target.get('branch', target['path'].name)}`")
 
     ui.warn("usage: /worktree [list | new [NAME] | switch NAME|main | rm NAME [--force]]")
@@ -3512,14 +3736,19 @@ def retry_cmd(agent, ui, arg=""):
                     break
     if not task:
         return ui.dim("nothing to retry yet")
+    undone_images: list[dict] | None = None
     if recorded and agent.messages:
-        agent.undo()
+        undone = agent.undo()
+        if isinstance(undone, dict) and undone.get("images"):
+            undone_images = list(undone["images"])
         sync_blocks = getattr(ui, "sync_code_blocks", None)
         if callable(sync_blocks):
             sync_blocks(agent.messages)
     nudge = (arg or "").strip()
     retry_prompt = f"{task}\n\n{nudge}" if nudge else task
-    run_task(agent, ui, retry_prompt, readonly=bool(getattr(agent, "_last_task_readonly", False)))
+    texts, readonly, detect = getattr(agent, "_last_task_opts", None) or ((), False, False)
+    same = task.strip() in texts
+    run_task(agent, ui, retry_prompt, readonly=same and readonly, images=undone_images, detect_images=same and detect)
 
 
 def learn_cmd(agent, ui, arg):
@@ -3912,23 +4141,16 @@ def doctor_text(agent, ui):
     skills_all = skills.discover()
     active_sk = list(getattr(agent, "active_skills", {}).keys())
     sk_line = f"{len(skills_all)} discovered" + (f" · active: {', '.join(active_sk)}" if active_sk else "")
-    from .sandbox import SAFE_GIT_FLAGS, clean_env
+    from .sandbox import SAFE_GIT_FLAGS, clean_env, git_dir_is_suspicious
 
     git_line = "not a git repo"
     git_env = clean_env()
-    try:
-        br = subprocess.run(
-            ["git", *SAFE_GIT_FLAGS, "rev-parse", "--abbrev-ref", "HEAD"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=git_env,
-            timeout=0.4,
-        )
-        if br.returncode == 0:
-            st = subprocess.run(
-                ["git", *SAFE_GIT_FLAGS, "status", "--porcelain"],
+    if susp := git_dir_is_suspicious():
+        git_line = f"suspicious git dir ({susp})"
+    else:
+        try:
+            br = subprocess.run(
+                ["git", *SAFE_GIT_FLAGS, "rev-parse", "--abbrev-ref", "HEAD"],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -3936,24 +4158,46 @@ def doctor_text(agent, ui):
                 env=git_env,
                 timeout=0.4,
             )
-            dirty = len([ln for ln in st.stdout.splitlines() if ln.strip()]) if st.returncode == 0 else 0
-            git_line = f"branch {br.stdout.strip()} · {'clean' if dirty == 0 else f'{dirty} changed'}"
-    except (OSError, subprocess.SubprocessError):
-        pass
-    from . import updater
+            if br.returncode == 0:
+                st = subprocess.run(
+                    ["git", *SAFE_GIT_FLAGS, "status", "--porcelain"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=git_env,
+                    timeout=0.4,
+                )
+                dirty = len([ln for ln in st.stdout.splitlines() if ln.strip()]) if st.returncode == 0 else 0
+                git_line = f"branch {br.stdout.strip()} · {'clean' if dirty == 0 else f'{dirty} changed'}"
+        except (OSError, subprocess.SubprocessError):
+            pass
+    from . import mcp_client, updater
 
     cached_upd = updater.cached_update()
     upd_tag = f" (update available: {cached_upd['latest']} · /update)" if cached_upd else ""
-    inv_n = len(_parse_inventory_vars(agent.session.inventory()))
+    try:
+        inv_str = f"{len(_parse_inventory_vars(agent.session.inventory()))} live vars"
+    except Exception:
+        inv_str = "worker unavailable"
+    unapp_n = len(getattr(getattr(agent.session, "toolbox", None), "unapproved", ()))
+    unapp_tag = f" ({unapp_n} unapproved)" if unapp_n else ""
+    try:
+        mcp_cfgs = mcp_client.load_servers(agent.session.home)
+        mcp_untrusted = sum(1 for c in mcp_cfgs.values() if not c.get("trusted", True))
+        mcp_line = f"{len(mcp_cfgs)} configured" + (f" ({mcp_untrusted} awaiting /mcp trust)" if mcp_untrusted else "")
+    except Exception:
+        mcp_line = "unavailable"
     rows = [
-        f"waza          {__version__}{upd_tag} · {py_line}",
+        f"waza         {__version__}{upd_tag} · {py_line}",
         f"tui          {tui_line}",
         f"sandbox      {sb_line} · permission: {getattr(ui, 'permission', 'auto' if getattr(ui, 'always', False) else 'ask')}",
         f"model        {model_line}",
         f"workspace    {tilde(Path.cwd())} · {git_line}",
-        f"data         {tilde(agent.session.home)} · {len(agent.session.made)} tools · {inv_n} live vars · {saved_n} sessions"
+        f"data         {tilde(agent.session.home)} · {len(agent.session.made)} tools{unapp_tag} · {inv_str} · {saved_n} sessions"
         + (f" · {len(agent.pins)} pins" if getattr(agent, "pins", None) else "")
         + (f" · {len(agent.checkpoints)} checkpoints" if getattr(agent, "checkpoints", None) else ""),
+        f"mcp          {mcp_line}",
         f"skills       {sk_line}",
     ]
     return "\n".join(rows)
@@ -4163,7 +4407,7 @@ def command(agent, ui, line):
         sandbox_picker(agent, ui) if not arg and hasattr(ui, "pick") else sandbox_cmd(agent, ui, arg)
     elif name == "/swarm":
         if arg:
-            run_task(agent, ui, SWARM.format(task=arg))
+            run_task(agent, ui, SWARM.format(task=arg), detect_images=False)
         else:
             ui.warn("usage: /swarm TASK")
     elif name == "/model":
@@ -4562,7 +4806,7 @@ def connect_cmd(ui, args, agent=None):
             ui.say("no provider connected yet")
         from . import magpie
 
-        more = [p for p in [*keys.PROVIDERS, *keys.PRESETS] if p not in names and (p != "magpie" or magpie.installed())]
+        more = [p for p in [*keys.PROVIDERS, *keys.PRESETS, *keys.SANDBOX_SERVICES] if p not in names and (p != "magpie" or magpie.installed())]
         ui.dim(f"can connect: {', '.join(more)}; or a custom endpoint: /connect NAME URL [openai|anthropic]")
         if not getattr(ui, "interactive", False):
             return 0
@@ -4693,10 +4937,11 @@ def connect_keys_hint(option):
     name = option["value"]
     if name == OTHER:
         return "enter set custom endpoint URL & API key · esc back"
+    action = "use sandbox" if name in keys.SANDBOX_SERVICES else "models"
     if option.get("mark") == "●":
         if keys.saved(name) is not None:
-            return "enter models · ctrl-k edit URL / key · ctrl-x disconnect · esc back"
-        return f"enter models · from {keys.summary(name)} · esc back"
+            return f"enter {action} · ctrl-k edit URL / key · ctrl-x disconnect · esc back"
+        return f"enter {action} · from {keys.summary(name)} · esc back"
     return "enter connect (API key + optional URL) · esc back"
 
 
@@ -4812,9 +5057,13 @@ def connect_hint(model_or_provider, error, command="/connect"):
 
 
 def chat(agent, ui, on_start=None):
+    from .sandbox import git_dir_is_suspicious
+
     ui.banner(agent)
     if on_start is not None:
         on_start(ui)
+    if susp := git_dir_is_suspicious():
+        ui.warn(f"warning: {susp}")
     if isinstance(agent.model, models.Unconnected):
         ui.say(setup_hint(agent.model))
     last_ctrl_c = 0.0
@@ -4863,6 +5112,8 @@ def chat(agent, ui, on_start=None):
                 if getattr(ui, "_disconnected", False):
                     return 0
                 ui.warn("interrupted")
+            except Exception as e:
+                ui.warn(f"{type(e).__name__}: {e}")
 
 
 def goal_shot(agent, goal, rounds, as_json=False):
@@ -4887,8 +5138,13 @@ def goal_shot(agent, goal, rounds, as_json=False):
 
 
 def one_shot(agent, prompt, as_json=False):
-    prompt, _, _, imgs = expand_at_mentions_full(prompt)
     try:
+        prompt, _, warnings, imgs = expand_at_mentions_full(prompt)
+        for w in warnings:
+            if as_json:
+                print(json.dumps({"event": "warning", "data": w}), flush=True)
+            else:
+                print(f"waza: {w}", file=sys.stderr)
         r = agent.run(prompt, images=imgs or None)
     except KeyboardInterrupt:
         print("waza: interrupted", file=sys.stderr)
@@ -5046,8 +5302,8 @@ def trend(rows):
     return text
 
 
-def tools_cmd(args, home, policy=None, python=None):
-    from .toolbox import Toolbox
+def tools_cmd(args, home, policy=None, python=None, *, force=False):
+    from .toolbox import Toolbox, approve_sources
 
     tb = Toolbox(home / "tools")
     names = tb.names()
@@ -5065,6 +5321,26 @@ def tools_cmd(args, home, policy=None, python=None):
     if cmd in ("show", "rm") and rest and not rest[0].isidentifier():
         print(f"{rest[0]!r} is not a tool name", file=sys.stderr)
         return 1
+    if cmd == "approve" and rest:
+        bad = next((n for n in rest if not n.isidentifier()), None)
+        if bad is not None:
+            print(f"{bad!r} is not a tool name", file=sys.stderr)
+            return 1
+        sources: list[str] = []
+        for n in rest:
+            try:
+                sources.append(tb.read_tool(n))
+            except (OSError, UnicodeDecodeError):
+                print(f"no readable tool named {n}", file=sys.stderr)
+                return 1
+        try:
+            approve_sources(sources)
+        except OSError as e:
+            print(f"could not save approval: {e}", file=sys.stderr)
+            return 1
+        for n in rest:
+            print(f"approved {n}")
+        return 0
     if cmd == "show" and rest:
         try:
             text = tb.read_tool(rest[0])
@@ -5094,7 +5370,7 @@ def tools_cmd(args, home, policy=None, python=None):
         return 1 if failed else 0
     if cmd == "export" and rest:
         try:
-            out_path = tools_export_file(tb, rest[0], rest[1] if len(rest) > 1 else "")
+            out_path = tools_export_file(tb, rest[0], rest[1] if len(rest) > 1 else "", force=force)
         except (ValueError, FileNotFoundError, OSError) as e:
             print(f"export failed: {e}", file=sys.stderr)
             return 1
@@ -5143,6 +5419,7 @@ def main(argv=None, *, _handoff_done=False):
     p.add_argument("--sandbox-template", default=None, help="custom E2B template or Daytona snapshot/image (env: WAZA_SANDBOX_TEMPLATE)")
     p.add_argument("--no-sandbox", action="store_true", help="run code in waza's own process, with your permissions")
     p.add_argument("--home", help="where tools and the log live (default ./.waza if present, else ~/.waza)")
+    p.add_argument("--force", action="store_true", help="with `tools export`: overwrite an existing file")
     p.add_argument("--tui", choices=("nsh", "classic", "auto"), default=None, help="terminal UI backend (default: nsh; classic for prompt_toolkit fallback)")
     p.add_argument("-c", "--check", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--version", action="version", version=f"waza {__version__}")
@@ -5175,7 +5452,7 @@ def main(argv=None, *, _handoff_done=False):
         os.chdir(wt_path)
         wt_notice = f"{'created' if wt_created else 'using'} git worktree `{wt_branch}` at {tilde(wt_path)}"
     if a.command[:1] == ["tools"] and a.command[1:2] not in (["test"], ["import"]):
-        return tools_cmd(a.command[1:], home)
+        return tools_cmd(a.command[1:], home, force=a.force)
     policy = None
     saved_bypass_policy = None
     sb_choice = "off" if a.no_sandbox else (a.sandbox or os.environ.get("WAZA_SANDBOX") or "local").strip().lower()

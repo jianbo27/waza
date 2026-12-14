@@ -7,16 +7,19 @@ All public symbols are re-exported by `waza.agent`.
 
 from __future__ import annotations
 
+import contextvars
+import functools
 import itertools
 import os
 import re
+import threading
 import types
 from typing import Any
 
 from .compact import inventory
 from .config import find_home
 from .repl import Repl, Submit, Text, clip
-from .toolbox import Toolbox, describe, docstring, schema, split
+from .toolbox import Toolbox, describe, docstring, is_approved, schema, split
 
 _ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
 _SEARCH_SKIP_DIRS = frozenset(
@@ -54,11 +57,53 @@ def clean_output(text: str) -> str:
     return "\n".join(collapsed)
 
 
+class _Block:
+    """A block being run. sh() commands started for it, in its own thread or in its parallel() threads, carry it."""
+
+    __slots__ = ("cancelled",)
+
+    def __init__(self):
+        self.cancelled = False
+
+
+_BLOCK: contextvars.ContextVar[_Block | None] = contextvars.ContextVar("waza_block", default=None)
+_ACTIVE_SH_LOCK = threading.Lock()
+_ACTIVE_SH_PROCS: dict[Any, _Block | None] = {}  # running sh() process -> the block it runs for (None: a bg() job)
+
+
+def _kill_group(p):
+    import signal
+
+    try:
+        if os.name != "nt":
+            os.killpg(p.pid, signal.SIGKILL)
+        else:
+            p.kill()
+    except OSError:
+        try:
+            p.kill()
+        except OSError:
+            pass
+
+
+def cancel_sh(block):
+    """Stop the interrupted block's sh() commands, also those in its parallel() threads, and keep its threads from
+    starting more. Commands of bg() jobs and of other blocks go on."""
+    with _ACTIVE_SH_LOCK:
+        block.cancelled = True
+        procs = [p for p, owner in _ACTIVE_SH_PROCS.items() if owner is block]
+    for p in procs:
+        if p.poll() is None:
+            _kill_group(p)
+
+
 def sh(cmd, timeout=600, raw=False):
     """Run a shell command and return its output (stdout, then stderr), with the exit code if it failed."""
-    import signal
     import subprocess
 
+    block = _BLOCK.get()
+    if block is not None and block.cancelled:
+        raise KeyboardInterrupt  # the block this runs for was interrupted
     p = subprocess.Popen(
         cmd,
         shell=True,
@@ -69,20 +114,14 @@ def sh(cmd, timeout=600, raw=False):
         errors="replace",
         start_new_session=(os.name != "nt"),
     )
-
     def _kill():
-        try:
-            if os.name != "nt":
-                os.killpg(p.pid, signal.SIGKILL)
-            else:
-                p.kill()
-        except OSError:
-            try:
-                p.kill()
-            except OSError:
-                pass
+        _kill_group(p)
 
     try:
+        with _ACTIVE_SH_LOCK:
+            _ACTIVE_SH_PROCS[p] = block
+            if block is not None and block.cancelled:  # interrupted while this one started
+                _kill_group(p)
         stdout, stderr = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         _kill()
@@ -90,6 +129,10 @@ def sh(cmd, timeout=600, raw=False):
             stdout, stderr = p.communicate(timeout=2)
         except subprocess.TimeoutExpired:
             stdout, stderr = "", ""
+            try:
+                p.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
         partial = (stdout + stderr).rstrip()
         if not raw:
             partial = clean_output(partial)
@@ -101,6 +144,17 @@ def sh(cmd, timeout=600, raw=False):
         except subprocess.TimeoutExpired:
             pass
         raise
+    finally:
+        with _ACTIVE_SH_LOCK:
+            _ACTIVE_SH_PROCS.pop(p, None)
+        for pipe in (p.stdout, p.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+    if block is not None and block.cancelled:
+        raise KeyboardInterrupt  # killed by cancel_sh: the step after it mustn't run on a half-done one
     out = (stdout + stderr).rstrip()
     if not raw:
         out = clean_output(out)
@@ -580,12 +634,24 @@ BUILTIN = {
 class Session:
     """A namespace with the host's tools, the made tools, make_tool and submit."""
 
-    def __init__(self, home=None, tools=None, timeout=600):
+    def __init__(self, home=None, tools=None, timeout=600, sandboxed=False):
         self.home = find_home(home)
         self.host = dict(BUILTIN) if tools is None else dict(tools)
         self.repl = Repl(timeout=timeout)
-        self.toolbox = Toolbox(self.home / "tools", self.host)
+        # Out of the sandbox (in waza's own process), a tool file that sandboxed code may have written runs only once
+        # approved; inside it, tool files are no more trusted than the code itself.
+        self.toolbox = Toolbox(self.home / "tools", self.host, approved_only=not sandboxed)
+        self.block = None  # the _Block running now, whose sh() commands an interrupt stops
         self.repl.ns.update(self.host)
+        bg = self.repl.ns["bg"]
+
+        @functools.wraps(bg)
+        def _bg(*args, **kwargs):
+            ctx = contextvars.copy_context()  # a job outlives its block: it doesn't stop with it
+            ctx.run(_BLOCK.set, None)
+            return ctx.run(bg, *args, **kwargs)
+
+        self.repl.ns["bg"] = _bg
         self.made = self.toolbox.load(self.repl.ns)  # name -> function, for made tools
         self.repl.ns["make_tool"] = self.make_tool
         self.repl.ns["find_tools"] = self.find_tools
@@ -605,7 +671,15 @@ class Session:
 
     def listing(self):
         """The made tools, most useful first, one line each."""
-        return self.toolbox.listing(self.made)
+        text = self.toolbox.listing(self.made)
+        if self.toolbox.unapproved:
+            names = sorted(self.toolbox.unapproved)
+            note = (
+                f"Not loaded, since code runs outside the sandbox and sandboxed code may have written them: {', '.join(names)}. "
+                f"The user can read one with `waza tools show {names[0]}` and allow it with `waza tools approve {names[0]}`."
+            )
+            text = f"{text}\n{note}" if text else note
+        return text
 
     def own(self):
         """Names in the namespace that waza put there."""
@@ -684,7 +758,7 @@ class Session:
                 raw_tool = self.toolbox.read_tool(name)
             except OSError:
                 raw_tool = None
-            if raw_tool is not None:
+            if raw_tool is not None and (not self.toolbox.approved_only or is_approved(raw_tool)):
                 source = split(raw_tool, name)[0]  # new tests for an existing tool
         if source is None:
             print(f"make_tool: no source for {name or fn!r}; define it with def in a ```python block first")
@@ -719,6 +793,8 @@ class Session:
 
     def run(self, code):
         """Run a block. Returns (output, submitted, value)."""
+        prev, self.block = self.block, _Block()
+        token = _BLOCK.set(self.block)
         try:
             return self.repl.run(code), False, None
         except Submit as s:
@@ -727,6 +803,9 @@ class Session:
             except Exception as e:
                 shown = f"a {type(s.value).__name__} whose repr failed: {e}"
             return f"submitted {shown}", True, s.value
+        finally:
+            _BLOCK.reset(token)
+            self.block = prev
 
     def end_task(self):
         """Record which tools the task used. Returns (used, retired)."""
@@ -763,8 +842,11 @@ class Session:
         out = []
         for n in names:
             try:
-                src = self.toolbox.path(n).read_text(encoding="utf-8")
-            except FileNotFoundError:
+                src = self.toolbox.read_tool(n)
+            except (OSError, UnicodeDecodeError):
+                continue
+            if self.toolbox.approved_only and not is_approved(src):
+                out.append((n, f"not run: code runs outside the sandbox and {n} isn't approved (waza tools approve {n})"))
                 continue
             out.append((n, self.toolbox.check(n, src, _names=names)))
         return out

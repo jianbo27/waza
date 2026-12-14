@@ -14,6 +14,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import test_review_isolation  # noqa: F401 - private HOME for the test run
+
 from waza import Agent, Session, cli, config, keys, models, nsh_host, repl, sandbox
 from waza.models import Mock
 from waza.rpc import LoopbackWsServer, RpcUi
@@ -261,7 +263,7 @@ class CustomConnectTest(unittest.TestCase):
 
 class CompatInterruptAndAuditTest(unittest.TestCase):
     def test_nsh_glibc_incompatibility_cached_silently_after_first_warning(self):
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"HOME": d}):
             fake = Path(d) / "nsh-tui-host"
             fake.write_text(
                 "#!/bin/sh\n"

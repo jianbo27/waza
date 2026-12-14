@@ -12,7 +12,6 @@ import json
 import os
 import re
 import sys
-import tempfile
 
 SECRET = re.compile(r"KEY|TOKEN|SECRET|PASSW|CREDENTIAL|AUTH|COOKIE", re.I)  # environment variables left out
 _NON_SECRET_ENV = frozenset({"SSH_AUTH_SOCK"})
@@ -34,6 +33,8 @@ def hand_over(environ):
     found = credentials(environ)
     if not found or not needed():
         return environ, None
+    import tempfile
+
     payload = json.dumps(found).encode()
     fd = None
     try:
@@ -55,16 +56,47 @@ def hand_over(environ):
     return env, fd
 
 
+# `python -m <module>` that never imports waza from the working directory, which sandboxed code can write: `-m` and `-c`
+# put it first on sys.path, so a planted waza/ there would run outside the sandbox. -P and PYTHONSAFEPATH only exist
+# from Python 3.11; PYTHONSAFEPATH is set as well and taken out again, so the child's own children don't inherit it.
+_BOOT = """\
+import os, sys
+{unset}try:
+    _cwd = os.getcwd()
+except OSError:
+    _cwd = None
+_real = os.path.realpath(_cwd) if _cwd else None
+sys.path[:] = [p for p in sys.path if p not in ("", ".") and (_real is None or os.path.realpath(p) != _real)]
+import runpy
+_mod = sys.argv.pop(1)
+{keep_cwd}runpy.run_module(_mod, run_name="__main__", alter_sys=True)
+"""
+
+
+def python_m(module, args, env, *, python=None, keep_cwd=False):
+    """(argv, env) that run `python -m module *args` with the working directory off sys.path while the module's
+    package is imported. keep_cwd puts it back afterwards, as -m would, for code the module goes on to run."""
+    env = dict(env)
+    unset = ""
+    if "PYTHONSAFEPATH" not in env:
+        env["PYTHONSAFEPATH"] = "1"
+        unset = 'os.environ.pop("PYTHONSAFEPATH", None)\n'
+    restore = '__import__(_mod.partition(".")[0])\nif _cwd:\n    sys.path.insert(0, _cwd)\n' if keep_cwd else ""
+    code = _BOOT.format(unset=unset, keep_cwd=restore)
+    return [python or sys.executable, "-c", code, module, *args], env
+
+
 def restart_clean(argv):
     """Start waza again without credentials in its starting environment, handing them over an unlinked fd. Returns only
     when there is nothing to do: not macOS, or no credentials. A process started clean calls take() instead."""
     env, fd = hand_over(dict(os.environ))
     if fd is None:
         return
+    cmd, env = python_m("waza", argv, env)
     sys.stdout.flush()
     sys.stderr.flush()
     try:
-        os.execve(sys.executable, [sys.executable, "-m", "waza", *argv], env)
+        os.execve(cmd[0], cmd, env)
     except OSError:
         try:
             os.close(fd)

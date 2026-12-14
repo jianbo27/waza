@@ -52,7 +52,7 @@ waza can also act as a stdio MCP client so code blocks can call external MCP too
 Configure servers in `<home>/mcp.json` (project) or `~/.config/waza/mcp.json` (global), or manage them in the TUI:
 
 ```text
-/mcp add github npx -y @modelcontextprotocol/server-github
+/mcp add [--global] github npx -y @modelcontextprotocol/server-github
 /mcp list
 /mcp tools github
 /mcp rm github
@@ -65,3 +65,16 @@ In Python blocks, the model calls:
 - `mcp_call(server, tool, args=None, timeout=60.0)` to invoke a tool on an external server.
 
 External MCP servers start lazily as host-side subprocesses (with a cleaned environment plus any explicit `env` from `mcp.json`), outside the local OS sandbox. `.waza/mcp.json` is write-protected inside the sandbox.
+
+A project's `.waza/mcp.json` comes with the repository, so a server defined there doesn't start until you approve it:
+
+```text
+/mcp list            # marks servers waiting for approval
+/mcp trust github    # approve this definition
+```
+
+Until then `mcp_tools()` lists it as not started and `mcp_call()` raises an error that asks for `/mcp trust NAME`. Servers you add with `/mcp add`, and those in `~/.config/waza/mcp.json`, need no approval. An approval is kept in `~/.config/waza/mcp_trust.json`, which sandboxed code can't read or write, and covers the server's name, command, arguments and `env` in that project; change any of them and it needs approving again. It doesn't cover the files the command runs: a server started from a script in the project runs whatever the script holds at the time, and code in the sandbox can edit it.
+
+On macOS any process can read the environment another process of yours started with, sandboxed code included, so a running server's `env` values are readable from the sandbox. Prefer servers that read their tokens from a file, or keep tokens out of `env` for servers you don't trust the sandbox with.
+
+When a call is interrupted or times out, waza sends the server `notifications/cancelled` for it.

@@ -345,12 +345,18 @@ def resolve(home, query, exclude=None):
         direct = load(home, q)
         if direct is not None:
             return direct
-    items = list_sessions(home, limit=200)
+    items = list_sessions(home, limit=500)  # same window as the /resume listing and picker
     num = q.lstrip("#")
     if num.isdigit():
         idx = int(num)
         if 1 <= idx <= len(items):
             return load(home, items[idx - 1]["id"])
+        if q.startswith("#"):
+            return None
+        if len(num) < 8:
+            # A list index, not the YYYYMMDD start of an id: only an exact all-digit id suffix may still match.
+            hits = [s for s in items if s["id"].rpartition("-")[2] == num]
+            return load(home, hits[0]["id"]) if len(hits) == 1 else None
     low = q.lower()
     prefix = [s for s in items if s["id"].lower().startswith(low)]
     if len(prefix) == 1:

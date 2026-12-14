@@ -21,11 +21,39 @@ class Skill:
     description: str
     path: Path
     scope: str  # "project" | "global" | "custom"
+    root: Path | None = None
 
     def body(self, limit=24_000):
-        """Read full skill instructions (without frontmatter), clipped cleanly to limit."""
+        """Read full skill instructions safely (no symlink TOCTOU, no credential targets, bounded read)."""
+        from .sandbox import credential_paths
+
+        p = self.path
         try:
-            raw = self.path.read_text(encoding="utf-8", errors="replace")
+            if self.scope == "project":
+                # Project skill roots (.claude/skills, .agents/skills, etc.) are writable inside the sandbox:
+                # reject symlinks or targets outside the discovered skill root / workspace.
+                if p.is_symlink() or p.parent.is_symlink():
+                    return ""
+                base = self.root.resolve() if self.root is not None else Path.cwd().resolve()
+                if not p.resolve().is_relative_to(base):
+                    return ""
+            real = p.resolve()
+            for cred in credential_paths():
+                if real == cred or real.is_relative_to(cred):
+                    return ""
+            flags = os.O_RDONLY | (getattr(os, "O_NOFOLLOW", 0) if self.scope == "project" else 0)
+            fd = os.open(str(p), flags)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    return ""
+                max_bytes = max(4096, int(limit) * 4 + 4096)
+                with os.fdopen(fd, "rb") as f:
+                    fd = -1
+                    raw = f.read(max_bytes).decode("utf-8", errors="replace")
+            finally:
+                if fd >= 0:
+                    os.close(fd)
         except OSError:
             return ""
         text = _FRONTMATTER.sub("", raw, count=1).strip()
@@ -73,7 +101,7 @@ def _read_header(path, max_bytes=4096):
         return ""
 
 
-def _skill_from_file(path, scope):
+def _skill_from_file(path, scope, root=None):
     raw = _read_header(path)
     meta = _parse_frontmatter(raw)
     fallback_name = path.parent.name if path.name.upper() == "SKILL.MD" else path.stem
@@ -88,7 +116,7 @@ def _skill_from_file(path, scope):
             if s:
                 desc = s[:120]
                 break
-    return Skill(name=name, description=desc, path=path, scope=scope)
+    return Skill(name=name, description=desc, path=path, scope=scope, root=root)
 
 
 def search_roots(cwd=None, home=None):
@@ -203,7 +231,7 @@ def discover(cwd=None, home=None):
     for scope, real, target, has_symlink in candidates:
         if not _safe_skill_target(target, scope, real, has_symlink):
             continue
-        sk = _skill_from_file(target, scope)
+        sk = _skill_from_file(target, scope, root=real)
         if sk is not None and sk.name.lower() not in found:
             found[sk.name.lower()] = sk
     order = {"project": 0, "custom": 1, "global": 2}

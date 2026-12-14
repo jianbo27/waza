@@ -20,7 +20,7 @@ agent = Agent(
     instructions="",   # project instructions added to the system prompt (the CLI passes WAZA.md / AGENTS.md / CLAUDE.md)
     check_done=False,  # ask once whether a reply without code really ends the task (waza -p turns this on)
     python=None,       # with a sandbox: the interpreter the namespace runs under (default: waza's own)
-    defer_worker=False,# when True, delay starting the sandboxed worker until the first code block runs
+    defer_worker=False,# when True, start a local WorkerSession in a background thread (or defer CloudSession boot until the first run())
 )
 result = agent.run("Net revenue of paid orders in NA")  # optional: images=[...] for multimodal input
 agent.close()          # stops the worker process, if there is one
@@ -59,7 +59,7 @@ Other methods:
 | `switch_model(spec)` | uses another model from now on; the conversation starts over |
 | `pursue(goal=None, rounds=10)` | works toward a goal in rounds until a check shows it is met (see [goals](getting-started.md#goals)); with no goal, carries on with the current one. Returns a `Goal` |
 | `clear_goal()` | cancels any active goal, records the cancellation in conversation history, and persists the session |
-| `save_session(include_namespace=True, force=False)` / `flush_saves()` | persists the current session snapshot or waits for background saves to finish |
+| `save_session(include_namespace=True, force=False, *, background=False)` / `flush_saves()` | persists the current session snapshot (synchronously or in a background thread) or waits for background saves to finish |
 | `reload_memory(notice="")` | reloads persistent project & global memories into the agent without busting the prompt cache |
 | `set_sandbox(policy)` | runs code under another sandbox policy, or in this process with `None` |
 | `resume(target="last")` | restores a saved session by id, index, prefix, or `"last"` |
@@ -195,7 +195,7 @@ assert result.turns == 2
 
 ## Session: the namespace without a model
 
-`Session` is the namespace with the host tools, the made tools, `make_tool`, `find_tools`, `submit`, and the async/concurrent helpers (`parallel`, `bg`, `jobs`, `wait`, `cancel_job`). `Agent` and the MCP server are both built on it. `waza.worker.WorkerSession(home, tools, timeout, policy, python=None)` has the same methods with the namespace in a sandboxed worker; call its `close()` when done.
+`Session(home=None, tools=None, timeout=600, sandboxed=False)` is the namespace with the host tools, the made tools, `make_tool`, `find_tools`, `submit`, and the async/concurrent helpers (`parallel`, `bg`, `jobs`, `wait`, `cancel_job`); when `sandboxed=False`, saved tools under `tools/` are only auto-loaded if approved (pass `sandboxed=True` inside a sandboxed worker). `Agent` and the MCP server are both built on it. `waza.worker.WorkerSession(home=None, tools=None, timeout=600, policy=None, python=None, defer_start=False)` has the same methods with the namespace in a sandboxed worker; call its `close()` when done.
 
 ```python
 from waza import Session
@@ -209,4 +209,4 @@ print(s.tools_text())
 
 ## Toolbox
 
-`Toolbox(root, host)` is the made-tool store on its own; `root` is `<home>/tools`. It has `names()`, `stats()`, `make(name, source, test, force=False)`, `check(name, text)`, `load(ns)` and `retire(name)`. `make` returns `(kept, message)`. `check` runs a tool file and its test in a fresh namespace with the given host tools, and returns the error output, or `None` if it passes.
+`Toolbox(root, host=None, approved_only=False)` is the made-tool store on its own; `root` is `<home>/tools`. When `approved_only=True`, `load()` only executes tools whose SHA-256 hash is approved in `~/.config/waza/approved-tools.json`. It has `names()`, `stats()`, `make(name, source, test, force=False)`, `check(name, text)`, `load(ns)` and `retire(name)`. `make` returns `(kept, message)`. `check` runs a tool file and its test in a fresh namespace with the given host tools, and returns the error output, or `None` if it passes.

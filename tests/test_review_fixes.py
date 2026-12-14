@@ -11,6 +11,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import test_review_isolation  # noqa: F401 - private HOME for the test run
+
 from waza import Agent, cli, compact, keys, models, rpc, sandbox, sessions, skills
 from waza.agent import make_swarm, sh
 from waza.models import Mock

@@ -38,6 +38,12 @@ from .cli import (
 )
 
 _WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_SIGMASK_OK = hasattr(signal, "pthread_sigmask")
+# Repeated Esc/Ctrl+C within one turn must not re-SIGINT the main thread while the first interrupt is still being
+# handled (a second KeyboardInterrupt inside the worker's interrupt grace restarts it and wipes the namespace).
+_INTERRUPT_REARM_S = 5.0
+# Same cap as the TUI's hydrate slice (App.tsx maxHydrate): don't serialize entries the client would drop anyway.
+_HYDRATE_MAX_ITEMS = 1200
 
 
 def _recv_exact(sock, n):
@@ -197,11 +203,18 @@ class LoopbackWsServer:
             conn = self._conn
             if conn is None or self._closed.is_set():
                 return False
+            # An Esc SIGINT (pthread_kill to the main thread) mid-sendall would leave half a frame on the wire and
+            # desync the TUI: hold it pending until the whole frame is written.
+            block_sigint = _SIGMASK_OK and threading.current_thread() is threading.main_thread()
+            old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT}) if block_sigint else None
             try:
                 _ws_send(conn, raw)
                 return True
             except OSError:
                 return False
+            finally:
+                if old_mask is not None:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
     def _serve(self):
         self._srv.settimeout(0.5)
@@ -415,6 +428,10 @@ def timeline_entries_from_messages(messages, *, fold: bool = True):
     return entries, code_blocks
 
 
+class _QueuedInput(str):
+    """A submit the TUI added to its queued strip; read() answers it with one queue_pop."""
+
+
 class RpcUi:
     """Ui adapter driving the longbridge/nsh TUI frontend over LoopbackWsServer."""
 
@@ -459,12 +476,17 @@ class RpcUi:
         self._req_counter = 0
         self._last_status: dict[str, Any] | None = None
         self._last_files: list[str] | None = None
+        self._files_lock = threading.Lock()
+        self._files_gen = 0
+        self._subs_lock = threading.Lock()
+        self._subs_gen = 0
         self._update_latest: str = ""
         self._update_command: str = ""
         self._update_notes: str = ""
         self._disconnected = False
         self._busy = False
         self._busy_depth = 0
+        self._interrupt_at: float | None = None
         self._net_hint_shown = False
         self._main_tid = threading.main_thread().ident
 
@@ -500,6 +522,8 @@ class RpcUi:
         with self._perm_lock:
             perm = self.permission
         sb_label, sb_desc, sb_active = sandbox_description(a, perm)
+        # The same effective policy sandbox_description reports (the saved one right after leaving bypass).
+        eff_policy = a.policy if a.policy is not None else getattr(a, "_saved_policy", None)
         return {
             "version": __version__,
             "model": model_label(a.model),
@@ -510,11 +534,13 @@ class RpcUi:
             "sandbox": sb_label,
             "sandboxDesc": sb_desc,
             "sandboxed": sb_active,
+            "sandboxNet": bool(getattr(eff_policy, "network", False)),
             "permission": perm,
             "themeLabel": self.theme.label,
             "palette": self.theme.hex_palette(),
             "skills": skills_list,
             "goalActive": bool(a.goal is not None and not getattr(a.goal, "met", False)),
+            "goalRound": int(getattr(a.goal, "rounds", 0) or 0) if (a.goal is not None and not getattr(a.goal, "met", False)) else 0,
             "cwd": tilde(Path.cwd()),
             "updateLatest": self._update_latest,
             "updateCommand": self._update_command,
@@ -552,6 +578,8 @@ class RpcUi:
         updater.check_async(lambda info: self.notify_update(info, silent=bool(info.get("from_cache"))))
 
     def push_status(self, force=False):
+        # Send under the lock: main, WS and updater threads all push, and an older frame delivered last would stick
+        # (later pushes dedupe against _last_status). Lock order is always _status_lock -> server send lock.
         with self._status_lock:
             payload = self._status_payload()
             if not force and payload == self._last_status:
@@ -575,6 +603,16 @@ class RpcUi:
             self._inputs.put(None)
         return cleared
 
+    def _interrupt_turn(self) -> bool:
+        """SIGINT the main thread for the running turn, at most once per _INTERRUPT_REARM_S while it stays busy."""
+        now = time.monotonic()
+        with self._busy_lock:
+            if not self._busy or (self._interrupt_at is not None and now - self._interrupt_at < _INTERRUPT_REARM_S):
+                return False
+            self._interrupt_at = now
+        self._interrupt_main()
+        return True
+
     def handle_client_message(self, msg):
         mtype = msg.get("type")
         if mtype == "submit":
@@ -583,17 +621,24 @@ class RpcUi:
             with self._busy_lock:
                 is_busy = self._busy
             if is_busy and low in ("/goal clear", "/stop", "/cancel"):
-                self._drain_queued_inputs()
                 had_goal = bool(self.agent is not None and self.agent.goal is not None)
                 if self.agent is not None:
                     self.agent._goal_abort = True
+                self._interrupt_turn()
+                self._drain_queued_inputs()
                 if low == "/goal clear" or had_goal:
                     self._inputs.put("/goal clear")
                 self.server.send({"type": "queue_cleared"})
-                self._interrupt_main()
                 return
-            self._inputs.put(text)
+            # Only the TUI knows whether it showed this prompt in its queued strip (its busy view lags ours by a
+            # round trip), so it tags those and read() answers exactly them with queue_pop.
+            self._inputs.put(_QueuedInput(text) if msg.get("queued") is True else text)
         elif mtype in ("quit", "disconnected"):
+            with self._predict_lock:
+                if self._predict_timer is not None:
+                    self._predict_timer.cancel()
+                    self._predict_timer = None
+                self._predict_seq += 1
             with self._pending_lock:
                 already = self._disconnected
                 self._disconnected = True
@@ -692,7 +737,8 @@ class RpcUi:
                     self._push_staged_images()
                     self.server.send({"type": "toast", "text": f"attached Image #{iid} ({kb} KB)", "tone": "success", "ms": 1800})
                 elif kind == "text" and isinstance(val, str) and val:
-                    self.server.send({"type": "paste_text", "text": val})
+                    norm_clip = val.replace("\r\n", "\n").replace("\r", "\n")
+                    self.server.send({"type": "paste_text", "text": norm_clip})
                 else:
                     self.server.send({"type": "toast", "text": err or "clipboard is empty", "tone": "dim", "ms": 2000})
 
@@ -710,15 +756,15 @@ class RpcUi:
                 self._staged_images.clear()
             self._push_staged_images()
         elif mtype == "interrupt":
-            self._drain_queued_inputs()
-            self.server.send({"type": "queue_cleared"})
             if self.agent is not None:
                 self.agent._goal_abort = True
-            with self._busy_lock:
-                is_busy = self._busy
-            if not is_busy:
-                return
-            self._interrupt_main()
+            # Deliver SIGINT immediately before touching queues or outbound WS sends.
+            self._interrupt_turn()
+            cleared = self._drain_queued_inputs()
+            self.server.send({"type": "queue_cleared"})
+            if cleared:
+                noun = "prompt" if cleared == 1 else "prompts"
+                self.server.send({"type": "toast", "text": f"stopped · cleared {cleared} queued {noun}", "tone": "dim", "ms": 2200})
 
     def set_busy(self, flag: bool):
         with self._busy_lock:
@@ -729,6 +775,8 @@ class RpcUi:
             now_busy = self._busy_depth > 0
             changed = now_busy != self._busy
             self._busy = now_busy
+            if not now_busy:
+                self._interrupt_at = None
         if flag:
             self._net_hint_shown = False
         elif not now_busy:
@@ -754,7 +802,9 @@ class RpcUi:
             return 0.016
         if n < 16000:
             return 0.032
-        return 0.048
+        if n < 40000:
+            return 0.064
+        return 0.096
 
     def _stream_flush_loop(self):
         while True:
@@ -783,26 +833,35 @@ class RpcUi:
     def _emit_stream_chunk(self, chunk: str):
         if not chunk:
             return
-        send_now = ""
         now = time.monotonic()
+        # Coalesced deltas (~90% of calls) take only _stream_cv without blocking on _stream_send_lock / socket I/O.
+        with self._stream_cv:
+            self._stream_chars += len(chunk)
+            interval = self._stream_interval()
+            needs_immediate = not self._stream_started or (not self._stream_pending and now - self._stream_last_sent >= interval)
+            if not needs_immediate:
+                self._stream_pending.append(chunk)
+                if self._stream_deadline == 0.0:
+                    self._stream_deadline = max(now, self._stream_last_sent + interval)
+                    if self._stream_worker is None and not self._stream_closed:
+                        t = threading.Thread(target=self._stream_flush_loop, name="waza-stream-flush", daemon=True)
+                        self._stream_worker = t
+                        t.start()
+                    self._stream_cv.notify()
+                return
+        send_now = ""
         with self._stream_send_lock:
             with self._stream_cv:
-                self._stream_chars += len(chunk)
-                interval = self._stream_interval()
-                if not self._stream_started or (not self._stream_pending and now - self._stream_last_sent >= interval):
-                    self._stream_started = True
-                    self._stream_visible = True
-                    self._stream_last_sent = now
-                    send_now = chunk
-                else:
+                self._stream_started = True
+                self._stream_visible = True
+                self._stream_last_sent = time.monotonic()
+                if self._stream_pending:
                     self._stream_pending.append(chunk)
-                    if self._stream_deadline == 0.0:
-                        self._stream_deadline = max(now, self._stream_last_sent + interval)
-                        if self._stream_worker is None and not self._stream_closed:
-                            t = threading.Thread(target=self._stream_flush_loop, name="waza-stream-flush", daemon=True)
-                            self._stream_worker = t
-                            t.start()
-                        self._stream_cv.notify()
+                    send_now = "".join(self._stream_pending)
+                    self._stream_pending.clear()
+                    self._stream_deadline = 0.0
+                else:
+                    send_now = chunk
             if send_now:
                 self.server.send({"type": "stream", "text": send_now})
 
@@ -826,28 +885,40 @@ class RpcUi:
             if send_clear:
                 self.server.send({"type": "stream_clear"})
 
-    def refresh_files(self):
-        """Asynchronously refresh workspace file list for @file completion (only sends if changed)."""
+    def refresh_files(self, *, force: bool = True):
+        """Asynchronously refresh workspace file list for @file completion (coalesced, only sends if changed).
+
+        Forced by default: callers run after a task, `!cmd` or cd, and the scan cache can't see a file created in an
+        existing subdirectory."""
+        with self._files_lock:
+            self._files_gen += 1
+            gen = self._files_gen
 
         def _send_files():
             try:
-                files = _scan_workspace_files(os.getcwd(), limit=2000, force=True)
-                if files != self._last_files:
+                files = _scan_workspace_files(os.getcwd(), limit=2000, force=force)
+                with self._files_lock:
+                    if gen != self._files_gen or files == self._last_files:
+                        return
                     self._last_files = files
                     self.server.send({"type": "files", "files": files})
             except OSError:
                 pass
 
-        threading.Thread(target=_send_files, daemon=True).start()
+        threading.Thread(target=_send_files, name="waza-files-scan", daemon=True).start()
 
-    def refresh_subs(self):
-        """Push updated dynamic subcommands (providers, models, skills, sessions)."""
-        from . import keys, sessions, skills
+    def _collect_dynamic_subs(self, agent) -> tuple[dict[str, list[list[str]]], list[dict[str, Any]]]:
+        """Collect dynamic slash subcommands (providers, models, skills, sessions, tools, MCP servers, vars, checkpoints)."""
+        from . import keys, mcp_client, sessions, skills
+        from .toolbox import Toolbox
 
         disconnect_subs = [[name, keys.info(name)["label"]] for name in keys.load()]
         model_subs = [[lv, "reasoning effort"] for lv in models.LEVELS]
-        for spec in models.cached_listings():
-            model_subs.append([spec, ""])
+        try:
+            for spec in models.cached_listings():
+                model_subs.append([spec, ""])
+        except Exception:
+            pass
         skill_subs = [["list", "list all discovered skills"], ["off", "deactivate active skills"], ["show", "show active skill body"]]
         try:
             for sk in skills.discover():
@@ -855,25 +926,109 @@ class RpcUi:
         except Exception:
             pass
         resume_subs = [["last", "resume the most recent saved session"]]
+        session_rows: list[dict[str, Any]] = []
         try:
-            if self.agent is not None:
-                for r in sessions.list_sessions(self.agent.session.home, limit=50):
+            if agent is not None:
+                session_rows = sessions.list_sessions(agent.session.home, limit=100)
+                for r in session_rows[:50]:
                     if r.get("id"):
                         resume_subs.append([str(r["id"]), str(r.get("title") or r["id"])[:56]])
         except Exception:
             pass
-        self.server.send(
-            {
-                "type": "dynamic_subs",
-                "dynamicSubs": {
-                    "/disconnect": disconnect_subs,
-                    "/model": model_subs,
-                    "/skills": skill_subs,
-                    "/skill": skill_subs,
-                    "/resume": resume_subs,
-                },
-            }
-        )
+
+        mcp_subs: list[list[str]] = [
+            ["list", "list configured external stdio MCP servers"],
+            ["tools", "inspect tools exposed by configured MCP servers"],
+            ["trust", "approve a project MCP server from .waza/mcp.json"],
+            ["add", "register an external stdio MCP server"],
+            ["rm", "remove an external MCP server"],
+            ["reload", "restart and reload configured MCP servers"],
+        ]
+        try:
+            if agent is not None:
+                configs = mcp_client.load_servers(agent.session.home)
+                for sname in sorted(configs):
+                    c = configs[sname]
+                    if not c.get("trusted", True):
+                        mcp_subs.append([f"trust {sname}", "approve untrusted project MCP server"])
+                    mcp_subs.append([f"tools {sname}", f"inspect tools on {sname}"])
+                    mcp_subs.append([f"rm {sname}", f"remove MCP server {sname}"])
+        except Exception:
+            pass
+
+        tools_subs: list[list[str]] = [
+            ["show", "print a saved tool's source and tests"],
+            ["test", "run fresh-namespace tests for one or all saved tools"],
+            ["approve", "approve a saved tool to run outside the sandbox"],
+            ["rm", "retire a saved tool"],
+            ["export", "export a saved tool to a portable .py file"],
+            ["import", "verify a .py tool in the sandbox and keep it"],
+        ]
+        try:
+            if agent is not None:
+                tb = Toolbox(agent.session.home / "tools")
+                unapproved = set(getattr(getattr(agent.session, "toolbox", None), "unapproved", ()))
+                for tname in tb.names()[:40]:
+                    if tname in unapproved:
+                        tools_subs.append([f"approve {tname}", "approve tool to run outside sandbox"])
+                    tools_subs.append([f"show {tname}", f"inspect {tname}"])
+                    tools_subs.append([f"test {tname}", f"run tests for {tname}"])
+                    tools_subs.append([f"rm {tname}", f"retire {tname}"])
+                    tools_subs.append([f"export {tname}", f"export {tname}.py"])
+        except Exception:
+            pass
+
+        vars_subs: list[list[str]] = []
+        try:
+            if agent is not None and not self._busy:
+                from .cli import _parse_inventory_vars
+
+                sess = agent.session
+                # Only peek inventory when local/in-process or already booted (avoid spawning a worker on init).
+                can_peek = getattr(sess, "proc", None) is not None or bool(getattr(sess, "_booted", False)) or hasattr(sess, "repl")
+                if can_peek:
+                    for vname, vdesc in _parse_inventory_vars(sess.inventory())[:60]:
+                        vars_subs.append([vname, vdesc[:52]])
+        except Exception:
+            pass
+
+        rewind_subs: list[list[str]] = [["--files", "also restore tracked git files from checkpoint"]]
+        try:
+            if agent is not None:
+                for i, cp in enumerate(getattr(agent, "checkpoints", ()) or (), 1):
+                    label = str(cp.get("name") or f"#{i}")
+                    rewind_subs.append([label, f"checkpoint #{i}"])
+        except Exception:
+            pass
+
+        subs: dict[str, list[list[str]]] = {
+            "/disconnect": disconnect_subs,
+            "/model": model_subs,
+            "/skills": skill_subs,
+            "/skill": skill_subs,
+            "/resume": resume_subs,
+            "/mcp": mcp_subs,
+            "/tools": tools_subs,
+            "/vars": vars_subs,
+            "/var": vars_subs,
+            "/rewind": rewind_subs,
+        }
+        return subs, session_rows
+
+    def refresh_subs(self):
+        """Push updated dynamic subcommands (providers, models, skills, sessions, tools, MCP, vars) off the main thread."""
+        with self._subs_lock:
+            self._subs_gen += 1
+            gen = self._subs_gen
+
+        def _send_subs():
+            subs, _ = self._collect_dynamic_subs(self.agent)
+            with self._subs_lock:
+                if gen != self._subs_gen:
+                    return
+                self.server.send({"type": "dynamic_subs", "dynamicSubs": subs})
+
+        threading.Thread(target=_send_subs, name="waza-subs-refresh", daemon=True).start()
 
     def _roundtrip(self, payload, close_type: str | None = None, *, is_confirm: bool = False):
         with self._pending_lock:
@@ -907,7 +1062,7 @@ class RpcUi:
     # --- Ui interface ---
 
     def banner(self, agent):
-        from . import keys, skills, updater
+        from . import keys, updater
 
         self.agent = agent
         upd = updater.cached_update()
@@ -933,39 +1088,26 @@ class RpcUi:
             }
         )
 
-        def _send_async_init():
-            from . import sessions
+        with self._files_lock:
+            init_files_gen = self._files_gen
+        with self._subs_lock:
+            init_subs_gen = self._subs_gen
 
+        def _send_async_init():
             try:
                 history = _load_history(self._history_path)
             except Exception:
                 history = []
-            skill_subs = [["list", "list all discovered skills"], ["off", "deactivate active skills"], ["show", "show active skill body"]]
-            try:
-                for sk in skills.discover():
-                    skill_subs.append([sk.name, sk.description[:52]])
-            except Exception:
-                pass
-            model_subs = [[lv, "reasoning effort"] for lv in models.LEVELS]
-            try:
-                for spec in models.cached_listings():
-                    model_subs.append([spec, ""])
-            except Exception:
-                pass
             try:
                 files = _scan_workspace_files(os.getcwd(), limit=2000)
             except OSError:
                 files = []
+            subs, rows = self._collect_dynamic_subs(agent)
             recent_session = None
-            resume_subs = [["last", "resume the most recent saved session"]]
             try:
-                if agent is not None:
+                if agent is not None and rows:
                     cur_id = getattr(agent, "session_id", None)
                     cur_cwd = os.getcwd()
-                    rows = sessions.list_sessions(agent.session.home, limit=100)
-                    for r in rows:
-                        if r.get("id"):
-                            resume_subs.append([str(r["id"]), str(r.get("title") or r["id"])[:56]])
                     cands = [r for r in rows if r.get("id") != cur_id and int(r.get("tasks_count") or 0) > 0]
                     chosen = next((r for r in cands if r.get("cwd") == cur_cwd), cands[0] if cands else None)
                     if chosen is not None:
@@ -985,21 +1127,19 @@ class RpcUi:
                         }
             except Exception:
                 recent_session = None
-            self._last_files = files
-            self.server.send(
-                {
-                    "type": "init_extra",
-                    "history": history,
-                    "dynamicSubs": {
-                        "/skills": skill_subs,
-                        "/skill": skill_subs,
-                        "/model": model_subs,
-                        "/resume": resume_subs,
-                    },
-                    "files": files,
-                    "recentSession": recent_session,
-                }
-            )
+            extra_msg: dict[str, Any] = {
+                "type": "init_extra",
+                "history": history,
+                "recentSession": recent_session,
+            }
+            with self._files_lock:
+                if self._files_gen == init_files_gen:
+                    self._last_files = files
+                    extra_msg["files"] = files
+            with self._subs_lock:
+                if self._subs_gen == init_subs_gen:
+                    extra_msg["dynamicSubs"] = subs
+            self.server.send(extra_msg)
             # Warm lazy SDK imports (anthropic/openai) only AFTER init_extra lands so startup paints with zero GIL stall.
             warm = getattr(getattr(agent, "model", None), "warm", None)
             if callable(warm):
@@ -1015,6 +1155,9 @@ class RpcUi:
         item = self._inputs.get()
         if item is None:
             raise EOFError
+        if isinstance(item, _QueuedInput):
+            self.server.send({"type": "queue_pop"})
+            item = str(item)
         stripped = item.strip()
         if stripped and stripped.lower() not in ("/exit", "/quit"):
             _append_history(self._history_path, item)
@@ -1058,8 +1201,12 @@ class RpcUi:
             self._last_code = ""
         with self._images_lock:
             self._staged_images.clear()
+        self._drain_queued_inputs()
         self.clear_prediction()
-        self.server.send({"type": "clear", "status": self._status_payload()})
+        with self._status_lock:
+            payload = self._status_payload()
+            self._last_status = payload
+            self.server.send({"type": "clear", "status": payload})
 
     def help(self):
         # Emit compact 10-command chunks so 80-col layouts stay readable and PageUp/PageDown reaches every command.
@@ -1124,11 +1271,18 @@ class RpcUi:
         with self._blocks_lock:
             self.code_blocks = blocks
             self._last_code = blocks[-1] if blocks else ""
+        with self._images_lock:
+            self._staged_images.clear()
+        self._drain_queued_inputs()
         if header:
             entries.append({"kind": "dim", "text": header})
         if warn:
             entries.append({"kind": "warn", "text": warn})
-        self.server.send({"type": "hydrate", "items": entries, "status": self._status_payload()})
+        omitted = max(0, len(entries) - _HYDRATE_MAX_ITEMS)
+        with self._status_lock:
+            payload = self._status_payload()
+            self._last_status = payload
+            self.server.send({"type": "hydrate", "items": entries[omitted:], "omitted": omitted, "status": payload})
 
     def clear_prediction(self):
         with self._predict_lock:
@@ -1290,6 +1444,8 @@ class RpcUi:
             if dec == "cancel":
                 if self.agent is not None:
                     self.agent._goal_abort = True
+                self._drain_queued_inputs()
+                self.server.send({"type": "queue_cleared"})
                 raise KeyboardInterrupt
             if dec == "a":
                 self.always = True

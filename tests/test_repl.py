@@ -1,5 +1,7 @@
 import unittest
 
+import test_review_isolation  # noqa: F401 - private HOME for the test run
+
 from waza.repl import Repl, Submit, Text
 
 

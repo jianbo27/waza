@@ -1,12 +1,15 @@
 """Cross-session persistent memory for waza (project and global scopes).
 
 Project memories live in `<home>/memory.json` (kept out of git by `.waza/.gitignore` and write-protected
-inside the OS sandbox). Global memories live in `~/.config/waza/memory.json` (0600, blocked inside sandbox).
+inside the OS sandbox). A project without its own `.waza/` shares the home `~/.waza` with every other such project,
+so its memories live in `~/.waza/projects/<hash of the project root>/memory.json` instead: one project's notes never
+reach another's prompt. Global memories live in `~/.config/waza/memory.json` (0600, blocked inside sandbox).
 """
 
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 import tempfile
@@ -42,7 +45,23 @@ def _locked(path: Path):
             os.close(fd)
 
 
+def project_root(start: str | Path | None = None) -> Path:
+    """The git root above start (the working directory by default), else start itself."""
+    here = Path(start or Path.cwd()).resolve()
+    return next((d for d in (here, *here.parents) if (d / ".git").exists()), here)
+
+
+def _shared_home(home: str | Path) -> bool:
+    try:
+        return Path(home).expanduser().resolve() == (Path.home() / ".waza").resolve()
+    except OSError:
+        return False
+
+
 def project_path(home: str | Path) -> Path:
+    if _shared_home(home):
+        key = hashlib.sha256(str(project_root()).encode()).hexdigest()[:16]
+        return Path(home) / "projects" / key / "memory.json"
     return Path(home) / "memory.json"
 
 

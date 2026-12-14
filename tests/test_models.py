@@ -151,7 +151,8 @@ class OpenAIAdapterTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"WAZA_EFFORT": "max", "WAZA_MAX_TOKENS": "131072"}):
             reply = resolve("openai/some-model")("system text", [{"role": "user", "content": "hi"}])
         with mock.patch.dict(os.environ, {"WAZA_EFFORT": "", "WAZA_MAX_TOKENS": ""}):
-            resolve("openai/some-model")("system text", [{"role": "user", "content": "hi"}])
+            with mock.patch("waza.config.get", return_value=None):
+                resolve("openai/some-model")("system text", [{"role": "user", "content": "hi"}])
         self.assertEqual((reply.text, reply.usage), ("done", {"in": 50, "cached": 40, "out": 5}))
         first, second = FakeChatApi.requests
         self.assertEqual((first["reasoning_effort"], first["max_tokens"]), ("max", 131072))

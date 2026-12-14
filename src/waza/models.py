@@ -13,11 +13,13 @@ With no model named, WAZA_MODEL or the model in ~/.config/waza/config.json is us
 """
 
 import importlib.util
+import io
 import json
 import os
 import re
 import threading
 import time
+import tokenize
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
@@ -82,11 +84,14 @@ def max_tokens(default=None):
         return default
 
 
-def new_session(headers):
+def new_session(headers, session_id=None):
     if "X-Magpie-Session" in headers:
-        from .magpie import new_session as session_id
+        if session_id:
+            headers["X-Magpie-Session"] = str(session_id)
+        else:
+            from .magpie import new_session as _new_id
 
-        headers["X-Magpie-Session"] = session_id()
+            headers["X-Magpie-Session"] = _new_id()
 
 
 @dataclass
@@ -98,25 +103,59 @@ class Reply:
     ttft: float | None = None  # seconds from request send to first streamed delta
     gen_s: float | None = None  # seconds from first delta to stream end
     early_cut: bool = False  # True when post-fence trailing generation was cut short on stream
+    stop_reason: str | None = None  # provider finish_reason / stop_reason (e.g. "max_tokens", "length", "refusal")
+
+
+def _fence_prefix_len(stripped: str) -> int:
+    n = 0
+    while n < len(stripped) and stripped[n] == "`":
+        n += 1
+    return n if n >= 3 else 0
+
+
+def _code_is_unterminated(src: str) -> bool:
+    """Return True when a candidate python block ends inside an unclosed triple-quoted string.
+
+    Only a triple-quoted string can legally contain a bare ``` line. A one-line string ends at its newline and an
+    unclosed bracket holds no ``` line either, so neither may swallow the real closing fence. Python 3.10-3.11 report
+    "EOF in multi-line string"; 3.12+ report that or "unterminated triple-quoted ... literal". Uses tokenize rather than
+    compile() so SyntaxWarnings never leak to stderr and deeply nested expressions never hit RecursionError."""
+    if not src.strip():
+        return False
+    try:
+        for _ in tokenize.generate_tokens(io.StringIO(src).readline):
+            pass
+    except tokenize.TokenError as exc:
+        msg = str(exc.args[0] if exc.args else exc).lower()
+        return "multi-line string" in msg or "triple-quoted" in msg
+    except Exception:
+        return False
+    return False
 
 
 class _PythonFenceWatcher:
     """Streaming detector for the first ```python / ```py block.
 
     - Fires `"closed"` the exact instant the closing fence line completes (enabling speculative execution).
-    - Fires `"abort"` once >24 non-whitespace chars follow a closed python block (cutting wasted trailing tokens).
+    - Fires `"abort"` once >abort_after non-whitespace chars follow a closed python block (cutting wasted trailing tokens).
+    - Respects opening fence length (3 vs 4+ backticks) and syntax-checks closing ``` lines so triple-backticks inside
+      Python string literals never falsely abort a stream or trigger truncated speculative execution.
     - Ignores non-Python fences (```json, ```bash, ```text, etc.) so final answers are never cut prematurely.
     """
 
     def __init__(self, abort_after: int = 24):
         self._state = "prose"  # prose | py_code | other_code | closed_py
+        self._fence_len = 3
         self._line = ""
         self._code_parts: list[str] = []
         self._total = 0
         self._after_chars = 0
         self._abort_after = abort_after
         self.code: str | None = None
+        self.raw = ""  # the block's code as written, before strip()
         self.fence_end_offset = 0
+        self.saw_py_open = False
+        self.py_open_offset = -1
 
     def feed(self, delta: str) -> str | None:
         if not delta:
@@ -143,20 +182,30 @@ class _PythonFenceWatcher:
             line = self._line
             self._line = ""
             stripped = line.lstrip(" \t")
+            flen = _fence_prefix_len(stripped)
             if self._state == "prose":
-                if stripped.startswith("```"):
-                    tag = stripped[3:].strip()
+                if flen:
+                    tag = stripped[flen:].strip().lower()
+                    self._fence_len = flen
                     if tag in ("python", "py"):
                         self._state = "py_code"
                         self._code_parts.clear()
+                        self.saw_py_open = True
+                        self.py_open_offset = self._total - len(line)
                     else:
                         self._state = "other_code"
             elif self._state == "other_code":
-                if stripped.startswith("```") and not stripped[3:].strip():
+                if flen >= self._fence_len and not stripped[flen:].strip():
                     self._state = "prose"
             elif self._state == "py_code":
-                if stripped.startswith("```") and not stripped[3:].strip():
-                    self.code = "".join(self._code_parts).strip()
+                if flen >= self._fence_len and not stripped[flen:].strip():
+                    candidate = "".join(self._code_parts)
+                    if flen == self._fence_len and _code_is_unterminated(candidate):
+                        # Closing backticks are inside a Python string literal; stay in py_code.
+                        self._code_parts.append(line)
+                        continue
+                    self.raw = candidate
+                    self.code = candidate.strip()
                     tail_trim = len(line) - len(line.rstrip(" \t\r\n"))
                     self.fence_end_offset = self._total - tail_trim
                     self._state = "closed_py"
@@ -171,6 +220,54 @@ class _PythonFenceWatcher:
                 else:
                     self._code_parts.append(line)
         return event
+
+
+# A ```python block read loosely: it ends at the next ``` anywhere. Only a fallback for python_block().
+BLOCK = re.compile(r"```[ \t]*(?:python|py)[ \t]*\r?\n(.*?)```", re.S | re.I)
+OPEN = re.compile(r"```[ \t]*(?:python|py)[ \t]*\r?\n", re.I)
+
+
+@dataclass(frozen=True)
+class PythonBlock:
+    """A ```python block of a reply: its code as written and the offset just past its closing fence."""
+
+    raw: str
+    end: int
+
+    @property
+    def code(self) -> str:
+        return self.raw.strip()
+
+
+def python_block(text: str, pos: int = 0) -> PythonBlock | None:
+    """The first ```python block in text[pos:], read exactly as _PythonFenceWatcher reads a stream, so the code a
+    speculative run started is the code the agent runs. When a real top-level ```python block opened but never closed
+    cleanly (e.g. an unclosed string or inline closing ```), falls back to BLOCK starting at that opening fence so
+    example ```python snippets inside non-Python fences (````markdown, ```text) are never executed."""
+    watcher = _PythonFenceWatcher(abort_after=1 << 62)
+    watcher.feed(text[pos:] + "\n")  # the newline completes a closing fence on the last line
+    if watcher.code is not None:
+        return PythonBlock(watcher.raw, pos + watcher.fence_end_offset)
+    if watcher.saw_py_open and watcher.py_open_offset >= 0:
+        m = BLOCK.search(text, pos + watcher.py_open_offset)
+        return PythonBlock(m.group(1), m.end()) if m else None
+    return None
+
+
+def has_unclosed_python_block(text: str, pos: int = 0) -> bool:
+    """Whether text[pos:] opened a top-level ```python block that was never closed (ignoring non-Python fences)."""
+    watcher = _PythonFenceWatcher(abort_after=1 << 62)
+    watcher.feed(text[pos:] + "\n")
+    return watcher.saw_py_open and watcher.code is None
+
+
+def python_blocks(text: str) -> list[PythonBlock]:
+    """Every ```python block in text, in order, each read as python_block() reads the first."""
+    found, pos = [], 0
+    while (block := python_block(text, pos)) is not None:
+        found.append(block)
+        pos = block.end
+    return found
 
 
 def _preconnect_client(client):
@@ -260,6 +357,14 @@ def nearest(wanted, levels):
     return max(below, key=_LEVEL_INDEX.__getitem__) if below else min(levels, key=_LEVEL_INDEX.__getitem__)
 
 
+def _supported_levels(error_text):
+    """The effort levels an error message lists as supported ("Supported values are: 'low', 'medium'..."), if any."""
+    m = re.search(r"(?:supported values are|one of)\b(.*)", error_text, re.I | re.S)
+    if not m:
+        return []
+    return [v for v in dict.fromkeys(re.findall(r"['\"`]([a-z]+)['\"`]", m.group(1).lower())) if v in LEVELS]
+
+
 def set_effort(model, level):
     """Use this reasoning effort from the next request on; returns the level the model will be sent."""
     if level not in LEVELS:
@@ -275,6 +380,7 @@ def set_effort(model, level):
     model.effort = nearest(level, known) if known else level
     if isinstance(model, Anthropic):
         model.thinking = True
+        model._effort_ok = model._fallbacks_ok = True  # asked again: try sending it again
     return model.effort
 
 
@@ -302,12 +408,16 @@ def _model_cache_path():
 
 
 def _model_cache_key(provider: str) -> str:
+    import hashlib
+
     try:
         kw, _ = keys.credentials(provider)
         base = str(kw.get("base_url") or "")
     except Exception:
         base = ""
-    return f"{provider}|{base}"
+    # Hash base_url so embedded user:pass or query tokens never leak into sandbox-readable ~/.cache/waza/models_cache.json.
+    base_tag = hashlib.sha256(base.encode("utf-8")).hexdigest()[:16] if base else ""
+    return f"{provider}|{base_tag}"
 
 
 def _read_disk_listing(provider: str) -> list[str] | None:
@@ -328,26 +438,41 @@ def _read_disk_listing(provider: str) -> list[str] | None:
     return None
 
 
+_DISK_CACHE_LOCK = threading.Lock()
+
+
 def _write_disk_listing(provider: str, specs: list[str]) -> None:
     if provider == "magpie" or not specs or os.environ.get("WAZA_NO_MODEL_CACHE") == "1":
         return
     p = _model_cache_path()
     if p.is_symlink():
         return
-    try:
-        p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with _DISK_CACHE_LOCK:
+        tmp_path: str | None = None
         try:
-            data = json.loads(p.read_text(encoding="utf-8", errors="replace")) if p.is_file() else {}
-            if not isinstance(data, dict):
+            p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                data = json.loads(p.read_text(encoding="utf-8", errors="replace")) if p.is_file() else {}
+                if not isinstance(data, dict):
+                    data = {}
+            except (OSError, ValueError):
                 data = {}
-        except (OSError, ValueError):
-            data = {}
-        data[_model_cache_key(provider)] = {"ts": time.time(), "specs": specs}
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
-        os.replace(tmp, p)
-    except OSError:
-        pass
+            data[_model_cache_key(provider)] = {"ts": time.time(), "specs": specs}
+            import tempfile
+
+            fd, tmp_path = tempfile.mkstemp(dir=p.parent, prefix=".models_cache.", suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps(data, separators=(",", ":")))
+            os.replace(tmp_path, p)
+            tmp_path = None
+        except OSError:
+            pass
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
 
 def listing(provider, refresh=False):
@@ -404,7 +529,7 @@ def magpie_model(model_id):
     base, key, saved = magpie.gateway()
     if magpie.hello(base) is None:
         where = "the saved gateway" if saved else "this computer"
-        raise ConnectionError(f"no magpie gateway at {base} ({where}); start magpie (the app or `magpie serve`)")
+        raise ConnectionError(f"no magpie gateway at {keys._safe_url_display(base)} ({where}); start magpie (the app or `magpie serve`)")
     entry = magpie.find(model_id)
     if entry is None and magpie.catalog():
         raise ValueError(f"magpie has no model {model_id!r}; `waza models` lists the ones it offers")
@@ -450,8 +575,9 @@ def _anthropic_cache_control(allow_ttl=True):
     return cc
 
 
-def _normalize_anthropic_messages(messages):
-    """Strip internal metadata keys (e.g. _label/_bytes) from image blocks before calling Anthropic."""
+def _normalize_anthropic_messages(messages, drop_thinking=False):
+    """Strip internal metadata keys (e.g. _label/_bytes) from image blocks before calling Anthropic, and drop thinking
+    blocks it would reject: unsigned ones always, every one when drop_thinking (history it refused to verify)."""
     out = []
     for m in messages:
         content = m.get("content")
@@ -459,11 +585,21 @@ def _normalize_anthropic_messages(messages):
             clean = []
             changed = False
             for b in content:
-                if isinstance(b, dict) and b.get("type") == "image":
+                btype = b.get("type") if isinstance(b, dict) else getattr(b, "type", None)
+                if btype in ("thinking", "redacted_thinking"):
+                    signed = btype == "redacted_thinking" or (
+                        b.get("signature") if isinstance(b, dict) else getattr(b, "signature", None)
+                    )
+                    if drop_thinking or not signed:
+                        changed = True
+                        continue
+                if isinstance(b, dict) and btype == "image":
                     clean.append({"type": "image", "source": b.get("source")})
                     changed = True
                 else:
                     clean.append(b)
+            if changed and not clean:
+                clean = [{"type": "text", "text": "(empty)"}]
             out.append({**m, "content": clean} if changed else m)
         else:
             out.append(m)
@@ -471,8 +607,11 @@ def _normalize_anthropic_messages(messages):
 
 
 def _normalize_openai_messages(messages):
-    """Translate canonical image blocks into OpenAI image_url blocks and drop Anthropic thinking blocks."""
+    """Translate canonical image blocks into OpenAI image_url blocks and drop Anthropic thinking/SDK blocks."""
     from .compact import text_of
+
+    def _btype(b):
+        return b.get("type") if isinstance(b, dict) else getattr(b, "type", None)
 
     out = []
     for m in messages:
@@ -480,17 +619,15 @@ def _normalize_openai_messages(messages):
         if not isinstance(content, list):
             out.append(m)
             continue
-        if any(isinstance(b, dict) and b.get("type") in ("thinking", "redacted_thinking") for b in content):
+        if any(_btype(b) in ("thinking", "redacted_thinking") or not isinstance(b, dict) for b in content):
             out.append({**m, "content": text_of(content)})
             continue
-        has_img = any(isinstance(b, dict) and b.get("type") == "image" for b in content)
+        has_img = any(b.get("type") == "image" for b in content)
         if not has_img:
             out.append(m)
             continue
         parts = []
         for b in content:
-            if not isinstance(b, dict):
-                continue
             btype = b.get("type")
             if btype == "text":
                 parts.append({"type": "text", "text": b.get("text") or ""})
@@ -503,23 +640,49 @@ def _normalize_openai_messages(messages):
     return out
 
 
-def _with_anthropic_breakpoints(messages, cc):
-    """Non-destructively attach an extra cache breakpoint on the penultimate turn boundary so retries and
-    re-prompts still hit cache on the full stable prefix (up to 3 breakpoints total: system + penultimate + top-level)."""
-    if len(messages) < 4:
-        return messages
-    idx = len(messages) - 3
-    target = messages[idx]
+def _mark_anthropic_msg(target, cc):
     content = target.get("content")
-    out = list(messages)
     if isinstance(content, str):
-        out[idx] = {**target, "content": [{"type": "text", "text": content, "cache_control": cc}]}
-    elif isinstance(content, list) and content:
+        if not content.strip():
+            return target
+        return {**target, "content": [{"type": "text", "text": content, "cache_control": cc}]}
+    if isinstance(content, list) and content:
         blocks = list(content)
-        last = blocks[-1]
-        if isinstance(last, dict) and last.get("type") in ("text", "tool_result"):
-            blocks[-1] = {**last, "cache_control": cc}
-            out[idx] = {**target, "content": blocks}
+        for idx in range(len(blocks) - 1, -1, -1):
+            blk = blocks[idx]
+            if not isinstance(blk, dict) and hasattr(blk, "model_dump"):
+                try:
+                    blk = blk.model_dump(exclude_none=True)
+                except Exception:
+                    continue
+            if not isinstance(blk, dict):
+                continue
+            btype = blk.get("type")
+            if btype == "text" and not str(blk.get("text") or "").strip():
+                continue  # Anthropic rejects cache_control on empty text blocks
+            if btype in ("text", "tool_result", "image"):
+                blocks[idx] = {**blk, "cache_control": cc}
+                return {**target, "content": blocks}
+    return target
+
+
+def _with_anthropic_breakpoints(messages, cc, include_last: bool = False):
+    """Non-destructively attach cache breakpoints on stable turn boundaries so retries and re-prompts hit cache
+    (system + penultimate turn, plus latest turn when top-level cache_control is disabled)."""
+    if not messages:
+        return messages
+    indices: list[int] = []
+    if len(messages) >= 4:
+        indices.append(len(messages) - 3)
+    if include_last:
+        last_idx = len(messages) - 1
+        if last_idx not in indices:
+            indices.append(last_idx)
+    if not indices:
+        return messages
+    out = list(messages)
+    for idx in indices:
+        out[idx] = _mark_anthropic_msg(messages[idx], cc)
     return out
 
 
@@ -562,6 +725,9 @@ class Anthropic:
         self._cache_ttl_ok = True
         self._block_cache_ok = True
         self._top_cache_ok = True
+        self._fallbacks_ok = True
+        self._effort_ok = True
+        self._history_thinking_ok = True  # False once the API refused this conversation's earlier thinking blocks
 
     def _ensure_client(self):
         if self._client is not None and self._anthropic is not None:
@@ -612,19 +778,11 @@ class Anthropic:
         return keys.child_env("anthropic", self.auth) if self.inherit else {}
 
     def new_session(self, session_id=None):
-        """A new conversation: a gateway that groups requests by session sees a new one."""
-        new_session(self.headers)
+        """A new conversation: a gateway that groups requests by session sees a new one (or sticks to resumed id)."""
+        new_session(self.headers, session_id=session_id)
+        self._history_thinking_ok = True
 
     def __call__(self, system, messages, on_delta=None, on_thinking=None, on_code_ready=None):
-        extra: dict[str, Any] = {}
-        if self.model in self.FALLBACKS:  # a declined request is retried on a fallback model in the same call
-            extra = {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
-        if self.thinking:
-            extra["thinking"] = {"type": "adaptive"}
-        if self.thinking and self.effort:
-            extra["output_config"] = {"effort": self.effort}
-        if self.headers:
-            extra["extra_headers"] = dict(self.headers)
         allow_early_cut = os.environ.get("WAZA_EARLY_CUT", "1").strip().lower() not in ("0", "false", "no", "off")
         t_req = time.monotonic()
         t_first: float | None = None
@@ -633,12 +791,22 @@ class Anthropic:
         cut_content: list[dict[str, Any]] = []
         cut_usage: dict[str, int] = {}
         msg = None
-        clean_msgs = _normalize_anthropic_messages(messages)
+        clean_msgs = _normalize_anthropic_messages(messages, drop_thinking=not getattr(self, "_history_thinking_ok", True))
+        stream_retries = 0
         while True:
+            extra: dict[str, Any] = {}
+            if self.model in self.FALLBACKS and getattr(self, "_fallbacks_ok", True):
+                extra = {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
+            if self.thinking:
+                extra["thinking"] = {"type": "adaptive"}
+            if self.thinking and self.effort and getattr(self, "_effort_ok", True):
+                extra["output_config"] = {"effort": self.effort}
+            if self.headers:
+                extra["extra_headers"] = dict(self.headers)
             cc = _anthropic_cache_control(self._cache_ttl_ok)
             if self._block_cache_ok and isinstance(system, str) and system:
                 sys_arg: Any = [{"type": "text", "text": system, "cache_control": cc}]
-                msg_arg = _with_anthropic_breakpoints(clean_msgs, cc)
+                msg_arg = _with_anthropic_breakpoints(clean_msgs, cc, include_last=not self._top_cache_ok)
             else:
                 sys_arg = system
                 msg_arg = clean_msgs
@@ -699,13 +867,15 @@ class Anthropic:
                             elif etype == "content_block_stop":
                                 if active_block is not None:
                                     if active_block.get("type") == "thinking":
-                                        completed_blocks.append(
-                                            {
-                                                "type": "thinking",
-                                                "thinking": "".join(active_block["_thinking"]),
-                                                "signature": "".join(active_block["_signature"]),
-                                            }
-                                        )
+                                        sig_str = "".join(active_block["_signature"])
+                                        if sig_str:  # Anthropic rejects unsigned thinking blocks on subsequent turns
+                                            completed_blocks.append(
+                                                {
+                                                    "type": "thinking",
+                                                    "thinking": "".join(active_block["_thinking"]),
+                                                    "signature": sig_str,
+                                                }
+                                            )
                                     else:
                                         completed_blocks.append(active_block)
                                     active_block = None
@@ -767,21 +937,66 @@ class Anthropic:
                 break
             except self.anthropic.BadRequestError as e:
                 said = str(e).lower()
-                if self._cache_ttl_ok and "ttl" in said:
+                # An error about the history (messages.N... or invalid thinking signature) is not about what the model supports.
+                in_history = re.search(r"\bmessages\.\d+", said) is not None
+                has_hist_thinking = any(
+                    isinstance(m.get("content"), list)
+                    and any(
+                        (b.get("type") if isinstance(b, dict) else getattr(b, "type", None)) in ("thinking", "redacted_thinking")
+                        for b in m["content"]
+                    )
+                    for m in clean_msgs
+                )
+                if (
+                    getattr(self, "_history_thinking_ok", True)
+                    and "thinking" in said
+                    and (in_history or ("signature" in said and has_hist_thinking))
+                ):
+                    self._history_thinking_ok = False  # e.g. signatures from another key, or stripped by a gateway
+                    clean_msgs = _normalize_anthropic_messages(messages, drop_thinking=True)
+                    continue
+                if self._cache_ttl_ok and "ttl" in cc and "ttl" in said:
                     self._cache_ttl_ok = False
+                    continue
+                if self._top_cache_ok and "cache_control" in said:
+                    self._top_cache_ok = False
                     continue
                 if self._block_cache_ok and "cache_control" in said:
                     self._block_cache_ok = False
                     continue
-                if self._top_cache_ok and "cache_control" in said:
-                    self._top_cache_ok = False
+                if getattr(self, "_fallbacks_ok", True) and "fallbacks" in extra and ("fallback" in said or "beta" in said):
+                    self._fallbacks_ok = False
+                    continue
+                if getattr(self, "_effort_ok", True) and "output_config" in extra and ("output_config" in said or "effort" in said):
+                    self._effort_ok = False
+                    continue
+                if self.thinking and not in_history and ("thinking" in said or "adaptive" in said):
+                    self.thinking = False
+                    continue
+                raise
+            except Exception as e:
+                transient = (
+                    getattr(self.anthropic, "APIConnectionError", ()),
+                    getattr(self.anthropic, "InternalServerError", ()),
+                    getattr(self.anthropic, "APITimeoutError", ()),
+                )
+                transient_types = tuple(t for t in transient if isinstance(t, type))
+                cls_name = type(e).__name__.lower()
+                is_transient = (bool(transient_types) and isinstance(e, transient_types)) or any(
+                    k in cls_name for k in ("remoteprotocolerror", "readerror", "connecterror")
+                )
+                if not code_notified and stream_retries < 1 and is_transient:
+                    stream_retries += 1
+                    if on_delta is not None:
+                        on_delta(None)
+                    time.sleep(0.6)
                     continue
                 raise
         t_end = time.monotonic()
         ttft = (t_first - t_req) if t_first is not None else None
         gen_s = (t_end - t_first) if t_first is not None else (t_end - t_req)
         if early_cut:
-            return Reply(cut_text, cut_content, cut_usage, ttft=ttft, gen_s=gen_s, early_cut=True)
+            return Reply(cut_text, cut_content, cut_usage, ttft=ttft, gen_s=gen_s, early_cut=True, stop_reason="end_turn")
         assert msg is not None
         text = "".join((b.text or "") for b in msg.content if getattr(b, "type", None) == "text")
         tool_uses = [b for b in msg.content if getattr(b, "type", None) == "tool_use"]
@@ -790,7 +1005,8 @@ class Anthropic:
             calls = _tool_calls_markup(tool_uses)
             text = f"{text}\n{calls}" if text else calls
             content = text  # don't echo raw tool_use blocks back without matching tool_result blocks
-        if msg.stop_reason == "refusal":
+        stop_reason = getattr(msg, "stop_reason", None)
+        if stop_reason == "refusal":
             text = text or "(the model declined this request)"
         u = msg.usage
         cached = (getattr(u, "cache_read_input_tokens", None) or 0) if u is not None else 0
@@ -798,7 +1014,7 @@ class Anthropic:
         create_tok = (getattr(u, "cache_creation_input_tokens", None) or 0) if u is not None else 0
         out_tok = (getattr(u, "output_tokens", None) or 0) if u is not None else 0
         usage = {"in": in_tok + cached + create_tok, "cached": cached, "out": out_tok}
-        return Reply(text, content, usage, ttft=ttft, gen_s=gen_s)
+        return Reply(text, content, usage, ttft=ttft, gen_s=gen_s, stop_reason=stop_reason)
 
 
 class OpenAI:
@@ -885,7 +1101,7 @@ class OpenAI:
 
     def new_session(self, session_id=None):
         """A new conversation: a gateway that groups requests by session sees a new one (or sticks to resumed id)."""
-        new_session(self.headers)
+        new_session(self.headers, session_id=session_id)
         if self.cache_key is not None:
             self.cache_key = f"waza-{session_id}" if session_id else f"waza-{uuid.uuid4().hex[:16]}"
 
@@ -955,7 +1171,8 @@ class OpenAI:
                     if timing is not None and timing.get("first") is None:
                         timing["first"] = time.monotonic()
                     parts.append(piece)
-                    on_delta(piece)
+                    if on_delta is not None:
+                        on_delta(piece)
                     if watcher is not None:
                         wev = watcher.feed(piece)
                         if wev in ("closed", "abort") and not code_notified and watcher.code:
@@ -996,10 +1213,16 @@ class OpenAI:
         messages = [{"role": "system", "content": system}, *norm_messages]
         allow_early_cut = os.environ.get("WAZA_EARLY_CUT", "1").strip().lower() not in ("0", "false", "no", "off")
         usage, stop = {}, self.stop
+        stream_ok = True
+        stream_retries = 0
         while True:
             t_req = time.monotonic()
             timing: dict[str, float | None] = {"first": None}
-            can_stream = on_delta is not None and hasattr(self.client.chat.completions, "with_streaming_response")
+            can_stream = (
+                stream_ok
+                and (on_delta is not None or on_code_ready is not None)
+                and hasattr(self.client.chat.completions, "with_streaming_response")
+            )
             # When streaming, use _PythonFenceWatcher instead of stop=[FENCE_END] so non-Python code blocks
             # in answers never get cut off mid-stream (which used to blank the screen and retry from scratch).
             req_stop = False if can_stream else stop
@@ -1019,6 +1242,13 @@ class OpenAI:
                 )
             except self.openai.BadRequestError as e:
                 said = str(e).lower()
+                if self.effort and "reasoning_effort" in said:
+                    supported = _supported_levels(said)
+                    if supported and self.effort in LEVELS and self.effort not in supported:
+                        self.effort = nearest(self.effort, supported)  # only the value was refused
+                    else:
+                        self.effort = None
+                    continue
                 if self.cache_key and "prompt_cache_key" in said:
                     self.cache_key = None
                     continue
@@ -1031,7 +1261,8 @@ class OpenAI:
                 if self._stream_options_ok and "stream_options" in said:
                     self._stream_options_ok = False
                     continue
-                if on_delta is not None and re.search(r"\bstream\b", said):
+                if can_stream and re.search(r"\bstream\b", said):
+                    stream_ok = False
                     on_delta = None
                     continue
                 refused = re.search(r"\bstop\b", said) and re.search(
@@ -1041,6 +1272,24 @@ class OpenAI:
                     raise
                 self.stop = stop = False  # e.g. reasoning models that take no stop sequences
                 continue
+            except Exception as e:
+                transient = (
+                    getattr(self.openai, "APIConnectionError", ()),
+                    getattr(self.openai, "InternalServerError", ()),
+                    getattr(self.openai, "APITimeoutError", ()),
+                )
+                transient_types = tuple(t for t in transient if isinstance(t, type))
+                cls_name = type(e).__name__.lower()
+                is_transient = (bool(transient_types) and isinstance(e, transient_types)) or any(
+                    k in cls_name for k in ("remoteprotocolerror", "readerror", "connecterror")
+                )
+                if can_stream and timing.get("first") is None and stream_retries < 1 and is_transient:
+                    stream_retries += 1
+                    if on_delta is not None:
+                        on_delta(None)
+                    time.sleep(0.6)
+                    continue
+                raise
             t_end = time.monotonic()
             t_first = timing["first"]
             ttft = (t_first - t_req) if t_first is not None else None
@@ -1055,7 +1304,14 @@ class OpenAI:
                     usage[k] = usage.get(k, 0) + v
             elif early_cut and getattr(r, "choices", None):
                 out_text = r.choices[0].message.content or ""
-                est_in = sum(len(text_of(m.get("content", ""))) for m in messages) // 4
+                img_toks = sum(
+                    1200
+                    for m in messages
+                    if isinstance(m.get("content"), list)
+                    for b in m["content"]
+                    if isinstance(b, dict) and b.get("type") in ("image", "image_url")
+                )
+                est_in = sum(len(text_of(m.get("content", ""))) for m in messages) // 4 + img_toks
                 est_out = max(1, len(out_text) // 4)
                 last = {"in": est_in, "cached": 0, "out": est_out}
                 for k, v in last.items():
@@ -1063,15 +1319,16 @@ class OpenAI:
             if not getattr(r, "choices", None):
                 return Reply("", "", usage, last, ttft=ttft, gen_s=gen_s, early_cut=early_cut)
             msg = r.choices[0].message
+            finish_reason = getattr(r.choices[0], "finish_reason", None)
             text = msg.content or ""
             calls = _tool_calls_markup(getattr(msg, "tool_calls", None))
             if calls:
                 text = f"{text}\n{calls}" if text else calls
-            if not req_stop or getattr(r.choices[0], "finish_reason", None) == "length":
-                return Reply(text, text, usage, last, ttft=ttft, gen_s=gen_s, early_cut=early_cut)
+            if not req_stop or finish_reason == "length":
+                return Reply(text, text, usage, last, ttft=ttft, gen_s=gen_s, early_cut=early_cut, stop_reason=finish_reason)
             text, python = cut_at_fence(text)
             if python is not False:  # whole, or ended where its python block closes
-                return Reply(text, text, usage, last, ttft=ttft, gen_s=gen_s)
+                return Reply(text, text, usage, last, ttft=ttft, gen_s=gen_s, stop_reason=finish_reason)
             if on_delta is not None:
                 on_delta(None)
             stop = False  # cut inside a block that isn't python, like an example in an answer: ask again, uncut

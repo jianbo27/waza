@@ -54,12 +54,16 @@ def too_long(error):
             "context_length_exceeded",
             "maximum context length",
             "exceeds the maximum number of tokens",
+            "exceeds the context window",
             "input is too long",
             "request too large",
+            "payload too large",
         )
     ):
         return True
-    return "context" in s and "token" in s and any(w in s for w in ("maximum", "exceed", "too long", "too large", "limit"))
+    return "context" in s and any(w in s for w in ("maximum", "exceed", "too long", "too large", "limit")) and (
+        "token" in s or "window" in s or "length" in s
+    )
 
 
 _TEXT_CACHE: dict[int, tuple[object, int, str]] = {}

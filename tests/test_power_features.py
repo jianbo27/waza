@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import test_review_isolation  # noqa: F401 - private HOME for the test run
+
 from waza import cli, mcp_client, memory, models, sandbox, sessions
 from waza.agent import Agent
 
@@ -91,13 +93,13 @@ class MultimodalImageTests(unittest.TestCase):
             root = Path(td)
             spaced = root / "Screen Shot 1.png"
             spaced.write_bytes(_TINY_PNG)
-            # Backslash-escaped macOS Terminal drag-drop + quoted path
+            # Backslash-escaped macOS Terminal drag-drop in prose attaches image without mangling user text
             escaped = str(spaced).replace(" ", "\\ ")
             prompt, attached, warns, imgs = cli.expand_at_mentions_full(f"{escaped} what color is this?", cwd=root)
             self.assertEqual(warns, [])
             self.assertEqual(len(imgs), 1)
             self.assertIn("Screen Shot 1.png (image)", attached)
-            self.assertEqual(prompt, "what color is this?")
+            self.assertEqual(prompt, f"{escaped} what color is this?")
 
             # Dropping ONLY an image path supplies a clean default prompt
             prompt_only, _, _, imgs_only = cli.expand_at_mentions_full(f"'{spaced}'", cwd=root)

@@ -4,6 +4,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import test_review_isolation  # noqa: F401 - private HOME for the test run
+
 from waza import cli, rpc
 from waza.agent import GOAL_CLEARED, Agent, Goal, is_preamble
 
@@ -159,12 +161,17 @@ class GoalAndOutputFixesTest(unittest.TestCase):
                 self.assertEqual(ui._inputs.get_nowait(), "/goal clear")
                 self.assertTrue(ui._inputs.empty())
 
-                # Interrupt also drains stale queued prompts and preserves EOF None.
+                # Interrupt on a fresh busy turn drains stale queued prompts, preserves EOF None, and signals main once.
                 sent.clear()
                 agent._goal_abort = False
+                ui.set_busy(False)
+                ui.set_busy(True)
                 ui._inputs.put("accidental queued msg")
                 ui._inputs.put(None)
                 with mock.patch.object(ui, "_interrupt_main") as intr:
+                    ui.handle_client_message({"type": "interrupt"})
+                    intr.assert_called_once()
+                    # Repeated Esc within the same busy turn is debounced so it doesn't kill the worker namespace.
                     ui.handle_client_message({"type": "interrupt"})
                     intr.assert_called_once()
                 self.assertTrue(agent._goal_abort)
@@ -399,12 +406,12 @@ class GoalAndOutputFixesTest(unittest.TestCase):
             # Minimal valid PNG header bytes.
             p.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
             escaped = str(p).replace(" ", r"\ ").replace("\u202f", "\\\u202f").replace("(", r"\(").replace(")", r"\)")
-            cleaned, imgs, labels, warnings = cli._extract_pasted_image_paths(f"check {escaped} please", Path(td))
+            raw_prompt = f"check {escaped} please"
+            cleaned, imgs, labels, warnings = cli._extract_pasted_image_paths(raw_prompt, Path(td))
             self.assertEqual(warnings, [])
             self.assertEqual(len(imgs), 1)
             self.assertEqual(len(labels), 1)
-            self.assertIn("please", cleaned)
-            self.assertNotIn("Screenshot", cleaned)
+            self.assertEqual(cleaned, raw_prompt)
 
     def test_plan_readonly_zero_restart_and_blocks_shell_write(self):
         class _UI:
@@ -587,13 +594,17 @@ class GoalAndOutputFixesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             (root / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+            # 2. _extract_pasted_image_paths must not strip or attach relative filenames from natural-language prose.
             cleaned, imgs, _, _ = cli._extract_pasted_image_paths("Rename logo.png to hero.png", root)
             self.assertEqual(imgs, [])
             self.assertEqual(cleaned, "Rename logo.png to hero.png")
-            # Explicit ./logo.png path IS extracted.
             cleaned2, imgs2, _, _ = cli._extract_pasted_image_paths("check ./logo.png please", root)
-            self.assertEqual(len(imgs2), 1)
-            self.assertEqual(cleaned2, "check please")
+            self.assertEqual(imgs2, [])
+            self.assertEqual(cleaned2, "check ./logo.png please")
+            # A prompt containing ONLY a dragged path attaches it and substitutes the default prompt.
+            cleaned3, imgs3, _, _ = cli._extract_pasted_image_paths("./logo.png", root)
+            self.assertEqual(len(imgs3), 1)
+            self.assertEqual(cleaned3, "Inspect the attached image.")
 
             # 3. bwrap_args mounts .waza/ read-only and re-binds .waza/tools writable.
             waza_dir = root / ".waza"
@@ -644,6 +655,8 @@ class GoalAndOutputFixesTest(unittest.TestCase):
     def test_wave1_smoothness_regressions(self):
         """Classic TUI spinner leak, empty-sandbox bypass transfer, RpcUi.help chunking, and model listing cache."""
         import io
+        from prompt_toolkit.input import DummyInput
+        from prompt_toolkit.output import DummyOutput
         from rich.console import Console
         from waza import models
         from waza.models import Reply
@@ -655,7 +668,7 @@ class GoalAndOutputFixesTest(unittest.TestCase):
         buf = io.StringIO()
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            ui = Tui(root / ".waza")
+            ui = Tui(root / ".waza", input=DummyInput(), output=DummyOutput())
             ui.console = Console(file=buf, force_terminal=True, width=80, color_system=None)
             ui.event("thinking", None)
             ui.event("stream_thinking", "a" * 50)
@@ -708,6 +721,107 @@ class GoalAndOutputFixesTest(unittest.TestCase):
                 self.assertEqual(cached, ["openai/gpt-5", "openai/gpt-5-mini"])
                 with models._LISTED_LOCK:
                     models._listed.pop("openai", None)
+
+    def test_reliability_caching_and_latency_regressions(self):
+        """FenceWatcher triple-quote guard, Anthropic cache fallback order, false tool-refusal recovery, multimodal _note, handoff skip, and queue_pop."""
+        from waza import __main__ as wmain, compact
+        from waza.agent import is_false_tool_refusal
+        from waza.models import Reply, _PythonFenceWatcher, _with_anthropic_breakpoints
+        from waza.rpc import RpcUi
+        from waza.sandbox import Policy
+
+        # 1. _PythonFenceWatcher must NOT prematurely close on ``` inside a Python triple-quoted string literal.
+        w = _PythonFenceWatcher(abort_after=24)
+        sample = '```python\ndoc = """\nhello\n```\nworld\n"""\nprint(len(doc))\n```\n'
+        ev = w.feed(sample)
+        self.assertEqual(ev, "closed")
+        self.assertIn("print(len(doc))", w.code or "")
+
+        # 2. _with_anthropic_breakpoints marks image blocks and messages[-1] when include_last=True.
+        cc = {"type": "ephemeral"}
+        msgs = [
+            {"role": "user", "content": "turn 1"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": [{"type": "text", "text": "look"}, {"type": "image", "source": {"type": "base64", "data": "AA=="}}]},
+            {"role": "assistant", "content": "done"},
+            {"role": "user", "content": "turn 3"},
+        ]
+        marked = _with_anthropic_breakpoints(msgs, cc, include_last=True)
+        self.assertEqual(marked[2]["content"][-1]["cache_control"], cc)
+        self.assertEqual(marked[-1]["content"][-1]["cache_control"], cc)
+
+        # 3. False tool-refusal detector catches EN/ZH hallucinations and recovers automatically in Agent.run().
+        self.assertTrue(is_false_tool_refusal("这个会话里所有工具都关掉了，我打不开这个链接，也读不到仓库的 README。"))
+        self.assertTrue(is_false_tool_refusal("All tools are disabled in this session so I cannot read files."))
+        self.assertFalse(
+            is_false_tool_refusal(
+                "所有工具都关掉了，请运行 /sandbox net on",
+                policy=Policy(write=[], network=False),
+                task="check https://github.com/jianbo27/waza",
+            )
+        )
+        replies = iter([
+            "这个会话里所有工具都关掉了，我读不到文件。",
+            "```python\nprint(6 * 7)\n```",
+            "42",
+        ])
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            agent = Agent(lambda msgs: next(replies), home=root / ".waza", learn=False, sandbox=None)
+            try:
+                res = agent.run("compute 6*7")
+                self.assertTrue(res.completed)
+                self.assertEqual(res.answer, "42")
+                self.assertEqual(res.actions, 1)
+
+                # 4. _note() appends text block instead of f-stringifying list content (multimodal images).
+                captured = []
+                agent.model = lambda s, m, **kw: (captured.append(m), Reply("concise summary"))[1]
+                agent.messages = [
+                    {"role": "user", "content": [{"type": "text", "text": "inspect"}, {"type": "image", "source": {"type": "base64", "data": "RAWBASE64"}}]},
+                ]
+                note = agent._note("", {})
+                self.assertEqual(note, "concise summary")
+                self.assertIsInstance(captured[0][-1]["content"], list)
+                self.assertEqual(captured[0][-1]["content"][1]["type"], "image")
+
+                # 5. Mid-session set_sandbox preserves cached self.system prefix.
+                sys_before = agent.system
+                agent.set_sandbox(Policy.default(root))
+                self.assertEqual(agent.system, sys_before)
+
+                # 6. RpcUi status exposes sandboxNet and emits queue_pop when dequeuing queued prompt.
+                sent = []
+                srv = mock.MagicMock()
+                srv.send.side_effect = sent.append
+                rpc = RpcUi(srv, home=root / ".waza")
+                rpc.attach(agent)
+                self.assertIn("sandboxNet", rpc._status_payload())
+                self.assertFalse(rpc._status_payload()["sandboxNet"])
+                rpc.set_busy(True)
+                rpc.handle_client_message({"type": "submit", "text": "/connect openai sk-secret", "queued": True})
+                rpc.set_busy(False)
+                got = rpc.read()
+                self.assertEqual(got, "/connect openai sk-secret")
+                self.assertTrue(any(m.get("type") == "queue_pop" for m in sent))
+            finally:
+                agent.close()
+
+        # 7. compact.too_long() recognizes OpenAI/Codex context window and payload-too-large errors.
+        self.assertTrue(compact.too_long("Your input exceeds the context window of this model"))
+        self.assertTrue(compact.too_long("413 Payload Too Large"))
+
+        # 8. __main__._needs_handoff skips re-exec only for headless runs that can never enable the local sandbox.
+        self.assertTrue(wmain._needs_handoff(["--no-sandbox"]))
+        self.assertTrue(wmain._needs_handoff(["--bypass"]))
+        self.assertFalse(wmain._needs_handoff(["-p", "hi", "--no-sandbox"]))
+        self.assertFalse(wmain._needs_handoff(["-p", "hi", "--bypass"]))
+        self.assertFalse(wmain._needs_handoff(["-p", "hi", "--sandbox", "off"]))
+        self.assertFalse(wmain._needs_handoff(["-p", "hi", "--sandbox=e2b"]))
+        with mock.patch.dict(os.environ, {"WAZA_SANDBOX": "daytona"}, clear=False):
+            self.assertTrue(wmain._needs_handoff([]))
+            self.assertFalse(wmain._needs_handoff(["-p", "hi"]))
+            self.assertTrue(wmain._needs_handoff(["-p", "hi", "--sandbox", "local"]))
 
 
 if __name__ == "__main__":

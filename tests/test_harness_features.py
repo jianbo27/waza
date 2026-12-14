@@ -11,6 +11,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import test_review_isolation  # noqa: F401 - private HOME for the test run
+
 from waza import Agent, cli, models, sandbox, sessions
 from waza.agent import Result, clean_output, edit_many, find_files, grep, read_many, sh
 from waza.models import Anthropic, OpenAI, Reply, _PythonFenceWatcher, fast_model_for

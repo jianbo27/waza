@@ -4,6 +4,8 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+import test_review_isolation  # noqa: F401 - private HOME for the test run
+
 from waza import Agent
 from waza.compact import budget, inventory, text_of, too_long
 from waza.models import Mock

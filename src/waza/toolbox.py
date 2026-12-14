@@ -47,6 +47,109 @@ COMMON = set(dir(builtins)) | {
 WORD = re.compile(r"[a-z]{3,}")
 FILLER = {*"the and for with from that this into its are each given return returns value values list".split()}
 
+# Tool files are writable from the sandbox, so waza's own process runs only those it approved: made by a session
+# outside the sandbox, or allowed with `waza tools approve`. The list holds their SHA-256 and lives in
+# ~/.config/waza, which sandboxed code can neither read nor write.
+_APPROVED_MAX = 4096
+_APPROVED_CACHE: "tuple[str, tuple[int, int, int], frozenset[str]] | None" = None
+
+
+class NotApproved(Exception):
+    """A tool file waza's own process won't run: nobody approved its current contents outside the sandbox."""
+
+
+def _approvals_path() -> Path:
+    return Path.home() / ".config" / "waza" / "approved-tools.json"
+
+
+def _digest(text: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _approved() -> "frozenset[str]":
+    global _APPROVED_CACHE
+    p = _approvals_path()
+    if p.is_symlink():
+        _APPROVED_CACHE = None
+        return frozenset()
+    try:
+        st = os.lstat(p)
+    except OSError:
+        _APPROVED_CACHE = None
+        return frozenset()
+    key = str(p)
+    sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    if _APPROVED_CACHE is not None and _APPROVED_CACHE[0] == key and _APPROVED_CACHE[1] == sig:
+        return _APPROVED_CACHE[2]
+    try:
+        fd = os.open(str(p), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        _APPROVED_CACHE = None
+        return frozenset()
+    found = frozenset(d for d in data if isinstance(d, str)) if isinstance(data, list) else frozenset()
+    _APPROVED_CACHE = (key, sig, found)
+    return found
+
+
+def is_approved(text: str) -> bool:
+    return _digest(text) in _approved()
+
+
+def approve_sources(texts) -> None:
+    """Let tool files with exactly these contents run in waza's own process."""
+    global _APPROVED_CACHE
+    import tempfile
+
+    new = [_digest(t) for t in texts]
+    if not new:
+        return
+    p = _approvals_path()
+    if p.is_symlink():
+        raise OSError(f"refusing to overwrite symlink {p}")
+    p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_fd = None
+    try:
+        import fcntl
+
+        lock_fd = os.open(str(p.parent / ".approved-tools.lock"), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    except (ImportError, OSError):
+        if lock_fd is not None:
+            os.close(lock_fd)
+            lock_fd = None
+    try:
+        try:
+            fd_r = os.open(str(p), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd_r, "r", encoding="utf-8", errors="replace") as f:
+                old = json.load(f)
+        except (OSError, ValueError):
+            old = []
+        fresh = set(new)
+        kept = [d for d in old if isinstance(d, str) and d not in fresh] if isinstance(old, list) else []
+        fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=".approved-tools.", suffix=".tmp")
+        try:
+            os.chmod(tmp, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump([*kept, *dict.fromkeys(new)][-_APPROVED_MAX:], f)
+            os.replace(tmp, p)
+            _APPROVED_CACHE = None
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+    finally:
+        if lock_fd is not None:
+            try:
+                import fcntl
+
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except (ImportError, OSError):
+                pass
+            os.close(lock_fd)
+
 
 def docstring(source):
     """The docstring of the function in source, or empty."""
@@ -180,11 +283,13 @@ def split(text, name):
 
 
 class Toolbox:
-    def __init__(self, root, host=None):
+    def __init__(self, root, host=None, approved_only=False):
         self.root = Path(root)
         self.host = dict(host or {})  # tools from the host (like sh) that made tools may call
         self.used, self.failed = set(), set()  # tool names touched in the current task
         self._stats_cache = None  # ((mtime_ns, size, ino), dict)
+        self.approved_only = approved_only  # outside the sandbox: run only approved tool files (see approve_sources)
+        self.unapproved: set[str] = set()  # tools load() skipped for that
 
     # --- storage -----------------------------------------------------------------
 
@@ -313,9 +418,11 @@ class Toolbox:
             return False, f"refusing to overwrite symlink {old.name}"
         if old.exists() and not force:  # earlier tests must still pass
             try:
-                previous = split(self._read_no_follow(old), name)[1]
+                old_text = self._read_no_follow(old)
             except OSError:
-                previous = ""
+                old_text = ""
+            # Outside the sandbox, tests from a file nobody approved aren't run along.
+            previous = split(old_text, name)[1] if not self.approved_only or is_approved(old_text) else ""
             if previous and previous not in test:
                 test = f"{previous}\n{test}"
         text = render(name, source, test)
@@ -342,6 +449,8 @@ class Toolbox:
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
+        if self.approved_only:  # made and tested here, outside the sandbox
+            approve_sources([text])
         now = time.strftime("%Y-%m-%dT%H:%M:%S")
 
         def bump(stats):
@@ -443,11 +552,25 @@ class Toolbox:
 
     def _exec(self, name, ns):
         code, co, _, _ = self._compiled(name)
+        if self.approved_only and not is_approved(code):
+            raise NotApproved(name)
         filename = f"<tool {name}>"
         register(filename, code)
         exec(co, ns)
         ns.pop(f"test_{name}", None)
         return ns[name]
+
+    def approve(self, names):
+        """Let the named tools, as they are now, run in waza's own process. Returns the names approved."""
+        texts = {}
+        for n in names:
+            try:
+                texts[n] = self.read_tool(n)
+            except (OSError, UnicodeDecodeError):
+                continue
+        approve_sources(texts.values())
+        self.unapproved -= set(texts)
+        return list(texts)
 
     def load(self, ns, name=None):
         """Put made tools into ns, wrapped to record use. Returns {name: function}."""
@@ -455,8 +578,12 @@ class Toolbox:
         for n in [name] if name else self.names():
             try:
                 fn = self._exec(n, ns)
+            except NotApproved:
+                self.unapproved.add(n)
+                continue
             except (Exception, SystemExit):
                 continue  # an unreadable tool is skipped; `waza tools test` reports it
+            self.unapproved.discard(n)
             ns[n] = loaded[n] = self._track(n, fn)
         return loaded
 
@@ -508,13 +635,39 @@ class Toolbox:
     def retire(self, name):
         """Move a tool to retired/ and forget its counts, so a tool made later under the name starts fresh."""
         src = self.path(name)
-        if not src.exists():
+        retired_dir = self.root / "retired"
+        if src.is_symlink() or not src.is_file() or retired_dir.is_symlink():
             return False
-        (self.root / "retired").mkdir(exist_ok=True)
-        try:
-            os.replace(src, self.root / "retired" / f"{name}.{time.strftime('%Y%m%d%H%M%S')}.py")
-        except FileNotFoundError:
-            return False
+        dst_name = f"{name}.{time.strftime('%Y%m%d%H%M%S')}.py"
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        if os.name != "nt" and hasattr(os, "O_NOFOLLOW"):
+            root_fd = ret_fd = None
+            try:
+                root_fd = os.open(self.root, dir_flags)
+                try:
+                    os.mkdir("retired", 0o755, dir_fd=root_fd)
+                except FileExistsError:
+                    pass
+                ret_fd = os.open("retired", dir_flags, dir_fd=root_fd)
+                st = os.lstat(src.name, dir_fd=root_fd)
+                if not stat.S_ISREG(st.st_mode):
+                    return False
+                os.replace(src.name, dst_name, src_dir_fd=root_fd, dst_dir_fd=ret_fd)
+            except OSError:
+                return False
+            finally:
+                if ret_fd is not None:
+                    os.close(ret_fd)
+                if root_fd is not None:
+                    os.close(root_fd)
+        else:
+            retired_dir.mkdir(exist_ok=True)
+            if retired_dir.is_symlink():
+                return False
+            try:
+                os.replace(src, retired_dir / dst_name)
+            except OSError:
+                return False
         self._update(lambda stats: stats.pop(name, None))
         return True
 

@@ -249,7 +249,8 @@ def credentials(provider, api_key=None, base_url=None, _data=None):
     if api_key or base_url:
         kwargs = {k: v for k, v in (("api_key", api_key), ("base_url", base_url)) if v}
         # Never let an explicit key inherit a different endpoint from the environment's *_BASE_URL.
-        if api_key and not base_url and provider in PROVIDERS and os.environ.get(PROVIDERS[provider]["url_var"]):
+        url_var = PROVIDERS.get(provider, {}).get("url_var")
+        if api_key and not base_url and url_var and os.environ.get(url_var) and PROVIDERS[provider].get("url"):
             kwargs["base_url"] = PROVIDERS[provider]["url"]
         return kwargs, "given"
     data = _load_raw() if _data is None else _data
@@ -404,7 +405,11 @@ def _safe_url_display(url: str | None) -> str:
     p = urlparse(url)
     if not p.scheme or not p.hostname:
         return url
-    host = f"{p.hostname}:{p.port}" if p.port else p.hostname
+    try:
+        port = p.port
+    except ValueError:
+        port = None
+    host = f"{p.hostname}:{port}" if port else p.hostname
     return f"{p.scheme}://{host}{p.path}"
 
 
@@ -435,7 +440,18 @@ def status(provider):
 
 
 def looks_like_url(text):
-    return "://" in text
+    from urllib.parse import urlparse
+
+    if "://" not in text:
+        return False
+    p = urlparse(text.strip())
+    if p.scheme.lower() not in ("http", "https") or not p.hostname:
+        return False
+    try:
+        _ = p.port
+    except ValueError:
+        return False
+    return True
 
 
 def summary(provider):
@@ -444,7 +460,7 @@ def summary(provider):
         from . import magpie
 
         base, _, remote = magpie.gateway()
-        return base if remote else "this computer's gateway"
+        return _safe_url_display(base) if remote else "this computer's gateway"
     env = environment(provider)
     if env:
         return "$" + env[0]
@@ -456,9 +472,13 @@ def summary(provider):
             from urllib.parse import urlparse
 
             parsed = urlparse(base_url)
-            host = (f"{parsed.hostname}:{parsed.port}" if parsed.port else parsed.hostname) if parsed.hostname else base_url
+            try:
+                port = parsed.port
+            except ValueError:
+                port = None
+            host = (f"{parsed.hostname}:{port}" if port else parsed.hostname) if parsed.hostname else _safe_url_display(base_url)
             return f"{mask(entry['key'])} · {host}{proto}"
         return mask(entry["key"])
     if provider == "anthropic" and logged_in():
         return "ant auth login"
-    return (base_url or info(provider)["url"] or "") + proto
+    return _safe_url_display(base_url or info(provider)["url"] or "") + proto

@@ -51,8 +51,10 @@ def port():
             cached = None
             try:
                 value = json.loads(p.read_text()).get("port")
-                if value:
-                    cached = int(value)
+                if not isinstance(value, bool) and value is not None:
+                    n = int(value)
+                    if 1 <= n <= 65535:
+                        cached = n
             except (OSError, ValueError, TypeError, AttributeError):
                 pass
             with _LOCK:
@@ -60,8 +62,11 @@ def port():
         if cached:
             return cached
     addr = os.environ.get("MAGPIE_ADDR", "")
-    if addr.rpartition(":")[2].isdigit():
-        return int(addr.rpartition(":")[2])
+    tail = addr.rpartition(":")[2]
+    if tail.isdigit():
+        n = int(tail)
+        if 1 <= n <= 65535:
+            return n
     return PORT
 
 
@@ -88,13 +93,17 @@ def _get_opener():
 
 
 def _get(url, key=None, timeout=3.0):
+    from urllib.parse import urlparse
     import urllib.request
 
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"unsupported gateway URL scheme: {parsed.scheme!r}")
     headers = {"User-Agent": USER_AGENT}
     if key:
         headers["Authorization"] = f"Bearer {key}"
     with _get_opener().open(urllib.request.Request(url, headers=headers), timeout=timeout) as r:
-        return json.loads(r.read())
+        return json.loads(r.read(4_000_000))
 
 
 def hello(base=None, refresh=False):
@@ -143,11 +152,11 @@ def catalog(refresh=False):
             items = [m for m in listed if isinstance(m, dict) and isinstance(m.get("id"), str)]
             with _LOCK:
                 _catalog[base] = items
-            return items
+            return list(items)
         except Exception:
             with _LOCK:
-                return _catalog.get(base, [])
-    return have
+                return list(_catalog.get(base, []))
+    return list(have)
 
 
 def _index_for(base, items):
@@ -164,7 +173,7 @@ def cached():
     """The catalog if it has been read already, without asking the gateway: for completion as you type."""
     base = gateway()[0]
     with _LOCK:
-        return _catalog.get(base, [])
+        return list(_catalog.get(base, []))
 
 
 def find_cached(model_id):
@@ -186,7 +195,9 @@ def speaks_anthropic(model_id, entry=None):
     """Claude models go in Anthropic Messages, for prompt caching and thinking; the rest in Chat Completions."""
     if model_id.rsplit("/", 1)[-1].startswith("claude"):
         return True
-    native = (entry or {}).get("native_endpoints") or []
+    native = (entry or {}).get("native_endpoints")
+    if not isinstance(native, list):
+        return False
     return "/v1/messages" in native and "/v1/chat/completions" not in native
 
 
@@ -195,8 +206,11 @@ def levels(entry):
     doesn't reason."""
     if not entry or not entry.get("reasoning"):
         return []
-    out = [lv.get("effort") if isinstance(lv, dict) else lv for lv in entry.get("supported_reasoning_levels") or []]
-    return [lv for lv in (out or entry.get("reasoning_levels") or []) if lv in LEVELS]
+    sup = entry.get("supported_reasoning_levels")
+    out = [lv.get("effort") if isinstance(lv, dict) else lv for lv in sup] if isinstance(sup, list) else []
+    fallback = entry.get("reasoning_levels")
+    raw = out or (fallback if isinstance(fallback, list) else [])
+    return [lv for lv in raw if lv in LEVELS]
 
 
 def effort(wanted, entry):
@@ -221,8 +235,9 @@ def new_session():
 def status():
     """One line on the gateway waza would use."""
     base, key, saved = gateway()
+    shown_base = keys._safe_url_display(base)
     version = hello(base)
-    where = f"gateway {base}" + (f", key {keys.mask(key)}" if saved else f", key {APP_KEY}")
+    where = f"gateway {shown_base}" + (f", key {keys.mask(key)}" if saved else f", key {APP_KEY}")
     if version is None:
-        return f"magpie: no gateway at {base}; start magpie (the app or `magpie serve`), or `/connect magpie URL` for another computer's"
+        return f"magpie: no gateway at {shown_base}; start magpie (the app or `magpie serve`), or `/connect magpie URL` for another computer's"
     return f"magpie: {where} (magpie {version}, {len(catalog())} models)"

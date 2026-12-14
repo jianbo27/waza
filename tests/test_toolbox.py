@@ -2,6 +2,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import test_review_isolation  # noqa: F401 - private HOME for the test run
+
 from waza.toolbox import CORE, DORMANT, PROBATION, RETIRE_AFTER, Toolbox, split
 
 DOUBLE = 'def double(x):\n    """Twice x."""\n    return x * 2'

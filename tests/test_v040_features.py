@@ -13,6 +13,8 @@ from prompt_toolkit.output.defaults import DummyOutput
 from prompt_toolkit.utils import get_cwidth
 from rich.console import Console
 
+import test_review_isolation  # noqa: F401 - private HOME for the test run
+
 from waza import Agent, skills
 from waza.cli import Ui, command
 from waza.models import Mock

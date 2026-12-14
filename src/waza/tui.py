@@ -292,12 +292,42 @@ class Slash(Completer):
             for choice, meta in _STATIC_SUBCOMMANDS.get(base.lower(), ()):
                 if choice.lower().startswith(tlow):
                     yield Completion(choice, start_position=-len(typed), display_meta=meta)
+        elif text.count(" ") == 2 and "\n" not in text:
+            base, sub, typed = text.split(" ", 2)
+            blow, slow, tlow = base.lower(), sub.lower(), typed.lower()
+            agent = getattr(self.tui, "agent", None)
+            if agent is not None:
+                if blow == "/mcp" and slow in ("trust", "tools", "rm", "remove", "del"):
+                    from . import mcp_client
+
+                    for sname, cfg in sorted(mcp_client.load_servers(agent.session.home).items()):
+                        if tlow in sname.lower():
+                            meta = "untrusted" if not cfg.get("trusted", True) else cfg.get("scope", "")
+                            yield Completion(sname, start_position=-len(typed), display_meta=meta)
+                elif blow == "/tools" and slow in ("show", "test", "approve", "rm", "export"):
+                    from .toolbox import Toolbox
+
+                    tb = Toolbox(agent.session.home / "tools")
+                    unapp = set(getattr(getattr(agent.session, "toolbox", None), "unapproved", ()))
+                    for tname in tb.names():
+                        if tlow in tname.lower():
+                            meta = "unapproved" if tname in unapp else "tool"
+                            yield Completion(tname, start_position=-len(typed), display_meta=meta)
+                elif blow in ("/worktree", "/wt") and slow in ("switch", "rm", "remove"):
+                    from .cli import _list_git_worktrees
+
+                    wts, _ = _list_git_worktrees()
+                    for idx, wt in enumerate(wts):
+                        name = "main" if idx == 0 else (wt.get("branch") or wt["path"].name)
+                        if tlow in name.lower():
+                            yield Completion(name, start_position=-len(typed), display_meta=str(wt["path"].name))
 
 
 _STATIC_SUBCOMMANDS: dict[str, tuple[tuple[str, str], ...]] = {
     "/tools": (
         ("show", "print a saved tool's source"),
         ("test", "run saved tool test suites (0 tokens)"),
+        ("approve", "approve a saved tool to run outside the sandbox"),
         ("rm", "retire a saved tool"),
         ("export", "export a tool as a portable .py file"),
         ("import", "verify in sandbox and import a .py tool"),
@@ -317,6 +347,7 @@ _STATIC_SUBCOMMANDS: dict[str, tuple[tuple[str, str], ...]] = {
     "/mcp": (
         ("list", "list configured external MCP servers"),
         ("tools", "inspect tools exposed by MCP servers"),
+        ("trust", "approve a project MCP server from .waza/mcp.json"),
         ("add", "register an external stdio MCP server"),
         ("rm", "remove an external MCP server"),
         ("reload", "reload configured MCP servers"),
@@ -470,6 +501,8 @@ class Tui:
         self._esc_stop: tuple[int, int, threading.Thread, tuple[int, list[Any]]] | None = None
         self._busy_depth = 0
         self._confirm_prev_perm: str | None = None
+        # On a real terminal, a y/n/a/Enter reply that lands this soon after the prompt was typed ahead, not chosen.
+        self._confirm_arm_s = 0.5 if input is None else 0.0
         self._last_spin_update = 0.0
         self._update_latest: str = ""
         self._update_command: str = ""
@@ -796,8 +829,7 @@ class Tui:
 
                 run_in_terminal(lambda: copy_cmd(self.agent, self, "answer"))
 
-        @kb.add("c-v", eager=True)
-        def _(event):
+        def _paste_clipboard(event):
             from .cli import _MAX_ATTACH_IMAGES, _read_clipboard_paste
 
             kind, val, _ = _read_clipboard_paste()
@@ -813,6 +845,9 @@ class Tui:
                 event.app.invalidate()
             elif kind == "text" and isinstance(val, str) and val:
                 event.current_buffer.insert_text(val)
+
+        kb.add("c-v", eager=True)(_paste_clipboard)
+        kb.add("escape", "v", eager=True)(_paste_clipboard)
 
         for seq in _CTRL_O_SEQS:
 
@@ -1371,12 +1406,19 @@ class Tui:
         shown = not self.fold
         self._disable_vdiscard()
         try:
+            armed = self._confirm_arm_s <= 0.0
+            asked = time.monotonic()
             while True:
                 choices = "[Y/n/a] " if shown else "[Y/n/a/v · Ctrl-O view] "
                 try:
                     answer = self._confirm_session.prompt([("class:ask", "run this block? "), ("class:hint", choices)]).strip().lower()
                 except EOFError:
                     return False
+                if not armed and answer in ("", "y", "yes", "n", "no", "a") and time.monotonic() - asked < self._confirm_arm_s:
+                    self.dim("ignored a reply typed before the prompt appeared")
+                    asked = time.monotonic()
+                    continue
+                armed = True
                 if answer == "__cycle__":
                     prev = self._confirm_prev_perm
                     self._confirm_prev_perm = None
@@ -1436,6 +1478,7 @@ class Tui:
             main_tid = threading.main_thread().ident
 
             def _watch():
+                last_sigint = 0.0
                 try:
                     while True:
                         ready, _, _ = select.select([fd, r_pipe], [], [])
@@ -1450,9 +1493,15 @@ class Tui:
                                 if more:
                                     os.read(fd, 64)
                                 elif main_tid is not None:
-                                    signal.pthread_kill(main_tid, signal.SIGINT)
+                                    now = time.monotonic()
+                                    if now - last_sigint >= 5.0:
+                                        last_sigint = now
+                                        signal.pthread_kill(main_tid, signal.SIGINT)
                             elif ch == b"\x03" and main_tid is not None:
-                                signal.pthread_kill(main_tid, signal.SIGINT)
+                                now = time.monotonic()
+                                if now - last_sigint >= 5.0:
+                                    last_sigint = now
+                                    signal.pthread_kill(main_tid, signal.SIGINT)
                 except OSError:
                     pass
 

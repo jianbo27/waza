@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from collections import deque
 import contextlib
 import contextvars
 import io
@@ -114,22 +115,42 @@ class _ContextStream:
 
 
 def _has_top_level_async(tree: ast.Module) -> bool:
-    """Return True if tree contains await / async for / async with at top level (outside nested defs/classes)."""
+    """Return True if tree contains await / async for / async with at top level (outside nested def/class bodies)."""
 
     class _Scan(ast.NodeVisitor):
         found = False
 
+        def _visit_args_outer(self, args: ast.arguments):
+            for node in (*args.defaults, *(d for d in args.kw_defaults if d is not None)):
+                self.visit(node)
+            for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg):
+                if arg is not None and arg.annotation is not None:
+                    self.visit(arg.annotation)
+
         def visit_FunctionDef(self, node):
-            return
+            for dec in node.decorator_list:
+                self.visit(dec)
+            self._visit_args_outer(node.args)
+            if node.returns is not None:
+                self.visit(node.returns)
 
         def visit_AsyncFunctionDef(self, node):
-            return
+            for dec in node.decorator_list:
+                self.visit(dec)
+            self._visit_args_outer(node.args)
+            if node.returns is not None:
+                self.visit(node.returns)
 
         def visit_ClassDef(self, node):
-            return
+            for dec in node.decorator_list:
+                self.visit(dec)
+            for base in node.bases:
+                self.visit(base)
+            for kw in node.keywords:
+                self.visit(kw.value)
 
         def visit_Lambda(self, node):
-            return
+            self._visit_args_outer(node.args)
 
         def visit_Await(self, node):
             self.found = True
@@ -227,8 +248,18 @@ class Repl:
         self._lock = threading.Lock()
         self._bg_streams_wanted = False
         self._orig_streams: tuple[Any, Any] | None = None
+        self._installed_streams: tuple[_ContextStream | None, _ContextStream | None] | None = None
         self._cached_out: tuple[Any, _ContextStream] | None = None
         self._cached_err: tuple[Any, _ContextStream] | None = None
+        self._linecache_keys: deque[tuple[str, Any]] = deque(maxlen=256)
+
+    def _register_block(self, filename: str, code: str) -> None:
+        if len(self._linecache_keys) == self._linecache_keys.maxlen:
+            old_key, old_entry = self._linecache_keys.popleft()
+            if linecache.cache.get(old_key) is old_entry:
+                linecache.cache.pop(old_key, None)
+        register(filename, code)
+        self._linecache_keys.append((filename, linecache.cache.get(filename)))
 
     def _install_context_streams(self):
         with self._lock:
@@ -236,10 +267,15 @@ class Repl:
                 return
             if not isinstance(sys.stdout, _ContextStream) or not isinstance(sys.stderr, _ContextStream):
                 self._orig_streams = (sys.stdout, sys.stderr)
+                out_cs: _ContextStream | None = None
+                err_cs: _ContextStream | None = None
                 if not isinstance(sys.stdout, _ContextStream):
-                    sys.stdout = _ContextStream(sys.stdout)
+                    out_cs = _ContextStream(sys.stdout)
+                    sys.stdout = out_cs
                 if not isinstance(sys.stderr, _ContextStream):
-                    sys.stderr = _ContextStream(sys.stderr)
+                    err_cs = _ContextStream(sys.stderr)
+                    sys.stderr = err_cs
+                self._installed_streams = (out_cs, err_cs)
 
     @staticmethod
     def _submit(value=None):
@@ -249,10 +285,11 @@ class Repl:
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         import asyncio
 
-        if self._loop is None or self._loop.is_closed():
-            self._loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(self._loop)
-        return self._loop
+        with self._lock:
+            if self._loop is None or self._loop.is_closed():
+                self._loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(self._loop)
+            return self._loop
 
     def _ensure_pool(self) -> ThreadPoolExecutor:
         with self._lock:
@@ -285,15 +322,36 @@ class Repl:
             return loop
 
     def _run_coro(self, coro):
-        """Run a coroutine on the persistent main-thread loop (or bg loop if already inside a running loop)."""
+        """Run a coroutine on the persistent main-thread loop, or safely off-thread when called from an active loop or worker thread."""
         import asyncio
 
         try:
             running = asyncio.get_running_loop()
         except RuntimeError:
             running = None
-        if running is not None:
-            fut = asyncio.run_coroutine_threadsafe(coro, self._ensure_bg_loop())
+        on_main = threading.current_thread() is threading.main_thread()
+        if running is not None or not on_main:
+            bg_loop = self._ensure_bg_loop()
+            if running is bg_loop:
+                # Already on _bg_loop's thread (e.g. bg(async_fn) calling parallel(async_fn2)):
+                # run on an isolated short-lived thread + event loop instead of deadlocking _bg_loop on itself.
+                box: list[Any] = []
+                err_box: list[BaseException] = []
+                ctx = contextvars.copy_context()
+
+                def _nested():
+                    try:
+                        box.append(ctx.run(asyncio.run, coro))
+                    except BaseException as exc:
+                        err_box.append(exc)
+
+                t = threading.Thread(target=_nested, name="waza-repl-nested-async", daemon=True)
+                t.start()
+                t.join()
+                if err_box:
+                    raise err_box[0]
+                return box[0] if box else None
+            fut = asyncio.run_coroutine_threadsafe(coro, bg_loop)
             try:
                 return fut.result()
             except BaseException:
@@ -337,24 +395,25 @@ class Repl:
                         async with sem:
                             return await fn_or_tasks(x)
 
-                    coro = asyncio.gather(*(_one(x) for x in seq), return_exceptions=return_exceptions)
-                    return await (asyncio.wait_for(coro, timeout=timeout) if timeout is not None else coro)
+                    tlist = [asyncio.create_task(_one(x)) for x in seq]
+                    try:
+                        coro = asyncio.gather(*tlist, return_exceptions=return_exceptions)
+                        return await (asyncio.wait_for(coro, timeout=timeout) if timeout is not None else coro)
+                    except BaseException:
+                        for t in tlist:
+                            if not t.done():
+                                t.cancel()
+                        await asyncio.gather(*tlist, return_exceptions=True)
+                        raise
 
                 return self._run_coro(_run_async_map())
 
-            pool = self._ensure_pool()
-            ctx = contextvars.copy_context()
-            if max_workers is not None:
-                sem = threading.Semaphore(max(1, int(max_workers)))
-
-                def _bounded(arg):
-                    with sem:
-                        return fn_or_tasks(arg)
-
-                futs = [pool.submit(ctx.copy().run, _bounded, x) for x in seq]
-            else:
-                futs = [pool.submit(ctx.copy().run, fn_or_tasks, x) for x in seq]
-            return self._collect_futures(futs, timeout=timeout, return_exceptions=return_exceptions)
+            return self._run_sync_parallel(
+                [(fn_or_tasks, (x,)) for x in seq],
+                max_workers=max_workers,
+                timeout=timeout,
+                return_exceptions=return_exceptions,
+            )
 
         tasks = list(fn_or_tasks)
         if not tasks:
@@ -383,24 +442,87 @@ class Repl:
                             return await loop.run_in_executor(pool, ctx.run, t)
                         return t
 
-                coro = asyncio.gather(*(_one(t) for t in tasks), return_exceptions=return_exceptions)
-                return await (asyncio.wait_for(coro, timeout=timeout) if timeout is not None else coro)
+                tlist = [asyncio.create_task(_one(t)) for t in tasks]
+                try:
+                    coro = asyncio.gather(*tlist, return_exceptions=return_exceptions)
+                    return await (asyncio.wait_for(coro, timeout=timeout) if timeout is not None else coro)
+                except BaseException:
+                    for t in tlist:
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(*tlist, return_exceptions=True)
+                    raise
 
             return self._run_coro(_run_mixed())
 
+        return self._run_sync_parallel(
+            [(t, ()) if callable(t) else (None, (t,)) for t in tasks],
+            max_workers=max_workers,
+            timeout=timeout,
+            return_exceptions=return_exceptions,
+        )
+
+    def _run_sync_parallel(self, specs, *, max_workers=None, timeout=None, return_exceptions=False):
+        """Submit sync callables lazily (at most max_workers in flight) with cancellation on error/timeout."""
+        from concurrent.futures import FIRST_COMPLETED, wait as cf_wait
+
         pool = self._ensure_pool()
         ctx = contextvars.copy_context()
-        if max_workers is not None:
-            sem = threading.Semaphore(max(1, int(max_workers)))
+        cancelled = threading.Event()
+        n = len(specs)
+        results: list[Any] = [None] * n
+        limit = max(1, int(max_workers)) if max_workers is not None else n
+        deadline = (time.monotonic() + timeout) if timeout is not None else None
 
-            def _bounded_call(fn):
-                with sem:
-                    return fn()
+        def _invoke(fn, args):
+            if cancelled.is_set():
+                return None
+            return fn(*args)
 
-            futs = [pool.submit(ctx.copy().run, _bounded_call, t) if callable(t) else self._resolved_future(t) for t in tasks]
-        else:
-            futs = [pool.submit(ctx.copy().run, t) if callable(t) else self._resolved_future(t) for t in tasks]
-        return self._collect_futures(futs, timeout=timeout, return_exceptions=return_exceptions)
+        pending: dict[Future, int] = {}
+        next_idx = 0
+
+        def _fill():
+            nonlocal next_idx
+            while next_idx < n and len(pending) < limit and not cancelled.is_set():
+                fn, args = specs[next_idx]
+                i = next_idx
+                next_idx += 1
+                if fn is None:
+                    results[i] = args[0]
+                    continue
+                fut = pool.submit(ctx.copy().run, _invoke, fn, args)
+                pending[fut] = i
+
+        try:
+            _fill()
+            while pending:
+                rem = None if deadline is None else max(0.0, deadline - time.monotonic())
+                if rem is not None and rem <= 0.0:
+                    raise TimeoutError
+                done, _ = cf_wait(pending.keys(), timeout=rem, return_when=FIRST_COMPLETED)
+                if not done:
+                    raise TimeoutError
+                for fut in done:
+                    idx = pending.pop(fut)
+                    try:
+                        val = fut.result()
+                    except Exception as e:
+                        if return_exceptions:
+                            val = e
+                        else:
+                            cancelled.set()
+                            for other in pending:
+                                other.cancel()
+                            raise
+                    results[idx] = val
+                _fill()
+        except BaseException:
+            cancelled.set()
+            for fut in pending:
+                fut.cancel()
+            raise
+        return results
 
     @staticmethod
     def _resolved_future(value):
@@ -581,16 +703,21 @@ class Repl:
             bg_thread = self._bg_thread
             loop = self._loop
             orig_streams = self._orig_streams
+            installed_streams = self._installed_streams
+            lc_keys = list(self._linecache_keys)
+            self._linecache_keys.clear()
             self._pool = None
             self._bg_loop = None
             self._bg_thread = None
             self._loop = None
             self._bg_streams_wanted = False
             self._orig_streams = None
+            self._installed_streams = None
         if orig_streams is not None:
-            if isinstance(sys.stdout, _ContextStream):
+            out_cs, err_cs = installed_streams if installed_streams is not None else (None, None)
+            if out_cs is not None and sys.stdout is out_cs:
                 sys.stdout = orig_streams[0]
-            if isinstance(sys.stderr, _ContextStream):
+            if err_cs is not None and sys.stderr is err_cs:
                 sys.stderr = orig_streams[1]
         for j in jobs:
             j.cancel()
@@ -616,10 +743,17 @@ class Repl:
         if pool is not None:
             pool.shutdown(wait=False, cancel_futures=True)
         if loop is not None and not loop.is_closed():
+            import asyncio
+
             with contextlib.suppress(RuntimeError):
+                pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+                for t in pending:
+                    t.cancel()
+                if pending and not loop.is_running():
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
                 loop.close()
-        for k in list(linecache.cache):
-            if isinstance(k, str) and k.startswith("<block "):
+        for k, entry in lc_keys:
+            if linecache.cache.get(k) is entry:
                 linecache.cache.pop(k, None)
 
     # --- Block execution ---
@@ -633,6 +767,7 @@ class Repl:
         self.error = None
         filename = filename or f"<block {self.blocks}>"
         out = _LockedBuffer()
+        trailer: list[str] = []  # final expr / Timeout / traceback appended outside the 200k print cap
         prev_defs = None
         prev_sources = None
         registered = False
@@ -640,7 +775,7 @@ class Repl:
             tree = ast.parse(code, filename)
             has_defs = any(isinstance(n, _DEF_NODES) for n in tree.body)
             if has_defs:
-                register(filename, code)
+                self._register_block(filename, code)
                 registered = True
                 prev_sources = dict(self.sources)
                 prev_defs = {n.name: self.ns.get(n.name) for n in tree.body if isinstance(n, _DEF_NODES)}
@@ -683,7 +818,7 @@ class Repl:
                         if has_last:
                             value = self.ns.pop(_LAST_EXPR_VAR, None)
                             if value is not None:
-                                print(repr(value))
+                                trailer.append(repr(value))
                     else:
                         last = None
                         if tree.body and isinstance(tree.body[-1], ast.Expr):
@@ -693,13 +828,17 @@ class Repl:
                         if last is not None:
                             value = eval(compile(last, filename, "eval"), self.ns)
                             if value is not None:
-                                print(repr(value))
+                                trailer.append(repr(value))
             finally:
                 _SINK.reset(tok)
                 if self._bg_streams_wanted:
                     with self._lock:
                         if self._orig_streams is None and (swapped_out or swapped_err):
                             self._orig_streams = (orig_out, orig_err)
+                            self._installed_streams = (
+                                sys.stdout if swapped_out and isinstance(sys.stdout, _ContextStream) else None,
+                                sys.stderr if swapped_err and isinstance(sys.stderr, _ContextStream) else None,
+                            )
                     self._install_context_streams()
                 else:
                     if swapped_out:
@@ -719,10 +858,10 @@ class Repl:
             if prev_defs is not None and prev_sources is not None:
                 self._rollback_sources(prev_defs, prev_sources)
             self.error = e
-            out.write(f"\nTimeout: the block ran over {self.timeout}s and was stopped.")
+            trailer.append(f"Timeout: the block ran over {self.timeout}s and was stopped.")
         except (Exception, SystemExit) as e:  # exit() in a block ends the block, not waza
             if not registered:
-                register(filename, code)
+                self._register_block(filename, code)
             if prev_defs is not None and prev_sources is not None:
                 self._rollback_sources(prev_defs, prev_sources)
             self.error = e
@@ -730,8 +869,14 @@ class Repl:
             frames = [
                 f for f in frames if f.filename.startswith("<") or not os.path.realpath(f.filename).startswith(_WAZA_PKG)
             ]
-            out.write("\n" + "".join(traceback.format_list(frames[-6:]) + traceback.format_exception_only(type(e), e)))
-        return clip(out.getvalue().strip() or "(no output)", self.limit)
+            trailer.append("".join(traceback.format_list(frames[-6:]) + traceback.format_exception_only(type(e), e)).rstrip())
+        body = out.getvalue().rstrip()
+        if trailer:
+            tail = "\n".join(trailer)
+            text = f"{body}\n{tail}" if body else tail
+        else:
+            text = body
+        return clip(text.strip() or "(no output)", self.limit)
 
     def _rollback_sources(self, prev_defs, prev_sources):
         for name, old_obj in prev_defs.items():
