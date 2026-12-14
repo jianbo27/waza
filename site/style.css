@@ -900,6 +900,7 @@ nav a[aria-current="page"] {
 .change-group li {
   margin-bottom: 8px;
   max-width: 68ch;
+  overflow-wrap: anywhere; /* long paths in <code> break instead of running past narrow screens */
 }
 
 .change-group li::marker {

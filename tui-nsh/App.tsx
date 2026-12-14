@@ -2178,9 +2178,9 @@ function App() {
   const items = signal<TimelineItem[]>([]);
   const paletteSig = signal<Palette>(DEFAULT_PALETTE);
   const skillsSig = signal<string[]>([]);
-  const versionSig = signal("0.0.0.3");
+  const versionSig = signal("0.0.0.4");
   const status = signal<Status>({
-    version: "0.0.0.3",
+    version: "0.0.0.4",
     model: "connecting…",
     effort: "",
     ctxPct: 0,

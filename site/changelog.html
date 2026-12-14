@@ -49,9 +49,70 @@
 <section class="releases paper" aria-label="Release notes">
   <div class="wrap">
 
+    <article class="release" id="v0.0.0.4">
+      <div class="release-meta">
+        <h2 class="release-ver"><a href="#v0.0.0.4">v0.0.0.4</a><span class="release-latest">latest</span></h2>
+        <time datetime="2026-12-13">2026-12-13</time>
+        <p class="release-links">
+          <a href="https://github.com/jianbo27/waza/releases/tag/v0.0.0.4">GitHub tag</a>
+          <a href="https://pypi.org/project/waza/0.0.0.4/">PyPI</a>
+        </p>
+      </div>
+      <div class="release-body">
+        <div class="change-group">
+          <h3>Upgrade notes</h3>
+          <ul>
+            <li><strong>Project memories moved</strong>: in a project without its own <code>.waza/</code>, project memories are now kept per repository in <code>~/.waza/projects/&lt;hash&gt;/memory.json</code>, so one project's notes no longer reach another's prompt. Notes saved by 0.0.0.3 in <code>~/.waza/memory.json</code> are not moved and no longer load.</li>
+            <li><strong>Approval bar key</strong>: in the default TUI, <code>Shift+A</code> now switches the session to auto-approve (was <code>a</code>); other letters typed while the bar is open go into your draft. The classic TUI still uses <code>a</code>.</li>
+            <li><strong>Git in the macOS sandbox</strong>: <code>git init</code>, <code>git clone</code>, <code>git submodule</code> and <code>git worktree add</code> inside a writable directory no longer work (cloning into the temp directory still does). On Linux, waza gives the repository's <code>.git</code> a <code>hooks/</code> directory and a <code>commondir</code> file that names its own directory before starting the worker.</li>
+            <li><strong>Symlinked config</strong>: a symlinked <code>~/.config/waza/config.json</code> is ignored and not written (<code>/model</code> reports <code>refusing to overwrite symlink</code>), a symlinked <code>./.waza</code> is no longer used as the home, and <code>config.json</code> is written with mode 0600.</li>
+            <li><strong>Image paths in prose</strong>: a prompt made only of dropped image paths attaches them as before. In a prompt with other text, only a quoted, backslash-escaped or <code>file://</code> absolute path is attached; use <code>@path</code> or quotes for others.</li>
+          </ul>
+        </div>
+        <div class="change-group">
+          <h3>Security</h3>
+          <ul>
+            <li><strong>Project MCP servers need approval</strong>: servers defined in a repository's <code>.waza/mcp.json</code> don't start until you run <code>/mcp trust NAME</code>, and a changed definition needs approving again. <code>/mcp list</code> marks unapproved servers; approvals are kept in <code>~/.config/waza/mcp_trust.json</code>.</li>
+            <li><strong>Saved tools outside the sandbox</strong>: with the sandbox off, waza loads only tool files created outside the sandbox or approved with <code>/tools approve NAME</code> / <code>waza tools approve NAME</code> (stored by SHA-256 in <code>~/.config/waza/approved-tools.json</code>). Tools made by earlier versions need approving once.</li>
+            <li><strong>Sandbox writes</strong>: on macOS, sandboxed code can no longer write anywhere in <code>.waza/</code> except <code>.waza/tools</code>, as was already the case on Linux, and <code>.waza/memory.lock</code> and <code>.waza/projects</code> are now protected on both. It can no longer redirect git through <code>.git/commondir</code> or <code>.git/config.worktree</code>, or escape through a symlinked <code>.waza</code> or <code>.waza/tools</code>. waza checks for a forged <code>.git</code> before every git command it runs on the host.</li>
+            <li><strong>Sandbox reads</strong>: sandboxed code can no longer read other agents' sign-ins (<code>.codex/auth.json</code>, <code>.claude.json</code>, ...), more token files (git, Copilot, 1Password, npm, Hugging Face, Cargo, Vault, Terraform, Kaggle), shell and database histories, or browser profiles. On Linux it also loses <code>/run/user</code> and the Docker, Podman, containerd and system D-Bus sockets; on macOS it can't open your other terminals (<code>/dev/ttys*</code>).</li>
+            <li><strong>Host processes ignore the project's Python path</strong>: <code>swarm</code> sub-agents and the macOS credential re-exec no longer import a <code>waza/</code> package planted in the working directory. <code>waza update</code> runs its upgrade command from a temp directory with <code>PYTHONSAFEPATH=1</code> and <code>UV_NO_CONFIG=1</code>, so a planted <code>pip.py</code> or <code>uv.toml</code> isn't used.</li>
+            <li>Project skill files are checked for symlinks when read, not only when found; retiring a tool and syncing tools back from a cloud sandbox refuse symlinks; <code>waza tools export</code> / <code>/tools export</code> refuse to write through a symlink and no longer overwrite a different existing file without <code>--force</code>.</li>
+          </ul>
+        </div>
+        <div class="change-group">
+          <h3>Fixed</h3>
+          <ul>
+            <li><strong>Interrupts</strong>: in the local sandbox, <code>Esc</code> / <code>Ctrl+C</code> also stop the <code>sh()</code> commands in the block's <code>parallel</code> threads, while <code>bg</code> jobs and processes from earlier blocks keep running. <code>Esc</code> also stops a waiting <code>mcp_call()</code>, and waza sends the server <code>notifications/cancelled</code> when a call is interrupted or times out. When a block that ignores <code>SIGINT</code> is ended, the next block's output says its variables are gone.</li>
+            <li><strong>Code fences</strong>: <code>```python</code> examples inside <code>````markdown</code> or <code>```text</code> fences are no longer executed, and a <code>```</code> line inside a triple-quoted string no longer ends the block early.</li>
+            <li><strong>Ask mode</strong>: keys typed before an approval prompt appears no longer answer it (the <code>a</code> in "please" used to switch the session to auto-approve).</li>
+            <li><strong>Images</strong>: image-path detection no longer deletes file names from ordinary prose or joins multi-line prompts onto one line, and <code>/retry</code> keeps attached images.</li>
+            <li><strong>Model compatibility</strong>: when a proxy rejects top-level <code>cache_control</code>, block-level prompt caching stays on; rejected <code>betas</code>, <code>effort</code> and <code>thinking</code> are dropped and stay off, and a rejected <code>reasoning_effort</code> moves to the nearest level the error lists as supported; a stream that drops before its first token is retried; and a reply cut off at <code>max_tokens</code> says so.</li>
+            <li><strong>"Tools are disabled" replies</strong>: the system prompt now says waza leaves out JSON tool schemas on purpose, and a reply that claims tools are off before any code has run gets an automatic correction.</li>
+            <li>Context compaction no longer turns attached images into base64 text.</li>
+            <li><strong>REPL</strong>: <code>bg()</code> of an async function that calls <code>parallel()</code> no longer deadlocks, and printed output over 200,000 characters keeps the final value or traceback.</li>
+            <li><strong><code>waza mcp</code> server</strong>: UTF-8 I/O, serialized writes and JSON-RPC parameter validation.</li>
+            <li><code>.gitignore</code> matching: negated and POSIX character classes, ignore files in parent directories and linked-worktree excludes; a <code>**</code> not between slashes no longer matches across <code>/</code>.</li>
+            <li>The test suite no longer reads or writes your real home directory.</li>
+          </ul>
+        </div>
+        <div class="change-group">
+          <h3>Improved</h3>
+          <ul>
+            <li><strong>Status bar</strong>: hides <code>0 tools</code> (shows <code>N saved</code> once you have made tools) and shows <code>no-net</code> when the sandbox has no network. When your draft contains a URL, an <code>enable net</code> button runs <code>/sandbox net on</code>.</li>
+            <li><strong>Scrolling</strong>: a <code>↓ jump to bottom</code> button appears when you scroll up, and held <code>PageUp</code> / <code>PageDown</code> no longer lose their place.</li>
+            <li><strong>Approval bar</strong>: scroll through long blocks and copy them with <code>Ctrl+Y</code>.</li>
+            <li><strong>Completions</strong>: <code>/model &lt;provider/model&gt; &lt;effort&gt;</code>; live arguments for <code>/mcp</code>, <code>/tools</code>, <code>/vars</code> and <code>/rewind</code> in the default TUI, and for <code>/mcp</code>, <code>/tools</code> and <code>/worktree</code> in the classic TUI. The header shows the goal round (<code>goal r2 ×</code>).</li>
+            <li><code>/doctor</code> reports unapproved MCP servers and tools.</li>
+            <li>Changing <code>/sandbox</code> mid-session keeps the prompt cache, except when switching between a local and a cloud sandbox.</li>
+          </ul>
+        </div>
+      </div>
+    </article>
+
     <article class="release" id="v0.0.0.3">
       <div class="release-meta">
-        <h2 class="release-ver"><a href="#v0.0.0.3">v0.0.0.3</a><span class="release-latest">latest</span></h2>
+        <h2 class="release-ver"><a href="#v0.0.0.3">v0.0.0.3</a></h2>
         <time datetime="2026-12-11">2026-12-11</time>
         <p class="release-links">
           <a href="https://github.com/jianbo27/waza/releases/tag/v0.0.0.3">GitHub tag</a>
@@ -63,7 +124,7 @@
           <h3>Added</h3>
           <ul>
             <li><strong>Direct image paste &amp; drag-and-drop</strong>: press <code>Ctrl+V</code> / <code>Alt+V</code> or drop image paths directly into the prompt to attach screenshots for multimodal turns.</li>
-            <li><strong>Persistent memory (<code>/memory</code>)</strong>: store project-scoped and global notes across sessions in <code>.waza/memory.json</code> and <code>~/.waza/memory.json</code>.</li>
+            <li><strong>Persistent memory (<code>/memory</code>)</strong>: store project-scoped and global notes across sessions in <code>.waza/memory.json</code> and <code>~/.config/waza/memory.json</code>.</li>
             <li><strong>MCP client (<code>/mcp</code>)</strong>: connect external MCP servers and call their tools directly from Python blocks.</li>
             <li><strong>Git worktrees (<code>/worktree</code>)</strong>: create, switch, and clean up isolated git worktrees for parallel tasks.</li>
           </ul>

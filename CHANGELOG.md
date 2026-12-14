@@ -2,11 +2,49 @@
 
 All notable changes to **waza** are documented here and published to the [GitHub Pages changelog](https://jianbo27.github.io/waza/changelog.html).
 
+## [0.0.0.4] - 2026-12-13
+
+### Upgrade notes
+- **Project memories moved**: in a project without its own `.waza/`, project memories are now kept per repository in `~/.waza/projects/<hash>/memory.json`, so one project's notes no longer reach another's prompt. Notes saved by 0.0.0.3 in `~/.waza/memory.json` are not moved and no longer load.
+- **Approval bar key**: in the default TUI, `Shift+A` now switches the session to auto-approve (was `a`); other letters typed while the bar is open go into your draft. The classic TUI still uses `a`.
+- **Git in the macOS sandbox**: `git init`, `git clone`, `git submodule` and `git worktree add` inside a writable directory no longer work (cloning into the temp directory still does). On Linux, waza gives the repository's `.git` a `hooks/` directory and a `commondir` file that names its own directory before starting the worker.
+- **Symlinked config**: a symlinked `~/.config/waza/config.json` is ignored and not written (`/model` reports `refusing to overwrite symlink`), a symlinked `./.waza` is no longer used as the home, and `config.json` is written with mode 0600.
+- **Image paths in prose**: a prompt made only of dropped image paths attaches them as before. In a prompt with other text, only a quoted, backslash-escaped or `file://` absolute path is attached; use `@path` or quotes for others.
+
+### Security
+- **Project MCP servers need approval**: servers defined in a repository's `.waza/mcp.json` don't start until you run `/mcp trust NAME`, and a changed definition needs approving again. `/mcp list` marks unapproved servers; approvals are kept in `~/.config/waza/mcp_trust.json`.
+- **Saved tools outside the sandbox**: with the sandbox off, waza loads only tool files created outside the sandbox or approved with `/tools approve NAME` / `waza tools approve NAME` (stored by SHA-256 in `~/.config/waza/approved-tools.json`). Tools made by earlier versions need approving once.
+- **Sandbox writes**: on macOS, sandboxed code can no longer write anywhere in `.waza/` except `.waza/tools`, as was already the case on Linux, and `.waza/memory.lock` and `.waza/projects` are now protected on both. It can no longer redirect git through `.git/commondir` or `.git/config.worktree`, or escape through a symlinked `.waza` or `.waza/tools`. waza checks for a forged `.git` before every git command it runs on the host.
+- **Sandbox reads**: sandboxed code can no longer read other agents' sign-ins (`.codex/auth.json`, `.claude.json`, ...), more token files (git, Copilot, 1Password, npm, Hugging Face, Cargo, Vault, Terraform, Kaggle), shell and database histories, or browser profiles. On Linux it also loses `/run/user` and the Docker, Podman, containerd and system D-Bus sockets; on macOS it can't open your other terminals (`/dev/ttys*`).
+- **Host processes ignore the project's Python path**: `swarm` sub-agents and the macOS credential re-exec no longer import a `waza/` package planted in the working directory. `waza update` runs its upgrade command from a temp directory with `PYTHONSAFEPATH=1` and `UV_NO_CONFIG=1`, so a planted `pip.py` or `uv.toml` isn't used.
+- Project skill files are checked for symlinks when read, not only when found; retiring a tool and syncing tools back from a cloud sandbox refuse symlinks; `waza tools export` / `/tools export` refuse to write through a symlink and no longer overwrite a different existing file without `--force`.
+
+### Fixed
+- **Interrupts**: in the local sandbox, `Esc` / `Ctrl+C` also stop the `sh()` commands in the block's `parallel` threads, while `bg` jobs and processes from earlier blocks keep running. `Esc` also stops a waiting `mcp_call()`, and waza sends the server `notifications/cancelled` when a call is interrupted or times out. When a block that ignores `SIGINT` is ended, the next block's output says its variables are gone.
+- **Code fences**: ` ```python ` examples inside ````` ````markdown ````` or ` ```text ` fences are no longer executed, and a ` ``` ` line inside a triple-quoted string no longer ends the block early.
+- **Ask mode**: keys typed before an approval prompt appears no longer answer it (the `a` in "please" used to switch the session to auto-approve).
+- **Images**: image-path detection no longer deletes file names from ordinary prose or joins multi-line prompts onto one line, and `/retry` keeps attached images.
+- **Model compatibility**: when a proxy rejects top-level `cache_control`, block-level prompt caching stays on; rejected `betas`, `effort` and `thinking` are dropped and stay off, and a rejected `reasoning_effort` moves to the nearest level the error lists as supported; a stream that drops before its first token is retried; and a reply cut off at `max_tokens` says so.
+- **"Tools are disabled" replies**: the system prompt now says waza leaves out JSON tool schemas on purpose, and a reply that claims tools are off before any code has run gets an automatic correction.
+- Context compaction no longer turns attached images into base64 text.
+- **REPL**: `bg()` of an async function that calls `parallel()` no longer deadlocks, and printed output over 200,000 characters keeps the final value or traceback.
+- **`waza mcp` server**: UTF-8 I/O, serialized writes and JSON-RPC parameter validation.
+- `.gitignore` matching: negated and POSIX character classes, ignore files in parent directories and linked-worktree excludes; a `**` not between slashes no longer matches across `/`.
+- The test suite no longer reads or writes your real home directory.
+
+### Improved
+- **Status bar**: hides `0 tools` (shows `N saved` once you have made tools) and shows `no-net` when the sandbox has no network. When your draft contains a URL, an `enable net` button runs `/sandbox net on`.
+- **Scrolling**: a `↓ jump to bottom` button appears when you scroll up, and held `PageUp` / `PageDown` no longer lose their place.
+- **Approval bar**: scroll through long blocks and copy them with `Ctrl+Y`.
+- **Completions**: `/model <provider/model> <effort>`; live arguments for `/mcp`, `/tools`, `/vars` and `/rewind` in the default TUI, and for `/mcp`, `/tools` and `/worktree` in the classic TUI. The header shows the goal round (`goal r2 ×`).
+- `/doctor` reports unapproved MCP servers and tools.
+- Changing `/sandbox` mid-session keeps the prompt cache, except when switching between a local and a cloud sandbox.
+
 ## [0.0.0.3] - 2026-12-11
 
 ### Added
 - **Direct multimodal image paste & drag-and-drop**: Press `Ctrl+V` / `Alt+V` or drop image paths directly into the prompt to stage images for Anthropic and OpenAI turns without a separate slash command.
-- **Persistent project & global memory (`/memory`)**: Save, list, and remove durable notes across sessions in `.waza/memory.json` and `~/.waza/memory.json`.
+- **Persistent project & global memory (`/memory`)**: Save, list, and remove durable notes across sessions in `.waza/memory.json` and `~/.config/waza/memory.json`.
 - **MCP client integration (`/mcp`)**: Connect external MCP servers and invoke their tools directly from Python blocks.
 - **Git worktree isolation (`/worktree`)**: Spin up, switch, and clean up isolated git worktrees for parallel tasks.
 

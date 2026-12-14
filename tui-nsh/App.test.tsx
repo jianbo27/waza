@@ -2,7 +2,7 @@ import { expect, open, test } from "nsh/test";
 
 test("renders waza nsh TUI banner, status rail, and clears composer on submit", async () => {
   const app = await open("./App.tsx");
-  await app.waitFor("waza 0.0.0.3");
+  await app.waitFor("waza 0.0.0.4");
   await app.waitFor("█   █  ▄▀▀▄  ▀▀▀█  ▄▀▀▄");
   await app.waitFor("connecting…");
   await app.waitFor("ctx 0%");
@@ -92,7 +92,7 @@ test("renders waza nsh TUI banner, status rail, and clears composer on submit", 
 
 // Server frames reach the TUI as nsh/host events in headless tests (App.tsx listens for "frame").
 const STATUS = {
-  version: "0.0.0.3",
+  version: "0.0.0.4",
   model: "anthropic/claude-opus-4-5",
   effort: "high",
   ctxPct: 3,
