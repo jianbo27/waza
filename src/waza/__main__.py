@@ -6,7 +6,24 @@ _NO_WORKER_CMDS = frozenset({"connect", "disconnect", "models", "update"})
 
 
 _VALUE_FLAGS = frozenset(
-    {"-p", "--prompt", "--goal", "--rounds", "-m", "--model", "--timeout", "--max-turns", "--python", "--sandbox", "--sandbox-template", "--home", "--tui"}
+    {
+        "-p",
+        "--prompt",
+        "--goal",
+        "--rounds",
+        "-m",
+        "--model",
+        "--timeout",
+        "--max-turns",
+        "--python",
+        "--sandbox",
+        "--sandbox-template",
+        "--add-dir",
+        "-o",
+        "--output-last-message",
+        "--home",
+        "--tui",
+    }
 )
 _OPTIONAL_VALUE_FLAGS = frozenset({"-r", "--resume", "-w", "--worktree"})
 
@@ -56,7 +73,7 @@ def _needs_handoff(args: list[str]) -> bool:
     cmd = pos[0]
     if cmd in _NO_WORKER_CMDS:
         return False
-    if cmd == "tools" and (len(pos) < 2 or pos[1] not in ("test", "import")):
+    if cmd == "tools" and (len(pos) < 2 or pos[1] not in ("test", "import", "rollback")):
         return False
     return True
 

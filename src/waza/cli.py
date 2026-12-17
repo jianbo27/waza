@@ -207,6 +207,8 @@ waza                      open the terminal UI
   waza tools                the tools waza has made, most used first
   waza tools show NAME      a tool's source and tests
   waza tools test           re-run every tool's tests
+  waza tools history [NAME] show the tool mutation journal (versions & retirements)
+  waza tools rollback NAME [V]  restore a prior verified version of a tool
   waza tools approve NAME   approve a saved tool to run outside the sandbox
   waza tools rm NAME        retire a tool
   waza tools export NAME [PATH] [--force]  export a tool's source and tests to a .py file
@@ -224,7 +226,7 @@ directory and temp, with no network. --net allows the network; --no-sandbox turn
 # Slash commands, typed in the terminal UI.
 COMMANDS = {
     "/help": "list the commands",
-    "/tools": "/tools [show|test|approve|rm|export|import]  inspect, test, approve, retire, export, or import made tools (0 tokens)",
+    "/tools": "/tools [show|test|history|rollback|approve|rm|export|import]  inspect, test, roll back, approve, retire, export, or import made tools (0 tokens)",
     "/plan": "/plan [TASK|go|clear]  read-only planning mode before editing; /plan go executes the plan",
     "/review": "/review [BASE|--staged|PATH]  code review current git changes for bugs, edge cases, and security",
     "/commit": "/commit [-a|--all] [HINT]  draft a conventional commit message from git diff and commit on approval",
@@ -243,7 +245,7 @@ COMMANDS = {
     "/model": "/model [provider/model] [effort]  list the models, switch (a new conversation), or set the effort",
     "/connect": "/connect [NAME|URL] [URL] [openai|anthropic]  add a provider or custom API endpoint + key",
     "/disconnect": "/disconnect NAME  forget a provider you connected",
-    "/sandbox": "/sandbox [on|off|net|e2b|daytona|sync|pull]  manage local OS or cloud (E2B / Daytona) sandbox",
+    "/sandbox": "/sandbox [on|read-only|off|net|e2b|daytona|sync|pull]  manage local OS or cloud (E2B / Daytona) sandbox",
     "/permission": "/permission [ask|auto|bypass]  ask before code, auto-run, or bypass all checks; Shift+Tab cycles",
     "/code": "/code [N|fold|expand|list]  expand or fold Python code blocks (Ctrl+O expands latest)",
     "/theme": "/theme [NAME]  choose a color theme for the terminal UI (live preview in picker)",
@@ -1062,7 +1064,9 @@ def sandbox_description(agent, permission: str = "ask") -> tuple[str, str, bool]
         desc = f"{cname} cloud sandbox{tmpl}" + (f" · {sid[:12]}" if sid else "")
     else:
         net = "network allowed" if pol.network else "no network"
-        if not pol.write:
+        if getattr(pol, "read_only", False):
+            scope = "read-only (temp only)"
+        elif not pol.write:
             scope = "temp only"
         elif len(pol.write) <= 2:
             scope = "workspace + tools" if len(pol.write) == 2 else tilde(pol.write[0])
@@ -1194,12 +1198,15 @@ def sandbox_label(agent):
     return agent.policy.label() if agent.policy else "no sandbox"
 
 
+_SANDBOX_USAGE = "  usage: /sandbox [on | read-only | off | net on | net off | e2b [TEMPLATE] | daytona [SNAPSHOT]]"
+
+
 def sandbox_status(agent):
     p = agent.policy
     if p is None:
         return (
             "sandbox: off; code runs in waza's own process, with your permissions\n"
-            "  usage: /sandbox [on | off | net on | net off | e2b [TEMPLATE] | daytona [SNAPSHOT]]"
+            + _SANDBOX_USAGE
         )
     if getattr(p, "is_remote", False):
         name = "E2B" if p.provider == "e2b" else "Daytona"
@@ -1210,15 +1217,16 @@ def sandbox_status(agent):
             f"sandbox: {name} cloud sandbox ({sid}){tmpl}{url}\n"
             "  namespace: persistent remote Python interpreter; made tools sync back to local ~/.waza/tools\n"
             "  files: /sandbox sync [PATH] uploads workspace · /sandbox pull <REMOTE> [LOCAL] downloads\n"
-            "  usage: /sandbox [on | off | net on | net off | e2b [TEMPLATE] | daytona [SNAPSHOT]]"
+            + _SANDBOX_USAGE
         )
-    dirs = ", ".join(str(d) for d in p.write) or "(none)"
+    dirs = ", ".join(str(d) for d in p.write) or ("(read-only — workspace writes blocked)" if getattr(p, "read_only", False) else "(none)")
     net = "network allowed" if p.network else "no network"
+    mode = "read-only" if getattr(p, "read_only", False) else "on"
     python = f"\n  python: {agent.python}" if agent.python else ""
     return (
-        f"sandbox: on, {net}\n  writes: {dirs}, temp{python}\n"
+        f"sandbox: {mode}, {net}\n  writes: {dirs}, temp{python}\n"
         "  hidden: credential stores such as ~/.ssh and ~/.aws; API keys are not in its environment\n"
-        "  usage: /sandbox [on | off | net on | net off | e2b [TEMPLATE] | daytona [SNAPSHOT]]"
+        + _SANDBOX_USAGE
     )
 
 
@@ -1232,13 +1240,16 @@ def sandbox_picker(agent, ui):
         current = "off"
     elif getattr(p, "is_remote", False):
         current = p.provider
+    elif getattr(p, "read_only", False):
+        current = "read-only"
     else:
-        current = "net on" if p.network else "net off"
+        current = "local net" if p.network else "local nonet"
     e2b_st = provider_status("e2b")
     dt_st = provider_status("daytona")
     options = [
-        {"title": "sandbox (no network)", "value": "net off", "group": "local", "mark": "●" if current == "net off" else " ", "note": "OS sandbox, network blocked"},
-        {"title": "sandbox + net", "value": "net on", "group": "local", "mark": "●" if current == "net on" else " ", "note": "OS sandbox with network access"},
+        {"title": "sandbox (no network)", "value": "local nonet", "group": "local", "mark": "●" if current == "local nonet" else " ", "note": "OS sandbox, network blocked"},
+        {"title": "sandbox + net", "value": "local net", "group": "local", "mark": "●" if current == "local net" else " ", "note": "OS sandbox with network access"},
+        {"title": "sandbox (read-only)", "value": "read-only", "group": "local", "mark": "●" if current == "read-only" else " ", "note": "OS-enforced read-only workspace"},
         {"title": "e2b (cloud)", "value": "e2b", "group": "cloud", "mark": "●" if current == "e2b" else " ", "note": f"E2B microVM · {e2b_st['summary']}"},
         {"title": "daytona (cloud)", "value": "daytona", "group": "cloud", "mark": "●" if current == "daytona" else " ", "note": f"Daytona workspace · {dt_st['summary']}"},
         {"title": "off (no sandbox)", "value": "off", "group": "host", "mark": "●" if current == "off" else " ", "note": "full host permissions"},
@@ -1246,6 +1257,20 @@ def sandbox_picker(agent, ui):
     picked = ui.pick("sandbox", options, current=current, hint=lambda _: "enter apply · esc back")
     if picked is not None:
         sandbox_cmd(agent, ui, picked[1]["value"])
+
+
+def _safe_default_policy(Policy, home, ui, *, network=False, read_only=False, extra_write=()):
+    try:
+        return Policy.default(home, network=network, read_only=read_only, extra_write=extra_write)
+    except ValueError as e:
+        kept = []
+        for d in extra_write or ():
+            try:
+                kept.append(Policy.validate_extra_dir(d))
+            except ValueError:
+                pass
+        ui.warn(f"dropped unavailable --add-dir entry: {e}")
+        return Policy.default(home, network=network, read_only=read_only, extra_write=kept)
 
 
 def sandbox_cmd(agent, ui, arg):
@@ -1287,21 +1312,44 @@ def sandbox_cmd(agent, ui, arg):
         policy = None
     elif words in (["on"], ["local"]):
         base = current if (current and not current.is_remote) else (saved if (saved and not saved.is_remote) else None)
-        policy = base or Policy.default(agent.session.home)
+        if base and getattr(base, "read_only", False):
+            policy = _safe_default_policy(Policy, agent.session.home, ui, network=base.network, extra_write=getattr(base, "extra_dirs", ()))
+        else:
+            policy = base or _safe_default_policy(Policy, agent.session.home, ui)
+    elif words in (["local", "net"], ["local", "nonet"]):
+        base = current if (current and not current.is_remote) else (saved if (saved and not saved.is_remote) else None)
+        policy = _safe_default_policy(
+            Policy,
+            agent.session.home,
+            ui,
+            network=(words[1] == "net"),
+            read_only=False,
+            extra_write=getattr(base, "extra_dirs", ()) if base else (),
+        )
+    elif words in (["read-only"], ["readonly"], ["ro"]):
+        base = current if (current and not current.is_remote) else (saved if (saved and not saved.is_remote) else None)
+        policy = _safe_default_policy(
+            Policy,
+            agent.session.home,
+            ui,
+            network=bool(base.network) if base else False,
+            read_only=True,
+            extra_write=getattr(base, "extra_dirs", ()) if base else (),
+        )
     elif words[0] in ("e2b", "daytona"):
         tmpl = raw_parts[1] if len(raw_parts) > 1 else ""
         policy = Policy.cloud(words[0], template=tmpl)
     elif words in (["net"], ["network"], ["--net"]):
-        base = current if (current and not current.is_remote) else (saved if (saved and not saved.is_remote) else Policy.default(agent.session.home))
-        policy = Policy(list(base.write), network=True)
+        base = current if (current and not current.is_remote) else (saved if (saved and not saved.is_remote) else _safe_default_policy(Policy, agent.session.home, ui))
+        policy = Policy(list(base.write), network=True, read_only=bool(getattr(base, "read_only", False)), extra_dirs=list(getattr(base, "extra_dirs", ())), home_dir=getattr(base, "home_dir", None))
     elif words in (["nonet"], ["no-net"], ["offline"]):
-        base = current if (current and not current.is_remote) else (saved if (saved and not saved.is_remote) else Policy.default(agent.session.home))
-        policy = Policy(list(base.write), network=False)
+        base = current if (current and not current.is_remote) else (saved if (saved and not saved.is_remote) else _safe_default_policy(Policy, agent.session.home, ui))
+        policy = Policy(list(base.write), network=False, read_only=bool(getattr(base, "read_only", False)), extra_dirs=list(getattr(base, "extra_dirs", ())), home_dir=getattr(base, "home_dir", None))
     elif len(words) == 2 and words[0] in ("net", "network") and words[1] in ("on", "off"):
-        base = current if (current and not current.is_remote) else (saved if (saved and not saved.is_remote) else Policy.default(agent.session.home))
-        policy = Policy(list(base.write), network=words[1] == "on")
+        base = current if (current and not current.is_remote) else (saved if (saved and not saved.is_remote) else _safe_default_policy(Policy, agent.session.home, ui))
+        policy = Policy(list(base.write), network=words[1] == "on", read_only=bool(getattr(base, "read_only", False)), extra_dirs=list(getattr(base, "extra_dirs", ())), home_dir=getattr(base, "home_dir", None))
     else:
-        return ui.warn("usage: /sandbox [on|off|net on|net off|e2b [TEMPLATE]|daytona [SNAPSHOT]|sync [PATH]|pull <REMOTE>]")
+        return ui.warn("usage: /sandbox [on|read-only|off|net on|net off|e2b [TEMPLATE]|daytona [SNAPSHOT]|sync [PATH]|pull <REMOTE>]")
     if policy is not None and not policy.is_remote and backend() is None:
         return ui.warn("no OS sandbox on this system (on Linux, install bubblewrap); try /sandbox e2b or /sandbox daytona")
     if policy == current:
@@ -2847,6 +2895,48 @@ def tools_slash_cmd(agent, ui, arg: str):
             ui.warn(f"tool import rejected{f' (`{name}`)' if name else ''}: {msg}")
         return
 
+    if sub == "history":
+        if len(rest) > 1:
+            return ui.warn("usage: /tools history [NAME]")
+        target = rest[0] if rest else None
+        if target and not target.isidentifier():
+            return ui.warn("usage: /tools history [NAME]")
+        entries = tb.history(target, limit=25)
+        if not entries:
+            return ui.dim(f"no tool history recorded{f' for `{target}`' if target else ''}")
+        return ui.say(_format_tool_history(entries))
+
+    if sub == "rollback":
+        if not rest or len(rest) > 2 or not rest[0].isidentifier():
+            return ui.warn("usage: /tools rollback NAME [VERSION]")
+        if not sync_permission(agent, ui):
+            return
+        if getattr(agent.policy, "read_only", False):
+            return ui.warn("cannot roll back tools in read-only sandbox; run /sandbox on first")
+        target = rest[0]
+        ver = None
+        if len(rest) == 2:
+            ver = _parse_tool_version(rest[1])
+            if ver is None:
+                return ui.warn("version must be a positive integer (e.g. `1` or `v1`)")
+        try:
+            with _busy(ui):
+                ui.event("working", ("Verifying rollback", target))
+                ok, msg = agent.session.rollback_tool(target, version=ver)
+        except Exception as e:
+            return ui.warn(f"rollback failed: {e}")
+        if ok:
+            if hasattr(agent.session, "_listing_cache"):
+                agent.session._listing_cache = None
+            agent.refresh_system(notice=f"rolled back tool `{target}`; updated version is loaded in Python")
+            refresh_subs = getattr(ui, "refresh_subs", None)
+            if callable(refresh_subs):
+                refresh_subs()
+            ui.say(msg)
+        else:
+            ui.warn(msg)
+        return
+
     if sub == "approve":
         if not rest or any(not n.isidentifier() for n in rest):
             return ui.warn("usage: /tools approve NAME [NAME...]")
@@ -2877,7 +2967,7 @@ def tools_slash_cmd(agent, ui, arg: str):
             refresh_subs()
         return ui.say("approved tool" + ("s" if len(approved_names) != 1 else "") + ": " + ", ".join(f"`{n}`" for n in approved_names))
 
-    ui.warn("usage: /tools [show NAME | test [NAME] | approve NAME | rm NAME | export NAME [PATH] [--force] | import PATH]")
+    ui.warn("usage: /tools [show NAME | test [NAME] | history [NAME] | rollback NAME [V] | approve NAME | rm NAME | export NAME [PATH] [--force] | import PATH]")
 
 
 def plan_cmd(agent, ui, arg: str):
@@ -3724,7 +3814,8 @@ def context_cmd(agent, ui):
     ui.say("\n".join(lines))
 
 
-def undo_cmd(agent, ui):
+def undo_cmd(agent, ui, arg=""):
+    to_draft = (arg or "").strip() == "--to-draft"
     info = agent.undo()
     if info is None:
         return ui.dim("nothing to undo")
@@ -3733,6 +3824,8 @@ def undo_cmd(agent, ui):
     preview = info["prompt"].splitlines()[0][:64] if info["prompt"] else ""
     summary = f"undid last turn ({preview!r} · removed {info['removed']} messages)"
     _replay_or_sync(agent, ui, header=summary)
+    if to_draft and info.get("prompt") and hasattr(ui, "set_draft"):
+        ui.set_draft(info["prompt"])
 
 
 def retry_cmd(agent, ui, arg=""):
@@ -3858,6 +3951,10 @@ def py_cmd(agent, ui, code):
         return
     t0 = time.monotonic()
     ui.event("working", f"/py {code[:48]}")
+    if hasattr(agent, "reset_llm_budget"):
+        agent.reset_llm_budget(None)
+    prev_allow = getattr(agent, "_allow_progress", False)
+    agent._allow_progress = True
     try:
         with _busy(ui):
             raw_out, submitted, value = agent.session.run(code)
@@ -3865,6 +3962,8 @@ def py_cmd(agent, ui, code):
         return ui.warn("py interrupted")
     except Exception as e:
         return ui.warn(f"py error: {type(e).__name__}: {e}")
+    finally:
+        agent._allow_progress = prev_allow
     dt_ms = int((time.monotonic() - t0) * 1000)
     out = (raw_out or "").rstrip("\n")
     if submitted:
@@ -4236,6 +4335,7 @@ def perf_text(agent):
     early_cuts = int(p.get("early_cuts", 0) or 0)
     spec_runs = int(p.get("spec_runs", 0) or 0)
     spec_saved = float(p.get("spec_saved_s", 0.0) or 0.0)
+    llm_calls = int(p.get("llm_calls", 0) or 0)
 
     tok_in = int(agent.total.get("in", 0) or 0)
     tok_cached = int(agent.total.get("cached", 0) or 0)
@@ -4265,7 +4365,8 @@ def perf_text(agent):
         f"code exec    {exec_str}",
         f"early cut    {'on' if early_on else 'off'} ({early_cuts} cut{'s' if early_cuts != 1 else ''})",
         f"speculative  {spec_detail}",
-        f"session I/O  {'async background' if getattr(agent, 'async_save', False) else 'sync'} · dirty-ns cache · {calls} model call{'s' if calls != 1 else ''}",
+        f"session I/O  {'async background' if getattr(agent, 'async_save', False) else 'sync'} · dirty-ns cache · {calls} model call{'s' if calls != 1 else ''}"
+        + (f" · {llm_calls} sub-llm" if llm_calls else ""),
     ]
     return "\n".join(rows)
 
@@ -4474,7 +4575,7 @@ def command(agent, ui, line):
     elif name == "/retry":
         retry_cmd(agent, ui, arg)
     elif name == "/undo":
-        undo_cmd(agent, ui)
+        undo_cmd(agent, ui, arg)
     elif name == "/clear":
         agent.clear()
         if hasattr(ui, "clear"):
@@ -5135,20 +5236,109 @@ def chat(agent, ui, on_start=None):
                 ui.warn(f"{type(e).__name__}: {e}")
 
 
-def goal_shot(agent, goal, rounds, as_json=False):
-    """waza --goal: the evidence goes to stdout when the goal is met; exit 1 when it isn't."""
+def _format_tool_history(entries: list[dict]) -> str:
+    lines = []
+    for rec in entries:
+        ts = str(rec.get("ts") or "")
+        act = str(rec.get("action") or "?")
+        tname = str(rec.get("name") or "?")
+        ver = f"v{rec.get('version')}" if rec.get("version") else ""
+        extra = f" (from v{rec['restored_from']})" if rec.get("restored_from") else ""
+        sha = str(rec.get("sha256") or "")[:8]
+        lines.append(f"  {ts}  {act:<8}  {tname:<20} {ver:<4}{extra}  {sha}")
+    return "\n".join(lines)
+
+
+def _parse_tool_version(raw: str) -> int | None:
+    m = re.fullmatch(r"[vV]?([1-9][0-9]*)", raw or "")
+    return int(m.group(1)) if m else None
+
+
+def _write_output_last_message(path_str: str | None, text: str) -> None:
+    if not path_str:
+        return
+    raw_dst = Path(path_str).expanduser()
+    # Reject symlinked target or any non-system symlinked parent directory (blocks sandboxed workspace symlink escape).
+    abs_dst = raw_dst if raw_dst.is_absolute() else (Path.cwd() / raw_dst)
+    system_links = {Path("/"), Path("/tmp"), Path("/var"), Path("/etc")}
+    for anc in (abs_dst, *abs_dst.parents):
+        if anc in system_links:
+            continue
+        if anc.is_symlink():
+            raise OSError(f"refusing to write --output-last-message through symlink: {anc}")
+    abs_dst.parent.mkdir(parents=True, exist_ok=True)
+    if abs_dst.parent.is_symlink():
+        raise OSError(f"refusing to write --output-last-message through symlink: {abs_dst.parent}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(abs_dst), flags, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def _read_piped_stdin(limit: int = 200_000) -> str:
+    """Read piped or file-redirected stdin context when non-interactive (skips TTYs and /dev/null)."""
+    import stat as _stat
+
+    if sys.stdin is None or sys.stdin.closed:
+        return ""
     try:
-        g = agent.pursue(goal, rounds=rounds)
+        if sys.stdin.isatty():
+            return ""
+    except (OSError, ValueError):
+        return ""
+    try:
+        fd = sys.stdin.fileno()
+    except (OSError, ValueError, AttributeError):
+        fd = None
+    if fd is not None:
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            return ""
+        if _stat.S_ISREG(st.st_mode):
+            if st.st_size == 0:
+                return ""
+        elif not _stat.S_ISFIFO(st.st_mode):
+            return ""
+    try:
+        raw = sys.stdin.read(limit + 1)
+    except OSError:
+        return ""
+    if not raw or not raw.strip():
+        return ""
+    if len(raw) > limit:
+        raw = raw[:limit] + f"\n[stdin truncated at {limit} chars]"
+    return raw
+
+
+def goal_shot(agent, goal, rounds, as_json=False, output_file: str | None = None, piped_stdin: str = ""):
+    """waza --goal: the evidence goes to stdout when the goal is met; exit 1 when it isn't."""
+    full_goal = f"{goal}\n\n<stdin>\n{piped_stdin.rstrip()}\n</stdin>" if piped_stdin else goal
+    try:
+        g = agent.pursue(full_goal, rounds=rounds)
     except KeyboardInterrupt:
         print("waza: interrupted", file=sys.stderr)
         return 130
     except Exception as e:
         print(f"waza: {type(e).__name__}: {e}{connect_hint(agent.model, e, 'waza connect')}", file=sys.stderr)
         return 1
+    last_msg = g.evidence if g.met else (g.left or "")
+    write_err: OSError | None = None
+    if output_file:
+        try:
+            _write_output_last_message(output_file, str(last_msg))
+        except OSError as e:
+            write_err = e
     if as_json:
         record = {"event": "goal_result", "met": g.met, "rounds": g.rounds, "evidence": g.evidence, "left": g.left}
         print(json.dumps(record, default=repr), flush=True)
+        if write_err is not None:
+            print(f"waza: failed to write {output_file}: {write_err}", file=sys.stderr)
+            return 1
         return 0 if g.met else 1
+    if write_err is not None:
+        print(f"waza: failed to write {output_file}: {write_err}", file=sys.stderr)
+        return 1
     if g.met:
         print(g.evidence)
         return 0
@@ -5156,7 +5346,7 @@ def goal_shot(agent, goal, rounds, as_json=False):
     return 1
 
 
-def one_shot(agent, prompt, as_json=False):
+def one_shot(agent, prompt, as_json=False, output_file: str | None = None, piped_stdin: str = ""):
     try:
         prompt, _, warnings, imgs = expand_at_mentions_full(prompt)
         for w in warnings:
@@ -5164,6 +5354,8 @@ def one_shot(agent, prompt, as_json=False):
                 print(json.dumps({"event": "warning", "data": w}), flush=True)
             else:
                 print(f"waza: {w}", file=sys.stderr)
+        if piped_stdin:
+            prompt = f"{prompt}\n\n<stdin>\n{piped_stdin.rstrip()}\n</stdin>"
         r = agent.run(prompt, images=imgs or None)
     except KeyboardInterrupt:
         print("waza: interrupted", file=sys.stderr)
@@ -5171,10 +5363,24 @@ def one_shot(agent, prompt, as_json=False):
     except Exception as e:
         print(f"waza: {type(e).__name__}: {e}{connect_hint(agent.model, e, 'waza connect')}", file=sys.stderr)
         return 1
+    rendered = None if r.answer is None else (r.answer if isinstance(r.answer, str) else json.dumps(r.answer, default=repr))
+    write_err: OSError | None = None
+    if output_file and (rendered is not None or r.completed):
+        try:
+            _write_output_last_message(output_file, "" if rendered is None else rendered)
+        except OSError as e:
+            write_err = e
     if as_json:
         print(json.dumps(result_record(r), default=repr), flush=True)
-    elif r.answer is not None:
-        print(r.answer if isinstance(r.answer, str) else json.dumps(r.answer, default=repr))
+        if write_err is not None:
+            print(f"waza: failed to write {output_file}: {write_err}", file=sys.stderr)
+            return 1
+    else:
+        if write_err is not None:
+            print(f"waza: failed to write {output_file}: {write_err}", file=sys.stderr)
+            return 1
+        if rendered is not None:
+            print(rendered)
     return 0 if r.completed else 1
 
 
@@ -5372,6 +5578,46 @@ def tools_cmd(args, home, policy=None, python=None, *, force=False):
         ok = tb.retire(rest[0])
         print(f"retired {rest[0]}" if ok else f"no tool named {rest[0]}", file=sys.stderr)
         return 0 if ok else 1
+    if cmd == "history":
+        if len(rest) > 1:
+            print("usage: waza tools history [NAME]", file=sys.stderr)
+            return 1
+        target = rest[0] if rest else None
+        if target and not target.isidentifier():
+            print(f"{target!r} is not a tool name", file=sys.stderr)
+            return 1
+        entries = tb.history(target, limit=30)
+        if not entries:
+            print(f"no tool history recorded{f' for {target}' if target else ''}")
+            return 0
+        print(_format_tool_history(entries))
+        return 0
+    if cmd == "rollback" and rest:
+        if len(rest) > 2:
+            print("usage: waza tools rollback NAME [VERSION]", file=sys.stderr)
+            return 1
+        target = rest[0]
+        if not target.isidentifier():
+            print(f"{target!r} is not a tool name", file=sys.stderr)
+            return 1
+        if getattr(policy, "read_only", False):
+            print("cannot roll back tools in read-only sandbox; drop --sandbox read-only", file=sys.stderr)
+            return 1
+        ver = None
+        if len(rest) == 2:
+            ver = _parse_tool_version(rest[1])
+            if ver is None:
+                print("version must be a positive integer (e.g. 1 or v1)", file=sys.stderr)
+                return 1
+        from .agent import BUILTIN, open_session
+
+        session = open_session(home, dict(BUILTIN), 600, policy, python)
+        try:
+            ok, msg = session.rollback_tool(target, version=ver)
+        finally:
+            session.close()
+        print(msg, file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 1
     if cmd == "test":
         from .agent import BUILTIN, open_session
 
@@ -5434,8 +5680,11 @@ def main(argv=None, *, _handoff_done=False):
     p.add_argument("--max-turns", type=int, default=100, help="model turns per task (default 100)")
     p.add_argument("--python", help="interpreter sandboxed code runs under (default: the project's .venv or active virtualenv)")
     p.add_argument("--net", action="store_true", help="let local sandboxed code use the network")
-    p.add_argument("--sandbox", choices=("local", "e2b", "daytona", "off"), default=None, help="sandbox backend: local OS, e2b, daytona, or off (env: WAZA_SANDBOX)")
+    p.add_argument("--sandbox", choices=("local", "read-only", "e2b", "daytona", "off"), default=None, help="sandbox backend: local OS, read-only OS, e2b, daytona, or off (env: WAZA_SANDBOX)")
     p.add_argument("--sandbox-template", default=None, help="custom E2B template or Daytona snapshot/image (env: WAZA_SANDBOX_TEMPLATE)")
+    p.add_argument("--add-dir", action="append", default=[], metavar="DIR", help="grant local sandbox write access to an extra directory outside the workspace (repeatable)")
+    p.add_argument("-o", "--output-last-message", metavar="FILE", help="with -p or --goal: write the final answer to FILE (works alongside --json)")
+    p.add_argument("--ephemeral", action="store_true", help="do not persist session history or log.jsonl to disk")
     p.add_argument("--no-sandbox", action="store_true", help="run code in waza's own process, with your permissions")
     p.add_argument("--home", help="where tools and the log live (default ./.waza if present, else ~/.waza)")
     p.add_argument("--force", action="store_true", help="with `tools export`: overwrite an existing file")
@@ -5470,7 +5719,7 @@ def main(argv=None, *, _handoff_done=False):
             return 1
         os.chdir(wt_path)
         wt_notice = f"{'created' if wt_created else 'using'} git worktree `{wt_branch}` at {tilde(wt_path)}"
-    if a.command[:1] == ["tools"] and a.command[1:2] not in (["test"], ["import"]):
+    if a.command[:1] == ["tools"] and a.command[1:2] not in (["test"], ["import"], ["rollback"]):
         return tools_cmd(a.command[1:], home, force=a.force)
     policy = None
     saved_bypass_policy = None
@@ -5488,10 +5737,15 @@ def main(argv=None, *, _handoff_done=False):
         from .sandbox import Policy, backend
 
         if backend():
+            try:
+                local_pol = Policy.default(home, network=a.net, read_only=(sb_choice == "read-only"), extra_write=a.add_dir)
+            except ValueError as e:
+                print(f"waza: --add-dir: {e}", file=sys.stderr)
+                return 1
             if a.bypass:
-                saved_bypass_policy = Policy.default(home, network=a.net)
+                saved_bypass_policy = local_pol
             else:
-                policy = Policy.default(home, network=a.net)
+                policy = local_pol
         elif not a.bypass:
             print(
                 "waza: no OS sandbox on this system (on Linux, install bubblewrap); code runs in waza's own process (or pass --sandbox e2b|daytona)",
@@ -5510,10 +5764,21 @@ def main(argv=None, *, _handoff_done=False):
         return serve(home, policy, python)
     if a.command:
         p.error(f"unknown command {a.command[0]!r}")
+    if a.prompt is not None and a.goal is not None:
+        p.error("use either -p/--prompt or --goal, not both")
+    if a.add_dir and sb_choice in ("off", "read-only", "e2b", "daytona"):
+        print(f"waza: --add-dir ignored with --sandbox {sb_choice}", file=sys.stderr)
+    piped_stdin = ""
     if a.prompt == "-":
         a.prompt = sys.stdin.read()
+    elif a.goal == "-":
+        a.goal = sys.stdin.read()
+    elif a.prompt is not None or a.goal is not None:
+        piped_stdin = _read_piped_stdin()
 
     headless = a.prompt is not None or a.goal is not None
+    if a.output_last_message and not headless:
+        print("waza: -o/--output-last-message applies only with -p or --goal", file=sys.stderr)
     tui_mode = (a.tui or os.environ.get("WAZA_TUI") or "nsh").strip().lower()
     interactive_tty = not headless and sys.stdin.isatty() and sys.stdout.isatty() and not a.plain
     want_nsh = interactive_tty and tui_mode in ("nsh", "auto")
@@ -5522,7 +5787,7 @@ def main(argv=None, *, _handoff_done=False):
     elif interactive_tty and not want_nsh:
         from .tui import Tui
 
-        ui = Tui(home)
+        ui = Tui(home, ephemeral=a.ephemeral)
     else:
         ui = Ui(sys.stderr if headless else sys.stdout)
     events = ui.event
@@ -5562,6 +5827,7 @@ def main(argv=None, *, _handoff_done=False):
             check_done=a.prompt is not None,  # nobody is there to say "keep going"; --goal has its own check
             python=python,
             defer_worker=True,
+            ephemeral=a.ephemeral,
         )
     except ImportError as e:
         print(f"waza: {e.name} is not installed; pip install {e.name}", file=sys.stderr)
@@ -5613,9 +5879,9 @@ def main(argv=None, *, _handoff_done=False):
 
             on_start = _on_start
         if a.goal is not None:
-            return goal_shot(agent, a.goal, a.rounds, a.json)
+            return goal_shot(agent, a.goal, a.rounds, a.json, output_file=a.output_last_message, piped_stdin=piped_stdin)
         if a.prompt is not None:
-            return one_shot(agent, a.prompt, a.json)
+            return one_shot(agent, a.prompt, a.json, output_file=a.output_last_message, piped_stdin=piped_stdin)
         if want_nsh:
             from . import nsh_host
 
@@ -5627,7 +5893,7 @@ def main(argv=None, *, _handoff_done=False):
             # Seamless fallback to classic prompt_toolkit TUI if nsh-tui-host is unavailable.
             from .tui import Tui
 
-            fallback_ui = Tui(home)
+            fallback_ui = Tui(home, ephemeral=a.ephemeral)
             if a.bypass:
                 fallback_ui.permission = "bypass"
             else:

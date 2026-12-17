@@ -2,6 +2,26 @@
 
 All notable changes to **waza** are documented here and published to the [GitHub Pages changelog](https://jianbo27.github.io/waza/changelog.html).
 
+## [0.0.0.5] - 2026-12-16
+
+### Added
+- **Live mid-turn steering & progress**: in the default `nsh` TUI, typing a non-slash/`!` prompt and pressing `Enter` while a task is running steers the active turn at the next safe step (while `/cmd` and `!cmd` queue cleanly); long `sh()` commands stream throttled live output lines alongside the current step number in the working strip; double-`Esc` when idle with an empty composer undoes the last turn and restores its prompt for editing.
+- **AST approval risk summaries & guided declines**: approval prompts in both TUIs display a static AST risk/intent summary (`low`/`medium`/`high` with tags such as `edits files`, `runs shell`, `sub-llm`, or `destructive`) and support `[f] guide` to decline a block with inline instructions to the model.
+- **Native RLM sub-inference (`llm()`)**: new stateless, budget-bounded host tool `llm(prompt, context=None, *, as_json=False)` runs sub-inferences over explicit context (great with `parallel()`) without polluting the main conversation or prompt cache, with context-first prefix caching, 1-shot JSON repair, and configurable per-task limits (`WAZA_LLM_MAX_CALLS`, `WAZA_LLM_MAX_TOKENS`).
+- **Retained clipped outputs (`read_output()`)**: clipped code-block outputs stay in a bounded in-memory ring buffer (16 entries, 2M chars/entry, 8M chars total) so the model can paginate or regex-search long logs via `read_output(id, start, lines, grep=...)` without re-running commands.
+- **Tool mutation journal & verified rollback**: every `make_tool`, update, retirement, and rollback records a versioned snapshot under `tools/.history/` and appends to `tools/history.jsonl`; `waza tools history [NAME]`, `waza tools rollback NAME [VERSION]`, `/tools history`, and `/tools rollback` verify candidate snapshots in a fresh sandbox namespace before restoring (including retired tools and cloud sandboxes).
+- **Read-only sandbox, extra dirs & scripting flags**: added OS-enforced `--sandbox read-only` / `/sandbox read-only`, `--add-dir DIR` (repeatable), `-o` / `--output-last-message FILE`, `--ephemeral` (skips sessions, `log.jsonl`, `tools/index.json`, and interactive `history`), piped stdin context alongside `-p` / `--goal`, and global (`~/.config/waza/{WAZA,AGENTS}.md`) + per-directory `*.override.md` instruction hierarchy.
+
+### Security
+- **Sanitized host-tool exceptions across the worker pipe**: `WorkerSession._serve()` and `llm()` scrub arbitrary third-party SDK exception objects before crossing back into the sandboxed worker so provider request/response headers (`x-api-key`, `Authorization`) can never leak into sandboxed code.
+- **Hardened tool rollback**: `Toolbox.rollback()` verifies snapshot SHA-256 digests and rejects symlinks before executing tests, and refuses unapproved snapshots when running outside the sandbox (`approved_only=True`).
+- **Tighter read-only & output-path isolation**: macOS Seatbelt `read-only` mode omits `/private/tmp` (leaving only the worker's private `TMPDIR` writable, blocking ancestor rename and external `/tmp` home writes); Linux `bwrap` read-only mode mounts `/tmp`-resident workspaces and homes read-only; `-o` / `--output-last-message` rejects symlinked parent directories and writes with `O_NOFOLLOW`.
+
+### Improved & Fixed
+- **Upgraded `longbridge/nsh` TUI to `v0.10.0`**: upgraded pinned `nsh` runtime, embedded release bundle, and CI `tui` job (`nsh check`, bundle freshness, and `nsh test` with SHA-256 verification), fixed controlled `<Input>` clearing on `nsh 0.10.0`, eliminated mid-stream interjection duplication, fixed narrow-terminal status rail overflow, and added compact `sandbox · ro` rail labels.
+- **Smarter `edit()`**: preserves LF/CRLF line endings on single-match edits, tolerates unique trailing-whitespace differences, reports exact ambiguity counts, and includes a line-numbered closest-match excerpt on mismatch.
+- **Non-blocking `sh()` progress & concurrency fixes**: rewrote live `sh()` progress streaming with a single-threaded `selectors` loop so detached background children cannot deadlock past `timeout`; fixed Classic TUI concurrent `progress`/stream `Rich.Live` teardown races; synchronized Anthropic/OpenAI capability downgrades across parallel `llm()` threads; and added `Esc` / `Ctrl+Y` block copy bindings in Classic TUI confirmations.
+
 ## [0.0.0.4] - 2026-12-13
 
 ### Upgrade notes

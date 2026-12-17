@@ -7,6 +7,7 @@ All public symbols are re-exported by `waza.agent`.
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import functools
 import itertools
@@ -60,10 +61,11 @@ def clean_output(text: str) -> str:
 class _Block:
     """A block being run. sh() commands started for it, in its own thread or in its parallel() threads, carry it."""
 
-    __slots__ = ("cancelled",)
+    __slots__ = ("cancelled", "on_progress")
 
-    def __init__(self):
+    def __init__(self, on_progress=None):
         self.cancelled = False
+        self.on_progress = on_progress
 
 
 _BLOCK: contextvars.ContextVar[_Block | None] = contextvars.ContextVar("waza_block", default=None)
@@ -97,6 +99,146 @@ def cancel_sh(block):
             _kill_group(p)
 
 
+def _sh_communicate_progress(p, timeout, on_progress, kill_fn, block=None):
+    """Drain binary stdout/stderr via non-blocking selector while emitting throttled live progress lines.
+
+    Never spawns threads blocked in TextIOWrapper.readline(), so detached background children inheriting
+    stdout/stderr can never deadlock sh() past its timeout or pipe.close().
+    """
+    import codecs
+    import selectors
+    import subprocess
+    import time
+
+    cap_chars = 4_000_000
+    out_chunks: list[str] = []
+    err_chunks: list[str] = []
+    out_len = 0
+    err_len = 0
+    dec_out = codecs.getincrementaldecoder("utf-8")("replace")
+    dec_err = codecs.getincrementaldecoder("utf-8")("replace")
+    last_emit = 0.0
+
+    def _emit_line(chunk: str):
+        nonlocal last_emit
+        now = time.monotonic()
+        if now - last_emit < 0.2:
+            return
+        cleaned = _ANSI_ESCAPE.sub("", chunk).replace("\r\n", "\n")
+        if "\r" in cleaned:
+            cleaned = cleaned.rsplit("\r", 1)[-1]
+        line = ""
+        for part in reversed(cleaned.splitlines()):
+            s = part.strip()
+            if s:
+                line = s
+                break
+        if line:
+            last_emit = now
+            try:
+                on_progress(line[:120])
+            except Exception:
+                pass
+
+    sel = selectors.DefaultSelector()
+    streams: dict[int, tuple[str, Any]] = {}
+    for kind, pipe in (("out", p.stdout), ("err", p.stderr)):
+        if pipe is not None:
+            fd = pipe.fileno()
+            os.set_blocking(fd, False)
+            sel.register(fd, selectors.EVENT_READ, kind)
+            streams[fd] = (kind, pipe)
+
+    deadline = (time.monotonic() + timeout) if timeout is not None else None
+    post_exit_deadline: float | None = None
+    timed_out = False
+    try:
+        while sel.get_map():
+            if block is not None and block.cancelled:
+                kill_fn()
+                break
+            now = time.monotonic()
+            if deadline is not None and now >= deadline:
+                timed_out = True
+                kill_fn()
+                try:
+                    p.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+                break
+            if p.poll() is not None:
+                if post_exit_deadline is None:
+                    post_exit_deadline = now + 0.15
+                elif now >= post_exit_deadline:
+                    break
+            wait_s = 0.1
+            if deadline is not None:
+                wait_s = min(wait_s, max(0.0, deadline - now))
+            if post_exit_deadline is not None:
+                wait_s = min(wait_s, max(0.0, post_exit_deadline - now))
+            try:
+                events = sel.select(timeout=wait_s)
+            except InterruptedError:
+                continue
+            for key, _ in events:
+                fd = key.fd
+                kind = key.data
+                try:
+                    raw = os.read(fd, 65536)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    raw = b""
+                if not raw:
+                    with contextlib.suppress(Exception):
+                        sel.unregister(fd)
+                    continue
+                dec = dec_out if kind == "out" else dec_err
+                text_part = dec.decode(raw)
+                if text_part:
+                    if kind == "out":
+                        if out_len < cap_chars:
+                            rem = cap_chars - out_len
+                            piece = text_part if len(text_part) <= rem else text_part[:rem]
+                            out_chunks.append(piece)
+                            out_len += len(piece)
+                    else:
+                        if err_len < cap_chars:
+                            rem = cap_chars - err_len
+                            piece = text_part if len(text_part) <= rem else text_part[:rem]
+                            err_chunks.append(piece)
+                            err_len += len(piece)
+                    if text_part.strip():
+                        _emit_line(text_part)
+        # Flush incremental UTF-8 decoders.
+        for dec, chunks, cur_len in ((dec_out, out_chunks, out_len), (dec_err, err_chunks, err_len)):
+            tail = dec.decode(b"", final=True)
+            if tail and cur_len < cap_chars:
+                chunks.append(tail[: cap_chars - cur_len])
+        if not timed_out and p.poll() is None:
+            rem_wait = max(0.0, deadline - time.monotonic()) if deadline is not None else None
+            try:
+                p.wait(timeout=rem_wait)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                kill_fn()
+                try:
+                    p.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+    except BaseException:
+        kill_fn()
+        try:
+            p.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+    finally:
+        with contextlib.suppress(Exception):
+            sel.close()
+    return "".join(out_chunks), "".join(err_chunks), timed_out
+
+
 def sh(cmd, timeout=600, raw=False):
     """Run a shell command and return its output (stdout, then stderr), with the exit code if it failed."""
     import subprocess
@@ -104,14 +246,16 @@ def sh(cmd, timeout=600, raw=False):
     block = _BLOCK.get()
     if block is not None and block.cancelled:
         raise KeyboardInterrupt  # the block this runs for was interrupted
+    progress_cb = block.on_progress if block is not None else None
+    use_selector = progress_cb is not None and os.name != "nt"
     p = subprocess.Popen(
         cmd,
         shell=True,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
-        errors="replace",
+        text=not use_selector,
+        errors=None if use_selector else "replace",
         start_new_session=(os.name != "nt"),
     )
     def _kill():
@@ -122,12 +266,20 @@ def sh(cmd, timeout=600, raw=False):
             _ACTIVE_SH_PROCS[p] = block
             if block is not None and block.cancelled:  # interrupted while this one started
                 _kill_group(p)
-        stdout, stderr = p.communicate(timeout=timeout)
+        if use_selector:
+            stdout, stderr, timed_out = _sh_communicate_progress(p, timeout, progress_cb, _kill, block=block)
+            if timed_out:
+                partial = (stdout + stderr).rstrip()
+                if not raw:
+                    partial = clean_output(partial)
+                return Text(f"{partial}\n[stopped after {timeout}s]".lstrip())
+        else:
+            stdout, stderr = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         _kill()
         try:
             stdout, stderr = p.communicate(timeout=2)
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, ValueError, OSError):
             stdout, stderr = "", ""
             try:
                 p.wait(timeout=1)
@@ -218,6 +370,95 @@ def read(path, start=1, lines=400):
     return Text(body + (f"\n[{more} more lines; read({path!r}, {start + len(shown)}) for the next ones]" if more > 0 else ""))
 
 
+def _closest_edit_hint(text: str, old: str) -> str:
+    """Find the closest line-window match in `text` to help the model self-correct a failed edit() without re-reading."""
+    import difflib
+
+    file_lines = text.splitlines()
+    old_lines = old.splitlines()
+    n_file, n_old = len(file_lines), len(old_lines)
+    if not file_lines or not old_lines or n_file > 15_000 or n_old > 200 or n_old > n_file:
+        return ""
+    file_norm = [ln.strip() for ln in file_lines]
+    old_norm = [ln.strip() for ln in old_lines]
+    old_joined = "\n".join(old_norm)
+    if not old_joined:
+        return ""
+    # Pick the longest non-empty line in `old` as a fast anchor to avoid scanning every window of large files.
+    anchor_idx = max(range(n_old), key=lambda i: len(old_norm[i]))
+    anchor = old_norm[anchor_idx]
+    candidate_starts: set[int] = set()
+    if len(anchor) >= 4:
+        for i, ln in enumerate(file_norm):
+            if anchor in ln or (len(ln) >= 4 and ln in anchor):
+                st = max(0, min(n_file - n_old, i - anchor_idx))
+                candidate_starts.add(st)
+    if not candidate_starts and n_file <= 1200:
+        # Small file fallback: check windows whose first or anchor line has decent quick similarity.
+        sm = difflib.SequenceMatcher(None, anchor, "")
+        for i, ln in enumerate(file_norm):
+            sm.set_seq2(ln)
+            if sm.quick_ratio() >= 0.55:
+                candidate_starts.add(max(0, min(n_file - n_old, i - anchor_idx)))
+    if not candidate_starts:
+        return ""
+    best_ratio = 0.0
+    best_start = -1
+    for st in sorted(candidate_starts)[:64]:
+        cand = "\n".join(file_norm[st : st + n_old])
+        ratio = difflib.SequenceMatcher(None, old_joined, cand).ratio()
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_start = st
+    if best_ratio < 0.55 or best_start < 0:
+        return ""
+    show_n = min(n_old, 8)
+    end_ln = best_start + show_n
+    width = len(str(end_ln))
+    excerpt = "\n".join(f"{ln_no:>{width}}  {file_lines[ln_no - 1]}" for ln_no in range(best_start + 1, end_ln + 1))
+    more = f"\n… (+{n_old - show_n} more lines)" if n_old > show_n else ""
+    return f"\nclosest match around line {best_start + 1} ({int(best_ratio * 100)}% similar):\n{excerpt}{more}"
+
+
+def _split_lines_strict(s: str) -> list[str]:
+    """Split strictly on \\n (preserving \\r\\n / \\n line endings; never splitting on \\f, \\v, \\u2028, etc.)."""
+    return [part for part in re.split(r"(?<=\n)", s) if part]
+
+
+def _find_rstrip_unique(text: str, old: str) -> tuple[int, int, int, int] | None:
+    """Match `old` line-by-line ignoring trailing spaces/tabs. Returns (start_idx, end_idx, line_no, count)."""
+    if not old.strip():
+        return None
+    file_raw = _split_lines_strict(text)
+    old_lines = _split_lines_strict(old)
+    n_old = len(old_lines)
+    if not file_raw or not n_old or n_old > len(file_raw):
+        return None
+    file_norm = [ln.rstrip(" \t\r\n") for ln in file_raw]
+    old_norm = [ln.rstrip(" \t\r\n") for ln in old_lines]
+    first = old_norm[0]
+    matches: list[int] = []
+    for i in range(len(file_norm) - n_old + 1):
+        if file_norm[i] == first and file_norm[i : i + n_old] == old_norm:
+            matches.append(i)
+    if not matches:
+        return None
+    if len(matches) > 1:
+        return (-1, -1, matches[0] + 1, len(matches))
+    i = matches[0]
+    start_idx = sum(len(ln) for ln in file_raw[:i])
+    span_len = sum(len(ln) for ln in file_raw[i : i + n_old])
+    end_idx = start_idx + span_len
+    if not old.endswith("\n"):
+        # Preserve the final matched line's line ending when `old` did not include a trailing newline.
+        last_raw = file_raw[i + n_old - 1]
+        if last_raw.endswith("\r\n"):
+            end_idx -= 2
+        elif last_raw.endswith("\n"):
+            end_idx -= 1
+    return (start_idx, end_idx, i + 1, 1)
+
+
 def edit(path, old, new, count=1):
     """Replace old with new in a file. old must occur exactly count times (count=0: every occurrence, at least one)."""
     with open(path, encoding="utf-8", newline="") as f:  # keep the file's own line endings
@@ -225,8 +466,67 @@ def edit(path, old, new, count=1):
     if not old:
         raise ValueError(f"{path}: the text to replace was not found; read() the file and copy it exactly")
     pos = text.find(old)
+    if pos == -1 and count == 1:
+        # Tolerate LF <-> CRLF mismatch on single-match edits, preserving the file's line endings.
+        if "\r\n" not in old and "\n" in old and "\r\n" in text:
+            old_crlf = old.replace("\n", "\r\n")
+            cpos = text.find(old_crlf)
+            if cpos != -1:
+                second = text.find(old_crlf, cpos + len(old_crlf))
+                if second != -1:
+                    found = 2 + text.count(old_crlf, second + len(old_crlf))
+                    raise ValueError(
+                        f"{path}: the text occurs {found} times, not 1; add context to make it unique, or pass count={found}"
+                    )
+                new_crlf = new.replace("\r\n", "\n").replace("\n", "\r\n")
+                line = text.count("\n", 0, cpos) + 1
+                text = text[:cpos] + new_crlf + text[cpos + len(old_crlf) :]
+                with open(path, "w", encoding="utf-8", newline="") as f:
+                    f.write(text)
+                return Text(f"{path}: replaced 1 occurrence(s), the first on line {line}")
+        elif "\r\n" in old and "\r\n" not in text:
+            old_lf = old.replace("\r\n", "\n")
+            lpos = text.find(old_lf)
+            if lpos != -1:
+                second = text.find(old_lf, lpos + len(old_lf))
+                if second != -1:
+                    found = 2 + text.count(old_lf, second + len(old_lf))
+                    raise ValueError(
+                        f"{path}: the text occurs {found} times, not 1; add context to make it unique, or pass count={found}"
+                    )
+                new_lf = new.replace("\r\n", "\n")
+                line = text.count("\n", 0, lpos) + 1
+                text = text[:lpos] + new_lf + text[lpos + len(old_lf) :]
+                with open(path, "w", encoding="utf-8", newline="") as f:
+                    f.write(text)
+                return Text(f"{path}: replaced 1 occurrence(s), the first on line {line}")
+        # Tolerate trailing whitespace differences on single-match edits only when strictly unique.
+        fuzzy = _find_rstrip_unique(text, old)
+        if fuzzy is not None:
+            s_idx, e_idx, line, found_n = fuzzy
+            if found_n > 1:
+                raise ValueError(
+                    f"{path}: the text occurs {found_n} times (ignoring trailing whitespace), not 1; add context to make it unique"
+                )
+            matched_span = text[s_idx:e_idx]
+            if "\n" in matched_span:
+                span_crlf = "\r\n" in matched_span
+            elif text[e_idx : e_idx + 2] == "\r\n":
+                span_crlf = True
+            elif text[e_idx : e_idx + 1] == "\n":
+                span_crlf = False
+            else:
+                crlf_n = text.count("\r\n")
+                lf_n = text.count("\n") - crlf_n
+                span_crlf = crlf_n > lf_n
+            rep = new.replace("\r\n", "\n").replace("\n", "\r\n") if span_crlf else new.replace("\r\n", "\n")
+            text = text[:s_idx] + rep + text[e_idx:]
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+            return Text(f"{path}: replaced 1 occurrence(s), the first on line {line}")
     if pos == -1:
-        raise ValueError(f"{path}: the text to replace was not found; read() the file and copy it exactly")
+        hint = _closest_edit_hint(text, old)
+        raise ValueError(f"{path}: the text to replace was not found; read() the file and copy it exactly{hint}")
     if count == 1:
         second = text.find(old, pos + len(old))
         if second != -1:
@@ -657,6 +957,7 @@ class Session:
         self.repl.ns["find_tools"] = self.find_tools
         self.new = []  # tools made in this session
         self.on_make = None
+        self.on_progress = None
         self.transcript = []  # messages that left an agent's conversation; `transcript` in the namespace
 
     @property
@@ -683,7 +984,20 @@ class Session:
 
     def own(self):
         """Names in the namespace that waza put there."""
-        return {*self.host, *self.made, "make_tool", "find_tools", "submit", "transcript", "parallel", "bg", "jobs", "wait", "cancel_job"}
+        return {
+            *self.host,
+            *self.made,
+            "make_tool",
+            "find_tools",
+            "submit",
+            "transcript",
+            "parallel",
+            "bg",
+            "jobs",
+            "wait",
+            "cancel_job",
+            "read_output",
+        }
 
     def inventory(self):
         """What the namespace holds, besides waza's own names."""
@@ -793,7 +1107,7 @@ class Session:
 
     def run(self, code):
         """Run a block. Returns (output, submitted, value)."""
-        prev, self.block = self.block, _Block()
+        prev, self.block = self.block, _Block(on_progress=self.on_progress)
         token = _BLOCK.set(self.block)
         try:
             return self.repl.run(code), False, None
@@ -850,6 +1164,15 @@ class Session:
                 continue
             out.append((n, self.toolbox.check(n, src, _names=names)))
         return out
+
+    def rollback_tool(self, name, version=None):
+        """Restore a previous verified snapshot of a tool and reload it into the live namespace."""
+        ok, msg = self.toolbox.rollback(name, version=version)
+        if ok:
+            self.repl.sources.pop(name, None)
+            loaded = self.toolbox.load(self.repl.ns, name)
+            self.made.update(loaded)
+        return ok, msg
 
     def snapshot(self):
         """The namespace as a blob that restore() takes: imported modules, functions defined here and picklable values.

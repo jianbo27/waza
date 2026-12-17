@@ -63,7 +63,7 @@ def register(filename, code):
 class _LockedBuffer(io.TextIOBase):
     """Thread-safe in-memory text sink for concurrent print() output."""
 
-    def __init__(self, cap=200_000):
+    def __init__(self, cap=2_000_000):
         self._lock = threading.Lock()
         self._chunks: list[str] = []
         self._size = 0
@@ -235,6 +235,7 @@ class Repl:
         self.ns["jobs"] = self.jobs
         self.ns["wait"] = self.wait
         self.ns["cancel_job"] = self.cancel_job
+        self.ns["read_output"] = self.read_output
         self.sources = {}  # name -> source of the latest top-level def
         self.timeout, self.limit = timeout, limit
         self.error = None  # the exception the last block raised, if any
@@ -245,6 +246,10 @@ class Repl:
         self._pool: ThreadPoolExecutor | None = None
         self._jobs: dict[int, Job] = {}
         self._job_seq = 0
+        self._clipped: dict[int, str] = {}
+        self._clipped_seq = 0
+        self._clipped_total_chars = 0
+        self._last_clipped_id: int | None = None
         self._lock = threading.Lock()
         self._bg_streams_wanted = False
         self._orig_streams: tuple[Any, Any] | None = None
@@ -252,6 +257,95 @@ class Repl:
         self._cached_out: tuple[Any, _ContextStream] | None = None
         self._cached_err: tuple[Any, _ContextStream] | None = None
         self._linecache_keys: deque[tuple[str, Any]] = deque(maxlen=256)
+
+    def _format_clipped(self, text: str, oid: int, stored: str) -> str:
+        head = max(1, self.limit // 2)
+        tail = self.limit - head
+        total_lines = stored.count("\n") + 1
+        trunc = "+" if len(text) > len(stored) else ""
+        note = f"\n… [{len(text) - self.limit} chars clipped; output #{oid} ({total_lines}{trunc}L) — read_output({oid})] …\n"
+        return text[:head] + note + (text[-tail:] if tail else "")
+
+    def save_clipped(self, text: str) -> str:
+        """Return text clipped to self.limit, retaining the full unclipped output in a bounded ring buffer."""
+        if not self.limit or self.limit <= 0 or len(text) <= self.limit:
+            return text
+        stored = text[:2_000_000]
+        with self._lock:
+            self._clipped_seq += 1
+            oid = self._clipped_seq
+            self._clipped[oid] = stored
+            self._clipped_total_chars += len(stored)
+            while len(self._clipped) > 16 or (len(self._clipped) > 1 and self._clipped_total_chars > 8_000_000):
+                oldest_id = next(iter(self._clipped))
+                removed = self._clipped.pop(oldest_id)
+                self._clipped_total_chars = max(0, self._clipped_total_chars - len(removed))
+            self._last_clipped_id = oid
+        return self._format_clipped(text, oid, stored)
+
+    def combine_captured(self, captured: str, out: str) -> str:
+        """Merge raw fd-captured output with the last block's Python output without double-clipping."""
+        with self._lock:
+            oid = self._last_clipped_id
+            prev_raw = self._clipped.get(oid) if oid is not None else None
+        if oid is not None and prev_raw is not None:
+            merged = f"{captured}\n{prev_raw}"
+            stored = merged[:2_000_000]
+            with self._lock:
+                old_len = len(self._clipped.get(oid, ""))
+                self._clipped[oid] = stored
+                self._clipped_total_chars = max(0, self._clipped_total_chars - old_len) + len(stored)
+                while len(self._clipped) > 16 or (len(self._clipped) > 1 and self._clipped_total_chars > 8_000_000):
+                    oldest_id = next(iter(self._clipped))
+                    if oldest_id == oid:
+                        break
+                    removed = self._clipped.pop(oldest_id)
+                    self._clipped_total_chars = max(0, self._clipped_total_chars - len(removed))
+            if not self.limit or self.limit <= 0 or len(merged) <= self.limit:
+                return merged
+            return self._format_clipped(merged, oid, stored)
+        return self.save_clipped(captured if out == "(no output)" else f"{captured}\n{out}")
+
+    def read_output(self, id=None, start=1, lines=200, grep=None) -> Text:
+        """Inspect or regex-search a retained clipped block output by ID (default: latest) without re-running commands."""
+        import re
+
+        with self._lock:
+            if not self._clipped:
+                return Text("(no clipped outputs retained)")
+            oid = max(self._clipped) if id is None else int(id)
+            raw = self._clipped.get(oid)
+            avail = sorted(self._clipped)
+        if raw is None:
+            raise KeyError(f"no retained output #{oid} (available: {avail})")
+        all_lines = raw.splitlines()
+        total = len(all_lines)
+        if grep:
+            try:
+                pat = re.compile(str(grep), re.IGNORECASE)
+            except re.error:
+                pat = re.compile(re.escape(str(grep)), re.IGNORECASE)
+            hits: list[str] = []
+            extra = 0
+            cap = max(1, int(lines))
+            for idx, ln in enumerate(all_lines, 1):
+                if pat.search(ln):
+                    if len(hits) < cap:
+                        hits.append(f"{idx}: {ln}")
+                    else:
+                        extra += 1
+            if not hits:
+                return Text(f"(output #{oid}: no lines matching {grep!r} across {total} lines)")
+            tail = f"\n… (+{extra} more matches in output #{oid})" if extra else ""
+            return Text("\n".join(hits) + tail)
+        st = max(1, int(start))
+        want = max(0, int(lines))
+        shown = all_lines[st - 1 : st - 1 + want]
+        width = len(str(st + len(shown)))
+        body = "\n".join(f"{n:>{width}}  {ln}" for n, ln in enumerate(shown, st))
+        more = total - (st - 1 + len(shown))
+        suffix = f"\n[{more} more lines; read_output({oid}, {st + len(shown)}) for the next ones]" if more > 0 else ""
+        return Text(body + suffix)
 
     def _register_block(self, filename: str, code: str) -> None:
         if len(self._linecache_keys) == self._linecache_keys.maxlen:
@@ -765,9 +859,10 @@ class Repl:
         """
         self.blocks += 1
         self.error = None
+        self._last_clipped_id = None
         filename = filename or f"<block {self.blocks}>"
         out = _LockedBuffer()
-        trailer: list[str] = []  # final expr / Timeout / traceback appended outside the 200k print cap
+        trailer: list[str] = []  # final expr / Timeout / traceback appended outside the print buffer cap
         prev_defs = None
         prev_sources = None
         registered = False
@@ -876,7 +971,7 @@ class Repl:
             text = f"{body}\n{tail}" if body else tail
         else:
             text = body
-        return clip(text.strip() or "(no output)", self.limit)
+        return self.save_clipped(text.strip() or "(no output)")
 
     def _rollback_sources(self, prev_defs, prev_sources):
         for name, old_obj in prev_defs.items():

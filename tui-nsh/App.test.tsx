@@ -2,7 +2,7 @@ import { expect, open, test } from "nsh/test";
 
 test("renders waza nsh TUI banner, status rail, and clears composer on submit", async () => {
   const app = await open("./App.tsx");
-  await app.waitFor("waza 0.0.0.4");
+  await app.waitFor("waza 0.0.0.5");
   await app.waitFor("█   █  ▄▀▀▄  ▀▀▀█  ▄▀▀▄");
   await app.waitFor("connecting…");
   await app.waitFor("ctx 0%");
@@ -92,7 +92,7 @@ test("renders waza nsh TUI banner, status rail, and clears composer on submit", 
 
 // Server frames reach the TUI as nsh/host events in headless tests (App.tsx listens for "frame").
 const STATUS = {
-  version: "0.0.0.4",
+  version: "0.0.0.5",
   model: "anthropic/claude-opus-4-5",
   effort: "high",
   ctxPct: 3,
@@ -196,4 +196,175 @@ test("header shows goal round badge and /model completes reasoning effort after 
   await app.waitFor("/model anthropic/claude-opus-4-5 high");
   await app.keyboard.press("tab");
   expect(app.value("id:composer")).toContain("/model anthropic/claude-opus-4-5 ");
+});
+
+test("mid-stream say/dim/warn frames do not duplicate or orphan streamed text", async () => {
+  const app = await open("./App.tsx", { host: {}, clock: {} });
+  await app.host.send("frame", { type: "init", status: STATUS, commands: [], dynamicSubs: {} });
+  await app.host.send("frame", { type: "busy", busy: true });
+  await app.host.send("frame", { type: "stream", text: "PARTIALONE" });
+  await app.waitFor("PARTIALONE");
+  await app.host.send("frame", { type: "say", text: "NOTEX" });
+  await app.host.send("frame", { type: "dim", text: "DIMNOTE" });
+  await app.host.send("frame", { type: "warn", text: "WARNNOTE" });
+  await app.host.send("frame", { type: "stream", text: " MORETWO" });
+  await app.waitFor("PARTIALONE MORETWO");
+  await app.host.send("frame", { type: "answer", text: "PARTIALONE MORETWO" });
+  await app.host.send("frame", { type: "busy", busy: false });
+  const texts = app.texts();
+  expect(texts.filter((t) => t.includes("PARTIALONE"))).toEqual(["PARTIALONE MORETWO"]);
+  expect(texts).toContain("NOTEX");
+  expect(texts).toContain("DIMNOTE");
+  expect(texts).toContain("WARNNOTE");
+  expect(app.shows("copy")).toBe(true);
+});
+
+test("mid-stream interjections stay clean across action, stream_clear, interrupt, and working transitions", async () => {
+  const app = await open("./App.tsx", { host: {}, clock: {} });
+  await app.host.send("frame", { type: "init", status: STATUS, commands: [], dynamicSubs: {} });
+  // 1) Stream prose -> working verb switch -> resumed stream -> interjected dim -> action
+  await app.host.send("frame", { type: "busy", busy: true });
+  await app.host.send("frame", { type: "stream", text: "Checking files" });
+  await app.host.send("frame", { type: "working", verb: "Thinking", detail: "reasoning · 200 chars" });
+  await app.waitFor("Thinking");
+  await app.host.send("frame", { type: "stream", text: " now." });
+  await app.waitFor("Streaming");
+  await app.host.send("frame", { type: "dim", text: "MID_DIM" });
+  await app.host.send("frame", {
+    type: "action",
+    id: 1,
+    prose: "Checking files now.",
+    code: "print('hi')",
+    preview: "print('hi')",
+    lines: 1,
+    folded: true,
+  });
+  await app.waitFor("py #1");
+  expect(app.texts().filter((t) => t.includes("Checking files"))).toEqual(["Checking files now."]);
+  expect(app.shows("MID_DIM")).toBe(true);
+
+  // 2) Stream -> interjected warn -> stream_clear removes draft and keeps warning
+  await app.host.send("frame", { type: "stream", text: "RETRY_DRAFT" });
+  await app.waitFor("RETRY_DRAFT");
+  await app.host.send("frame", { type: "warn", text: "RETRY_WARN" });
+  await app.host.send("frame", { type: "stream_clear" });
+  expect(app.texts().filter((t) => t.includes("RETRY_DRAFT"))).toEqual([]);
+  expect(app.shows("RETRY_WARN")).toBe(true);
+
+  // 3) Stream -> interjected say -> busy:false (interrupt) preserves partial once as note
+  await app.host.send("frame", { type: "stream", text: "CUT_SHORT" });
+  await app.waitFor("CUT_SHORT");
+  await app.host.send("frame", { type: "say", text: "MID_SAY" });
+  await app.host.send("frame", { type: "busy", busy: false });
+  expect(app.texts().filter((t) => t.includes("CUT_SHORT"))).toEqual(["CUT_SHORT"]);
+  expect(app.shows("MID_SAY")).toBe(true);
+});
+
+test("streaming deltas stay O(1) with prior history and duplicate status frames do zero work", async () => {
+  const app = await open("./App.tsx", { host: {}, clock: {} });
+  const prior = Array.from({ length: 30 }, (_, i) => ({ kind: i % 2 ? "answer" : "user", text: `item ${i}` }));
+  await app.host.send("frame", { type: "hydrate", items: prior, omitted: 0, status: STATUS });
+  await app.host.send("frame", { type: "busy", busy: true });
+  await app.host.send("frame", { type: "stream", text: "Hello" });
+
+  // Identical status frame must be a strict no-op.
+  const beforeDup = app.workCounts();
+  await app.host.send("frame", { type: "status", ...STATUS });
+  const afterDup = app.workCounts();
+  expect(afterDup.ops - beforeDup.ops).toBe(0);
+  expect(afterDup.commits - beforeDup.commits).toBe(0);
+  expect(afterDup.mountItems - beforeDup.mountItems).toBe(0);
+
+  // Streaming deltas stay O(1) regardless of existing timeline items (no list rebuild or TextView remount).
+  const beforeStream = app.workCounts();
+  for (let i = 1; i <= 5; i++) {
+    await app.host.send("frame", { type: "stream", text: ` w${i}` });
+  }
+  const afterStream = app.workCounts();
+  expect(afterStream.commits - beforeStream.commits).toBe(5);
+  expect(afterStream.ops - beforeStream.ops).toBeLessThanOrEqual(12);
+  expect(afterStream.textMeasures - beforeStream.textMeasures).toBe(5);
+
+  // Same-width ctxPct tick updates only the status rail with zero layout invalidation.
+  await app.host.send("frame", { type: "status", ...STATUS, ctxPct: 42 });
+  const beforeTick = app.workCounts();
+  await app.host.send("frame", { type: "status", ...STATUS, ctxPct: 43 });
+  const afterTick = app.workCounts();
+  expect(afterTick.ops - beforeTick.ops).toBe(1);
+  expect(afterTick.commits - beforeTick.commits).toBe(1);
+  expect(afterTick.layouts - beforeTick.layouts).toBe(0);
+  expect(app.shows("ctx 43%")).toBe(true);
+
+  // Mid-stream interjection keeps subsequent stream deltas O(1) and finalizes in a single commit.
+  await app.host.send("frame", { type: "say", text: "MID_STATUS" });
+  const beforePostMid = app.workCounts();
+  await app.host.send("frame", { type: "stream", text: " end" });
+  const afterPostMid = app.workCounts();
+  expect(afterPostMid.commits - beforePostMid.commits).toBe(1);
+  expect(afterPostMid.ops - beforePostMid.ops).toBeLessThanOrEqual(3);
+
+  const full = "Hello w1 w2 w3 w4 w5 end";
+  const beforeFinalize = app.workCounts();
+  await app.host.send("frame", { type: "answer", text: full });
+  const afterFinalize = app.workCounts();
+  expect(afterFinalize.commits - beforeFinalize.commits).toBe(1);
+  await app.host.send("frame", { type: "busy", busy: false });
+  expect(app.texts().filter((t) => t.includes("w5"))).toEqual([full]);
+  expect(app.shows("MID_STATUS")).toBe(true);
+});
+
+test("approval bar displays risk summary and supports armed feedback guidance without hotkey collision", async () => {
+  const app = await open("./App.tsx", { host: {}, clock: {} });
+  await app.host.send("frame", { type: "init", status: STATUS, commands: [], dynamicSubs: {} });
+  await app.host.send("frame", {
+    type: "confirm_req",
+    reqId: "r-fb",
+    index: 2,
+    code: "sh('rm -rf build')",
+    folded: true,
+    risk: { level: "high", tags: ["runs shell", "destructive"], summary: 'sh("rm -rf build")' },
+  });
+  await app.waitFor("Approve py #2 (1L)");
+  await app.waitFor('· sh("rm -rf build")');
+  await app.waitFor("[f] guide");
+  // Wait for keys to arm, press `f` to enter feedback input, then Esc to back out cleanly.
+  await app.wait(600);
+  await app.keyboard.press("f");
+  await app.waitFor("tell waza what to do instead · enter send · esc back");
+  await app.keyboard.press("escape");
+  await app.waitFor("[y] run");
+  // Enter feedback mode again and type text containing y/n/a/f — hotkeys must NOT fire!
+  await app.keyboard.press("f");
+  await app.type("id:confirm-feedback", "no, keep build and only run tests");
+  expect(app.value("id:confirm-feedback")).toBe("no, keep build and only run tests");
+  expect(app.shows("Approve py #2 (1L)")).toBe(true);
+  await app.submit("id:confirm-feedback");
+  expect(app.shows("Approve py #2 (1L)")).toBe(false);
+});
+
+test("busy composer shows steering strip, live step progress, and set_draft restores prompt on undo", async () => {
+  const app = await open("./App.tsx", { host: {}, clock: {}, width: 800 });
+  await app.host.send("frame", { type: "init", status: STATUS, commands: [], dynamicSubs: {} });
+  await app.host.send("frame", { type: "user", text: "fix auth bug" });
+  await app.host.send("frame", { type: "busy", busy: true });
+  await app.host.send("frame", { type: "working", verb: "Running · step 3", detail: "pytest -q · 12 passed" });
+  await app.waitFor("Running · step 3");
+  await app.waitFor("pytest -q · 12 passed");
+  await app.waitFor("enter steer");
+  // Submit a steering prompt while busy.
+  await app.type("id:composer", "check rpc.py instead");
+  await app.submit("id:composer");
+  await app.waitFor("↳ steering (1): check rpc.py instead");
+  await app.host.send("frame", { type: "queue_pop" });
+  await app.host.send("frame", { type: "user", text: "↳ check rpc.py instead" });
+  await app.host.send("frame", { type: "answer", text: "Fixed rpc.py." });
+  await app.host.send("frame", { type: "busy", busy: false });
+  expect(app.shows("↳ steering")).toBe(false);
+  // Idle double-Esc hints undo-to-draft; server `set_draft` puts undone prompt back into composer.
+  await app.keyboard.press("escape");
+  await app.waitFor("press esc again to edit last prompt (undo)");
+  await app.keyboard.press("escape");
+  expect(app.shows("press esc again to edit last prompt (undo)")).toBe(false);
+  await app.host.send("frame", { type: "set_draft", text: "fix auth bug" });
+  expect(app.value("id:composer")).toBe("fix auth bug");
 });

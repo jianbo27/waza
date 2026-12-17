@@ -7,20 +7,21 @@ from waza import Agent
 
 agent = Agent(
     model=None,        # "provider/model", a callable, a list of scripted replies, or None for WAZA_MODEL / the default
-    tools=None,        # {name: function}; None means built-in tools (sh, read, read_many, edit, edit_many, grep, find_files, swarm, remember, recall, mcp_tools, mcp_call); {} means none
+    tools=None,        # {name: function}; None means built-in tools (sh, read, read_many, edit, edit_many, grep, find_files, llm, swarm, remember, recall, mcp_tools, mcp_call); {} means none
     home=None,         # directory for tools/ and log.jsonl (default WAZA_HOME, then ./.waza, then ~/.waza)
     learn=True,        # ask for reusable tools after non-trivial tasks
     max_turns=100,     # model turns per task
     timeout=600,       # seconds per code block
-    confirm=None,      # confirm(code) -> bool, asked before each block
+    confirm=None,      # confirm(code) -> bool | str; a non-empty string declines with feedback to the model
     on_event=None,     # on_event(kind, data), see below
     context=None,      # token budget for the conversation; None means WAZA_CONTEXT, else the model's window up to 200,000
     compact=True,      # compact when the conversation nears the budget, or a request is too long for the window
     sandbox=None,      # None: code runs in this process; True or a sandbox.Policy: in a sandboxed worker
-    instructions="",   # project instructions added to the system prompt (the CLI passes WAZA.md / AGENTS.md / CLAUDE.md)
+    instructions="",   # project instructions added to the system prompt (the CLI loads global + override/project WAZA.md / AGENTS.md / CLAUDE.md)
     check_done=False,  # ask once whether a reply without code really ends the task (waza -p turns this on)
     python=None,       # with a sandbox: the interpreter the namespace runs under (default: waza's own)
     defer_worker=False,# when True, start a local WorkerSession in a background thread (or defer CloudSession boot until the first run())
+    ephemeral=False,   # when True, skip writing session files and log.jsonl to disk
 )
 result = agent.run("Net revenue of paid orders in NA")  # optional: images=[...] for multimodal input
 agent.close()          # stops the worker process, if there is one
@@ -40,6 +41,7 @@ from waza.sandbox import Policy
 
 agent = Agent(tools={"get_orders": get_orders}, sandbox=True)  # write in the working directory and tools/, no network
 agent = Agent(sandbox=Policy(write=[Path("/data/out")], network=True))
+agent = Agent(sandbox=Policy.default("./.waza", read_only=True))  # OS-enforced read-only workspace (temp only)
 ```
 
 With a sandbox, the namespace lives in a worker process (see [security](security.md#the-sandbox)), which changes a few things:
@@ -67,6 +69,7 @@ Other methods:
 | `rename_session(title)` | sets a custom title on the current session |
 | `pin(note)` / `unpin(index=None)` | pins or removes persistent context that survives compaction, resume, and fork |
 | `checkpoint(name=None)` / `rewind(query=None, restore_files=False)` | saves or restores a named snapshot of conversation, namespace, pins, and optional git tracked files |
+| `steer(text)` / `has_pending_steers()` / `drain_steers()` / `clear_steers()` | thread-safely queues, inspects, drains, or clears mid-turn user steering notes injected at the next safe turn boundary |
 | `undo()` | rewinds the last user prompt and its follow-up messages |
 | `learn_now()` | runs on-demand tool extraction for recent work |
 | `context_breakdown()` | returns token and cache counts across system, skills, turns, code, and outputs |
@@ -103,6 +106,7 @@ Events passed to `on_event(kind, data)`:
 | Kind | Data |
 |---|---|
 | `wait` | `None`; a model call is about to start |
+| `working` | `str` or `(verb, detail)` tuple; live working-strip status update (e.g. `("Sub-LLM", "#1 · ...")` or `"/py ..."`) |
 | `stream` | a streamed prose chunk (`str`) from a streaming-capable model |
 | `stream_thinking` | `{"chars": N}`; live reasoning character count while thinking streams |
 | `stream_code` | `{"lines": N}`; live line count while a ```` ```python ```` block streams |
@@ -111,6 +115,8 @@ Events passed to `on_event(kind, data)`:
 | `usage` | the token counts of the call that just ended, e.g. `{"in": ..., "cached": ..., "out": ...}` |
 | `action` | the model's reply that contains code |
 | `run` | `None`; the block is about to run |
+| `progress` | throttled live output line (`str`) emitted while a `sh()` command runs |
+| `steer` | a mid-turn user steering note (`str`) just consumed before the next model call |
 | `output` | what the block printed, clipped |
 | `answer` | the final answer (text or submitted value) |
 | `note` | a reply during the follow-up that asks for tools, or a line saying that follow-up stopped |
@@ -195,7 +201,7 @@ assert result.turns == 2
 
 ## Session: the namespace without a model
 
-`Session(home=None, tools=None, timeout=600, sandboxed=False)` is the namespace with the host tools, the made tools, `make_tool`, `find_tools`, `submit`, and the async/concurrent helpers (`parallel`, `bg`, `jobs`, `wait`, `cancel_job`); when `sandboxed=False`, saved tools under `tools/` are only auto-loaded if approved (pass `sandboxed=True` inside a sandboxed worker). `Agent` and the MCP server are both built on it. `waza.worker.WorkerSession(home=None, tools=None, timeout=600, policy=None, python=None, defer_start=False)` has the same methods with the namespace in a sandboxed worker; call its `close()` when done.
+`Session(home=None, tools=None, timeout=600, sandboxed=False)` is the namespace with the host tools, the made tools, `make_tool`, `find_tools`, `submit`, `read_output`, and the async/concurrent helpers (`parallel`, `bg`, `jobs`, `wait`, `cancel_job`); when `sandboxed=False`, saved tools under `tools/` are only auto-loaded if approved (pass `sandboxed=True` inside a sandboxed worker). `Agent` and the MCP server are both built on it. `waza.worker.WorkerSession(home=None, tools=None, timeout=600, policy=None, python=None, defer_start=False)` has the same methods (including sandboxed `rollback_tool(name, version=None)`) with the namespace in a sandboxed worker; both expose an optional `on_progress(line)` callback for live `sh()` progress streaming. Call `close()` when done.
 
 ```python
 from waza import Session
@@ -209,4 +215,4 @@ print(s.tools_text())
 
 ## Toolbox
 
-`Toolbox(root, host=None, approved_only=False)` is the made-tool store on its own; `root` is `<home>/tools`. When `approved_only=True`, `load()` only executes tools whose SHA-256 hash is approved in `~/.config/waza/approved-tools.json`. It has `names()`, `stats()`, `make(name, source, test, force=False)`, `check(name, text)`, `load(ns)` and `retire(name)`. `make` returns `(kept, message)`. `check` runs a tool file and its test in a fresh namespace with the given host tools, and returns the error output, or `None` if it passes.
+`Toolbox(root, host=None, approved_only=False)` is the made-tool store on its own; `root` is `<home>/tools`. When `approved_only=True`, `load()` only executes tools whose SHA-256 hash is approved in `~/.config/waza/approved-tools.json`. It has `names()`, `stats()`, `make(name, source, test, force=False)`, `check(name, text)`, `load(ns)`, `history(name=None, limit=30)`, `rollback(name, version=None)` and `retire(name)`. `make` and `rollback` return `(kept, message)`. `check` runs a tool file and its test in a fresh namespace with the given host tools, and returns the error output, or `None` if it passes.

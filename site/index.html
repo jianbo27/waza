@@ -44,7 +44,7 @@
         <code id="install-cmd">uv tool install waza</code>
         <button type="button" class="copy" data-copy="install-cmd">Copy</button>
       </div>
-      <p class="hero-links"><a href="https://github.com/jianbo27/waza">Source on GitHub</a> <a href="changelog.html">Changelog (v0.0.0.4)</a> <a href="https://github.com/jianbo27/waza/blob/main/docs/getting-started.md">Getting started</a></p>
+      <p class="hero-links"><a href="https://github.com/jianbo27/waza">Source on GitHub</a> <a href="changelog.html">Changelog (v0.0.0.5)</a> <a href="https://github.com/jianbo27/waza/blob/main/docs/getting-started.md">Getting started</a></p>
     </div>
     <img class="hero-art" src="assets/hero.jpg" width="1376" height="768" alt="A workshop shadow board: painted outlines of hand tools on a pegboard. Some outlines hold tools built from lines of code; others are empty, waiting for theirs.">
     </div>
@@ -159,13 +159,13 @@
   <div class="wrap split term-split">
     <div>
       <h2 id="term-title">In the terminal</h2>
-      <p class="lede">Type a task. Streaming answers, folded Python blocks, output, and inline copy/retry actions scroll above a multiline composer with the model, context share, tools, sandbox, and permission mode in the rail below.</p>
+      <p class="lede">Type a task. Streaming answers, folded Python blocks, live shell progress, and inline copy/retry actions scroll above a multiline composer—steer active runs mid-turn with <code>Enter</code>, double-<code>Esc</code> to undo into the composer, and inspect model, context share, tools, sandbox, and permission mode in the rail below.</p>
       <dl class="commands">
         <dt><code>/plan</code> · <code>/init</code></dt><dd>read-only planning mode (<code>/plan go</code> to execute) and automatic <code>WAZA.md</code> setup</dd>
         <dt><code>/review</code> · <code>/commit</code></dt><dd>review git diffs for bugs and draft Conventional Commits with explicit approval</dd>
-        <dt><code>/tools</code></dt><dd>inspect, test, approve, retire, export, or sandbox-import saved tools at 0 tokens</dd>
+        <dt><code>/tools</code></dt><dd>inspect, test, audit history, rollback, approve, retire, export, or sandbox-import saved tools at 0 tokens</dd>
         <dt><code>/goal goal</code></dt><dd>work in rounds until a check, run as code, shows the goal is met</dd>
-        <dt><code>/sandbox</code></dt><dd>toggle local network (<code>net on</code>) or switch to E2B / Daytona cloud sandboxes</dd>
+        <dt><code>/sandbox</code></dt><dd>toggle <code>read-only</code> or network (<code>net on</code>), or switch to E2B / Daytona cloud sandboxes</dd>
         <dt><code>/swarm task</code></dt><dd>split a task across parallel sub-agents, each in its own sandbox</dd>
         <dt><code>/resume</code> · <code>/fork</code> · <code>/rewind</code></dt><dd>restore, branch, or checkpoint conversations together with live Python variables</dd>
         <dt><code>!&lt;cmd&gt;</code> · <code>/py</code> · <code>/vars</code></dt><dd>run shell commands or inspect the live Python namespace at 0 tokens</dd>
@@ -226,7 +226,7 @@
           <tr><th scope="row">Long sessions</th><td>Compaction; variables survive it and earlier turns stay searchable in <code>transcript</code></td><td>Compaction that summarizes older messages and keeps recent ones; branch summaries</td></tr>
           <tr><th scope="row">MCP</th><td>Both a server (<code>waza mcp</code>) and a stdio client (<code>/mcp</code> + <code>mcp_call()</code> directly from Python)</td><td>Is a client: connects to servers</td></tr>
           <tr><th scope="row">Models</th><td>Anthropic, OpenAI, custom Anthropic/OpenAI endpoints, <a href="https://github.com/yetone/magpie">magpie</a>, or a Python function</td><td>Many providers and subscriptions</td></tr>
-          <tr><th scope="row">Size</th><td>About 24,100 lines of Python plus a ~4,100-line <code>nsh</code> TUI, for Python 3.10+</td><td>About 148,000 lines of TypeScript in the coding agent and the packages it uses, for Node 22.19+</td></tr>
+          <tr><th scope="row">Size</th><td>About 25,400 lines of Python plus a ~4,250-line <code>nsh</code> TUI, for Python 3.10+</td><td>About 148,000 lines of TypeScript in the coding agent and the packages it uses, for Node 22.19+</td></tr>
         </tbody>
       </table>
     </div>

@@ -62,6 +62,13 @@ def _approvals_path() -> Path:
     return Path.home() / ".config" / "waza" / "approved-tools.json"
 
 
+def _safe_int(val, default: int = 0) -> int:
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
 def _digest(text: str) -> str:
     import hashlib
 
@@ -416,13 +423,16 @@ class Toolbox:
         old = self.path(name)
         if old.is_symlink():
             return False, f"refusing to overwrite symlink {old.name}"
-        if old.exists() and not force:  # earlier tests must still pass
+        existed = old.exists()
+        prev_text = ""
+        if existed:
             try:
-                old_text = self._read_no_follow(old)
+                prev_text = self._read_no_follow(old)
             except OSError:
-                old_text = ""
+                prev_text = ""
+        if existed and not force:  # earlier tests must still pass
             # Outside the sandbox, tests from a file nobody approved aren't run along.
-            previous = split(old_text, name)[1] if not self.approved_only or is_approved(old_text) else ""
+            previous = split(prev_text, name)[1] if not self.approved_only or is_approved(prev_text) else ""
             if previous and previous not in test:
                 test = f"{previous}\n{test}"
         text = render(name, source, test)
@@ -440,6 +450,25 @@ class Toolbox:
         if error:
             return False, f"{name} was not kept, its test failed in a fresh namespace:\n{error}"
         self.root.mkdir(parents=True, exist_ok=True)
+        raw_entry = self._stats_raw().get(name)
+        prev_ver = max(1, _safe_int(raw_entry.get("version") if isinstance(raw_entry, dict) else 0, 1)) if existed else 0
+        if existed and prev_text:
+            # Ensure a pre-existing tool has a restorable snapshot before overwriting it for the first time.
+            prev_sha = _digest(prev_text)[:16]
+            if not any(h.get("name") == name and h.get("sha256") == prev_sha for h in self.history(name, limit=20)):
+                prev_snap = self._save_snapshot(name, prev_ver, prev_text)
+                if prev_snap:
+                    self._append_journal(
+                        {
+                            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                            "action": "snapshot",
+                            "name": name,
+                            "version": prev_ver,
+                            "sha256": prev_sha,
+                            "lines": len(prev_text.splitlines()),
+                            "snapshot": prev_snap,
+                        }
+                    )
         fd, tmp_s = tempfile.mkstemp(dir=self.root, prefix=f".{name}.", suffix=".py.tmp")
         tmp = Path(tmp_s)
         try:
@@ -452,13 +481,29 @@ class Toolbox:
         if self.approved_only:  # made and tested here, outside the sandbox
             approve_sources([text])
         now = time.strftime("%Y-%m-%dT%H:%M:%S")
+        hist_max = self._max_history_version(name)
+        new_version = [1]
 
         def bump(stats):
             entry = stats.setdefault(name, {"uses": 0, "fails": 0, "made": now, "born": clock(stats)})
-            entry["version"] = entry.get("version", 0) + 1
+            cur_v = _safe_int(entry.get("version"), 0)
+            entry["version"] = max(cur_v, hist_max, 1 if existed else 0) + 1
             entry["updated"] = now
+            new_version[0] = entry["version"]
 
         self._update(bump)
+        snap_name = self._save_snapshot(name, new_version[0], text)
+        self._append_journal(
+            {
+                "ts": now,
+                "action": "update" if existed else "make",
+                "name": name,
+                "version": new_version[0],
+                "sha256": _digest(text)[:16],
+                "lines": len(text.splitlines()),
+                **({"snapshot": snap_name} if snap_name else {}),
+            }
+        )
         return True, f"kept {name} as a tool ({len(text.splitlines())} lines, tests pass); every later session has it"
 
     def _compiled(self, name):
@@ -632,12 +677,225 @@ class Toolbox:
         self._update(count)
         return [n for n in dict.fromkeys(retired) if self.retire(n)]
 
+    # --- mutation journal & verified rollback --------------------------------------
+
+    def _save_snapshot(self, name: str, version: int, text: str) -> str | None:
+        """Persist an immutable version snapshot under tools/.history/ without following symlinks."""
+        import tempfile
+
+        if not name.isidentifier() or self.root.is_symlink():
+            return None
+        hist_dir = self.root / ".history"
+        if hist_dir.is_symlink():
+            return None
+        try:
+            hist_dir.mkdir(parents=True, exist_ok=True)
+            if hist_dir.is_symlink():
+                return None
+            sha8 = _digest(text)[:8]
+            snap_name = f"{name}.v{max(1, int(version))}.{sha8}.py"
+            dst = hist_dir / snap_name
+            if not dst.exists() and not dst.is_symlink():
+                fd, tmp_s = tempfile.mkstemp(dir=hist_dir, prefix=f".{name}.", suffix=".tmp")
+                tmp = Path(tmp_s)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        f.write(text)
+                    os.replace(tmp, dst)
+                except BaseException:
+                    tmp.unlink(missing_ok=True)
+                    raise
+            # Keep at most 50 snapshots per tool; pruning failures must not drop the persisted snapshot reference.
+            try:
+                timed: list[tuple[int, Path]] = []
+                for p in hist_dir.iterdir():
+                    if not (p.name.startswith(f"{name}.v") and p.name.endswith(".py")):
+                        continue
+                    try:
+                        st = os.lstat(p)
+                        if stat.S_ISREG(st.st_mode):
+                            timed.append((st.st_mtime_ns, p))
+                    except OSError:
+                        continue
+                timed.sort(key=lambda item: item[0])
+                for _, old_snap in timed[:-50]:
+                    with contextlib.suppress(OSError):
+                        old_snap.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return snap_name
+        except OSError:
+            return None
+
+    def _append_journal(self, record: dict) -> None:
+        """Append one JSONL mutation entry to tools/history.jsonl without following symlinks."""
+        if self.root.is_symlink():
+            return
+        jpath = self.root / "history.jsonl"
+        if jpath.is_symlink():
+            return
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(jpath), flags, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def history(self, name: str | None = None, limit: int = 30) -> list[dict]:
+        """Return recent tool mutation journal entries (newest first), optionally filtered by tool name."""
+        jpath = self.root / "history.jsonl"
+        if not jpath.exists() or jpath.is_symlink():
+            return []
+        try:
+            raw = self._read_no_follow(jpath)
+        except OSError:
+            return []
+        rows: list[dict] = []
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            if name and rec.get("name") != name:
+                continue
+            rows.append(rec)
+        rows.reverse()
+        return rows[: max(1, int(limit))]
+
+    def _max_history_version(self, name: str) -> int:
+        best = 0
+        for rec in self.history(name, limit=1000):
+            v = _safe_int(rec.get("version"), 0)
+            if v > best:
+                best = v
+        return best
+
+    def resolve_rollback(self, name: str, version: int | None = None) -> tuple[dict | None, str | None, str]:
+        """Locate and integrity-check a candidate rollback snapshot without executing or writing it."""
+        if not name or not name.isidentifier():
+            return None, None, f"{name!r} is not a valid tool name"
+        if self.root.is_symlink():
+            return None, None, f"refusing symlinked tools directory {self.root}"
+        hist_dir = self.root / ".history"
+        if hist_dir.is_symlink() or not hist_dir.is_dir():
+            return None, None, f"no recorded history for `{name}`"
+        entries = self.history(name, limit=200)
+        cur_path = self.path(name)
+        cur_sha = ""
+        if cur_path.exists() and not cur_path.is_symlink():
+            try:
+                cur_sha = _digest(self._read_no_follow(cur_path))[:16]
+            except OSError:
+                cur_sha = ""
+        chosen: dict | None = None
+        for rec in entries:
+            snap = rec.get("snapshot")
+            if not isinstance(snap, str) or not snap or "/" in snap or "\\" in snap or ".." in snap or "\x00" in snap:
+                continue
+            if version is not None:
+                if _safe_int(rec.get("version"), 0) == int(version):
+                    chosen = rec
+                    break
+            else:
+                if cur_sha and rec.get("sha256") == cur_sha:
+                    continue
+                chosen = rec
+                break
+        if chosen is None:
+            hint = f"version v{version}" if version is not None else "an earlier version"
+            return None, None, f"no restorable snapshot found for `{name}` ({hint})"
+        snap_path = hist_dir / str(chosen["snapshot"])
+        if snap_path.is_symlink() or not snap_path.is_file():
+            return None, None, f"snapshot file missing for `{name}` ({chosen['snapshot']})"
+        try:
+            snap_text = self._read_no_follow(snap_path)
+        except OSError as e:
+            return None, None, f"could not read snapshot: {e}"
+        expected_sha = chosen.get("sha256")
+        if isinstance(expected_sha, str) and expected_sha and _digest(snap_text)[:16] != expected_sha:
+            return None, None, f"rollback aborted: snapshot digest mismatch for `{name}` ({chosen['snapshot']})"
+        return chosen, snap_text, ""
+
+    def commit_rollback(self, name: str, chosen: dict, snap_text: str) -> tuple[bool, str]:
+        """Atomically persist a verified rollback snapshot and append its journal entry."""
+        import tempfile
+
+        cur_path = self.path(name)
+        if cur_path.is_symlink():
+            return False, f"refusing to overwrite symlink {cur_path.name}"
+        self.root.mkdir(parents=True, exist_ok=True)
+        fd, tmp_s = tempfile.mkstemp(dir=self.root, prefix=f".{name}.", suffix=".py.tmp")
+        tmp = Path(tmp_s)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(snap_text)
+            os.replace(tmp, cur_path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        now = time.strftime("%Y-%m-%dT%H:%M:%S")
+        hist_max = self._max_history_version(name)
+        new_version = [1]
+
+        def bump(stats):
+            entry = stats.setdefault(name, {"uses": 0, "fails": 0, "made": now, "born": clock(stats)})
+            entry["version"] = max(_safe_int(entry.get("version"), 0), hist_max) + 1
+            entry["updated"] = now
+            new_version[0] = entry["version"]
+
+        self._update(bump)
+        from_ver = max(1, _safe_int(chosen.get("version"), 1))
+        self._append_journal(
+            {
+                "ts": now,
+                "action": "rollback",
+                "name": name,
+                "version": new_version[0],
+                "restored_from": from_ver,
+                "sha256": _digest(snap_text)[:16],
+                "lines": len(snap_text.splitlines()),
+                "snapshot": str(chosen["snapshot"]),
+            }
+        )
+        return True, f"rolled back `{name}` to v{from_ver} (now v{new_version[0]}, tests pass)"
+
+    def rollback(self, name: str, version: int | None = None) -> tuple[bool, str]:
+        """Restore a prior verified snapshot of `name` from the mutation journal (tests must pass in a fresh namespace)."""
+        chosen, snap_text, err = self.resolve_rollback(name, version=version)
+        if chosen is None or snap_text is None:
+            return False, err
+        if self.approved_only and not is_approved(snap_text):
+            snap_path = self.root / ".history" / str(chosen["snapshot"])
+            return (
+                False,
+                f"rollback aborted: snapshot for `{name}` is not approved to run outside the sandbox "
+                f"(run rollback inside the sandbox or inspect {snap_path})",
+            )
+        error = self.check(name, snap_text)
+        if error:
+            return False, f"rollback aborted: snapshot for `{name}` failed fresh-namespace tests:\n{error}"
+        return self.commit_rollback(name, chosen, snap_text)
+
     def retire(self, name):
         """Move a tool to retired/ and forget its counts, so a tool made later under the name starts fresh."""
         src = self.path(name)
         retired_dir = self.root / "retired"
         if src.is_symlink() or not src.is_file() or retired_dir.is_symlink():
             return False
+        prev_text = ""
+        raw_entry = self._stats_raw().get(name)
+        prev_ver = max(1, _safe_int(raw_entry.get("version") if isinstance(raw_entry, dict) else 0, 1))
+        try:
+            prev_text = self._read_no_follow(src)
+        except OSError:
+            prev_text = ""
         dst_name = f"{name}.{time.strftime('%Y%m%d%H%M%S')}.py"
         dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
         if os.name != "nt" and hasattr(os, "O_NOFOLLOW"):
@@ -669,6 +927,20 @@ class Toolbox:
             except OSError:
                 return False
         self._update(lambda stats: stats.pop(name, None))
+        if prev_text:
+            snap_name = self._save_snapshot(name, prev_ver, prev_text)
+            self._append_journal(
+                {
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "action": "retire",
+                    "name": name,
+                    "version": prev_ver,
+                    "sha256": _digest(prev_text)[:16],
+                    "lines": len(prev_text.splitlines()),
+                    "retired": dst_name,
+                    **({"snapshot": snap_name} if snap_name else {}),
+                }
+            )
         return True
 
     @staticmethod

@@ -1,7 +1,7 @@
 // waza TUI frontend built on longbridge/nsh.
 // Connects over loopback WebSocket (WAZA_TUI_WS) to Python's RpcUi bridge.
 import { batch, cleanup, Clipboard, computed, effect, host, keymap, List, mount, Scroll, signal, Text, View } from "nsh";
-import type { InputRef, ListRef, ScrollRef, Signal } from "nsh";
+import type { InputRef, JSX, ListRef, ScrollRef, Signal } from "nsh";
 import { Button, Input, TextView } from "nsh/base";
 import type { TextViewStyles } from "nsh/base";
 import process from "process";
@@ -68,7 +68,6 @@ function buildMdStyles(p: Palette, dimBody = false): TextViewStyles {
 }
 
 const BRAILLE_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
-const RULE_LINE = "─".repeat(400);
 
 function shortPath(raw: string): string {
   if (!raw) return "";
@@ -97,7 +96,7 @@ function WorkingStrip(props: {
           const detail = props.detail();
           if (detail) return detail;
           const verb = props.verb();
-          if ((verb === "Thinking" || verb === "Working") && props.elapsed() >= 3) {
+          if ((verb.startsWith("Thinking") || verb === "Working") && props.elapsed() >= 3) {
             return "waiting for first token…";
           }
           return "";
@@ -216,7 +215,8 @@ type PickReq = {
   hint: string;
   keys: Record<string, string>;
 };
-type ConfirmReq = { reqId: string; index: number; code: string };
+type ConfirmRisk = { level: "low" | "medium" | "high"; tags: string[]; summary: string };
+type ConfirmReq = { reqId: string; index: number; code: string; risk?: ConfirmRisk };
 type LineReq = { reqId: string; prompt: string; secret: boolean; default?: string };
 
 const STATIC_SUBCOMMANDS: Record<string, [string, string][]> = {
@@ -226,8 +226,9 @@ const STATIC_SUBCOMMANDS: Record<string, [string, string][]> = {
     ["sync", "upload workspace files into active cloud sandbox"],
     ["pull", "download a file from active cloud sandbox"],
     ["net on", "enable local OS sandbox with network access"],
-    ["net off", "enable local OS sandbox without network access"],
+    ["net off", "disable network inside local OS sandbox"],
     ["on", "enable local OS sandbox"],
+    ["read-only", "OS-enforced read-only local sandbox (workspace writes blocked)"],
     ["off", "disable sandbox (full host access)"],
   ],
   "/permission": [
@@ -281,6 +282,8 @@ const STATIC_SUBCOMMANDS: Record<string, [string, string][]> = {
   "/tools": [
     ["show", "print a saved tool's source and tests"],
     ["test", "run fresh-namespace tests for one or all saved tools"],
+    ["history", "show the tool mutation journal (versions & retirements)"],
+    ["rollback", "restore a prior verified version of a tool"],
     ["approve", "approve a saved tool to run outside the sandbox"],
     ["rm", "retire a saved tool"],
     ["export", "export a saved tool to a portable .py file"],
@@ -1081,18 +1084,71 @@ const TYPE_AHEAD_KEYS: [string, string][] = (() => {
   return out;
 })();
 
+function ConfirmHotkeys(props: {
+  armed: () => boolean;
+  onResolve: (d: "y" | "n" | "a" | "cancel") => void;
+  onOpenFeedback: () => void;
+  onTypeAhead: (text: string | null) => void;
+  onCopy: () => void;
+  onScrollDelta: (delta: number) => void;
+  onScrollPage: (dir: -1 | 1) => void;
+  onScrollHome: () => void;
+  onScrollEnd: () => void;
+}) {
+  const answer = (decision: "y" | "n" | "a" | "cancel", text: string) => () => {
+    if (props.armed()) props.onResolve(decision);
+    else props.onTypeAhead(text);
+  };
+  const bindings: Record<string, () => void> = {};
+  for (const [keystroke, text] of TYPE_AHEAD_KEYS) bindings[keystroke] = () => props.onTypeAhead(text);
+  Object.assign(bindings, {
+    y: answer("y", "y"),
+    n: answer("n", "n"),
+    f: () => {
+      if (props.armed()) props.onOpenFeedback();
+      else props.onTypeAhead("f");
+    },
+    "shift+a": answer("a", "A"),
+    return: answer("y", ""),
+    escape: answer("cancel", ""),
+    "ctrl+y": props.onCopy,
+  });
+  keymap.bind(bindings, { when: "always" });
+  keymap.bind(
+    {
+      backspace: () => props.onTypeAhead(null),
+      up: () => props.onScrollDelta(-16),
+      down: () => props.onScrollDelta(16),
+      pageup: () => props.onScrollPage(-1),
+      pagedown: () => props.onScrollPage(1),
+      home: props.onScrollHome,
+      end: props.onScrollEnd,
+    },
+    { when: "always", repeat: true }
+  );
+  return null;
+}
+
+function ConfirmFeedbackEscape(props: { onBack: () => void }) {
+  keymap.bind({ escape: props.onBack }, { when: "always" });
+  return null;
+}
+
 function ConfirmBar(props: {
   req: ConfirmReq;
   palette: () => Palette;
   mdStyles: () => TextViewStyles;
   expanded: Signal<boolean>;
+  feedbackMode: Signal<boolean>;
   armed: () => boolean;
-  onResolve: (d: "y" | "n" | "a" | "cancel") => void;
+  onResolve: (d: "y" | "n" | "a" | "cancel" | "feedback", feedback?: string) => void;
   // A key that did not answer: `text` goes into the composer draft (null: backspace) and the arming window restarts.
   onTypeAhead: (text: string | null) => void;
   onCopyCode: (code: string, blockIndex: number) => void;
 }) {
   let scrollRef: ScrollRef | null = null;
+  let feedbackDraft = "";
+  const feedbackMode = props.feedbackMode;
   const scrollY = signal(0);
   const viewH = signal(0);
   const contentH = signal(0);
@@ -1112,38 +1168,55 @@ function ConfirmBar(props: {
     scrollY.set(0);
   });
 
-  const answer = (decision: "y" | "n" | "a" | "cancel", text: string) => () => {
-    if (props.armed()) props.onResolve(decision);
-    else props.onTypeAhead(text);
-  };
-  const bindings: Record<string, () => void> = {};
-  for (const [keystroke, text] of TYPE_AHEAD_KEYS) bindings[keystroke] = () => props.onTypeAhead(text);
-  Object.assign(bindings, {
-    y: answer("y", "y"),
-    n: answer("n", "n"),
-    "shift+a": answer("a", "A"),
-    return: answer("y", ""),
-    escape: answer("cancel", ""),
-    "ctrl+y": () => props.onCopyCode(props.req.code, props.req.index),
-  });
-  keymap.bind(bindings, { when: "always" });
-  keymap.bind(
-    {
-      backspace: () => props.onTypeAhead(null),
-      up: () => scrollTo(scrollY() - 16),
-      down: () => scrollTo(scrollY() + 16),
-      pageup: () => scrollTo(scrollY() - page()),
-      pagedown: () => scrollTo(scrollY() + page()),
-      home: () => scrollTo(0),
-      end: () => scrollTo(maxScroll()),
-    },
-    { when: "always", repeat: true }
-  );
-
   const codeLines = props.req.code.split("\n");
+  const risk = props.req.risk;
+  const isHighRisk = risk?.level === "high";
   return (
-    <ModalFrame borderColor={() => props.palette().warn}>
-      <Text style={{ fontWeight: "bold", color: props.palette().warn }}>{`Approve py #${props.req.index} (${codeLines.length}L)`}</Text>
+    <ModalFrame borderColor={() => (isHighRisk ? props.palette().alert : props.palette().warn)}>
+      {() =>
+        feedbackMode() ? (
+          <ConfirmFeedbackEscape onBack={() => feedbackMode.set(false)} />
+        ) : (
+          <ConfirmHotkeys
+            armed={props.armed}
+            onResolve={(d) => props.onResolve(d)}
+            onOpenFeedback={() => {
+              feedbackDraft = "";
+              feedbackMode.set(true);
+            }}
+            onTypeAhead={props.onTypeAhead}
+            onCopy={() => props.onCopyCode(props.req.code, props.req.index)}
+            onScrollDelta={(delta) => scrollTo(scrollY() + delta)}
+            onScrollPage={(dir) => scrollTo(scrollY() + dir * page())}
+            onScrollHome={() => scrollTo(0)}
+            onScrollEnd={() => scrollTo(maxScroll())}
+          />
+        )
+      }
+      <View style={{ flexDirection: "row", gap: 8, overflow: "hidden" }}>
+        <Text style={{ fontWeight: "bold", color: isHighRisk ? props.palette().alert : props.palette().warn, flexShrink: 0 }}>
+          {`Approve py #${props.req.index} (${codeLines.length}L)`}
+        </Text>
+        {risk?.summary ? (
+          <Text
+            style={{
+              color:
+                risk.level === "high"
+                  ? props.palette().alert
+                  : risk.level === "low"
+                    ? props.palette().success
+                    : props.palette().dim,
+              fontWeight: risk.level === "high" ? "bold" : "normal",
+              flex: 1,
+              minWidth: 0,
+              numberOfLines: 1,
+              textOverflow: "ellipsis",
+            }}
+          >
+            {`· ${risk.summary}`}
+          </Text>
+        ) : null}
+      </View>
       {() =>
         props.expanded() ? (
           <Scroll
@@ -1170,60 +1243,93 @@ function ConfirmBar(props: {
         ) : null
       }
       {() =>
-        props.armed() ? null : (
-          <Text style={{ color: props.palette().faint }}>keys arm after a pause in typing · typed text stays in your draft</Text>
+        feedbackMode() ? (
+          <ModalInputRow
+            testID="confirm-feedback"
+            glyph="›"
+            placeholder="tell waza what to do instead · enter send · esc back"
+            canvasPalette={props.palette}
+            accentPalette={props.palette}
+            onChange={(value) => {
+              feedbackDraft = value;
+            }}
+            onSubmit={(text) => {
+              const fb = (text ?? feedbackDraft).trim();
+              if (fb) props.onResolve("feedback", fb);
+              else feedbackMode.set(false);
+            }}
+          />
+        ) : (
+          <View style={{ flexDirection: "column", gap: 0 }}>
+            {() =>
+              props.armed() ? null : (
+                <Text style={{ color: props.palette().faint }}>keys arm after a pause in typing · typed text stays in your draft</Text>
+              )
+            }
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 16 }}>
+              <Button
+                onPress={() => props.onResolve("y")}
+                style={{ flexShrink: 0 }}
+                hoverStyle={{ backgroundColor: props.palette().selBg }}
+                activeStyle={{ backgroundColor: props.palette().surface }}
+              >
+                <Text style={{ color: props.palette().success, fontWeight: "bold", flexShrink: 0 }}>[y] run</Text>
+              </Button>
+              <Button
+                onPress={() => props.onResolve("n")}
+                style={{ flexShrink: 0 }}
+                hoverStyle={{ backgroundColor: props.palette().selBg }}
+                activeStyle={{ backgroundColor: props.palette().surface }}
+              >
+                <Text style={{ color: props.palette().dim, flexShrink: 0 }}>[n] skip</Text>
+              </Button>
+              <Button
+                onPress={() => {
+                  feedbackDraft = "";
+                  feedbackMode.set(true);
+                }}
+                style={{ flexShrink: 0 }}
+                hoverStyle={{ backgroundColor: props.palette().selBg }}
+                activeStyle={{ backgroundColor: props.palette().surface }}
+              >
+                <Text style={{ color: props.palette().warn, flexShrink: 0 }}>[f] guide</Text>
+              </Button>
+              <Button
+                onPress={() => props.onResolve("a")}
+                style={{ flexShrink: 0 }}
+                hoverStyle={{ backgroundColor: props.palette().selBg }}
+                activeStyle={{ backgroundColor: props.palette().surface }}
+              >
+                <Text style={{ color: props.palette().accent, flexShrink: 0 }}>[shift+a] auto session</Text>
+              </Button>
+              <Button
+                onPress={() => props.onResolve("cancel")}
+                style={{ flexShrink: 0 }}
+                hoverStyle={{ backgroundColor: props.palette().selBg }}
+                activeStyle={{ backgroundColor: props.palette().surface }}
+              >
+                <Text style={{ color: props.palette().alert, flexShrink: 0 }}>[esc] stop</Text>
+              </Button>
+              <Button
+                onPress={() => props.expanded.update((v) => !v)}
+                style={{ flexShrink: 0 }}
+                hoverStyle={{ backgroundColor: props.palette().selBg }}
+                activeStyle={{ backgroundColor: props.palette().surface }}
+              >
+                <Text style={{ color: props.palette().faint, flexShrink: 0 }}>{() => (props.expanded() ? "[ctrl+o] hide code" : "[ctrl+o] view code")}</Text>
+              </Button>
+              <Button
+                onPress={() => props.onCopyCode(props.req.code, props.req.index)}
+                style={{ flexShrink: 0 }}
+                hoverStyle={{ backgroundColor: props.palette().selBg }}
+                activeStyle={{ backgroundColor: props.palette().surface }}
+              >
+                <Text style={{ color: props.palette().faint, flexShrink: 0 }}>[ctrl+y] copy</Text>
+              </Button>
+            </View>
+          </View>
         )
       }
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 16 }}>
-        <Button
-          onPress={() => props.onResolve("y")}
-          style={{ flexShrink: 0 }}
-          hoverStyle={{ backgroundColor: props.palette().selBg }}
-          activeStyle={{ backgroundColor: props.palette().surface }}
-        >
-          <Text style={{ color: props.palette().success, fontWeight: "bold", flexShrink: 0 }}>[y] run</Text>
-        </Button>
-        <Button
-          onPress={() => props.onResolve("n")}
-          style={{ flexShrink: 0 }}
-          hoverStyle={{ backgroundColor: props.palette().selBg }}
-          activeStyle={{ backgroundColor: props.palette().surface }}
-        >
-          <Text style={{ color: props.palette().dim, flexShrink: 0 }}>[n] skip</Text>
-        </Button>
-        <Button
-          onPress={() => props.onResolve("a")}
-          style={{ flexShrink: 0 }}
-          hoverStyle={{ backgroundColor: props.palette().selBg }}
-          activeStyle={{ backgroundColor: props.palette().surface }}
-        >
-          <Text style={{ color: props.palette().accent, flexShrink: 0 }}>[shift+a] auto session</Text>
-        </Button>
-        <Button
-          onPress={() => props.onResolve("cancel")}
-          style={{ flexShrink: 0 }}
-          hoverStyle={{ backgroundColor: props.palette().selBg }}
-          activeStyle={{ backgroundColor: props.palette().surface }}
-        >
-          <Text style={{ color: props.palette().alert, flexShrink: 0 }}>[esc] stop</Text>
-        </Button>
-        <Button
-          onPress={() => props.expanded.update((v) => !v)}
-          style={{ flexShrink: 0 }}
-          hoverStyle={{ backgroundColor: props.palette().selBg }}
-          activeStyle={{ backgroundColor: props.palette().surface }}
-        >
-          <Text style={{ color: props.palette().faint, flexShrink: 0 }}>{() => (props.expanded() ? "[ctrl+o] hide code" : "[ctrl+o] view code")}</Text>
-        </Button>
-        <Button
-          onPress={() => props.onCopyCode(props.req.code, props.req.index)}
-          style={{ flexShrink: 0 }}
-          hoverStyle={{ backgroundColor: props.palette().selBg }}
-          activeStyle={{ backgroundColor: props.palette().surface }}
-        >
-          <Text style={{ color: props.palette().faint, flexShrink: 0 }}>[ctrl+y] copy</Text>
-        </Button>
-      </View>
     </ModalFrame>
   );
 }
@@ -1576,7 +1682,7 @@ function CompletionPopup(props: {
         position: "absolute",
         left: 0,
         right: 0,
-        bottom: 48 + props.lineCount() * 16,
+        bottom: 32 + props.lineCount() * 16,
         zIndex: 20,
         flexDirection: "column",
         gap: 0,
@@ -1852,6 +1958,13 @@ function ComposerKeymap(props: {
       "ctrl+p": props.onUp,
       "ctrl+n": props.onDown,
       tab: props.onTab,
+      pageup: props.onPageUp,
+      pagedown: props.onPageDown,
+    },
+    { when: "always", repeat: true }
+  );
+  keymap.bind(
+    {
       escape: props.onEscape,
       "ctrl+y": props.onCopyLatest,
       "ctrl+u": props.onClearLine,
@@ -1859,10 +1972,8 @@ function ComposerKeymap(props: {
       "ctrl+v": props.onPasteImage,
       "alt+v": props.onPasteImage,
       "ctrl+j": props.onInsertNewline,
-      pageup: props.onPageUp,
-      pagedown: props.onPageDown,
     },
-    { when: "always", repeat: true }
+    { when: "always" }
   );
   return null;
 }
@@ -1914,8 +2025,10 @@ function ComposerBox(props: {
   return (
     <View
       style={{
-        height: 48 + props.lineCount() * 16,
-        maxHeight: 48 + 4 * 16,
+        height: 32 + props.lineCount() * 16,
+        maxHeight: 32 + 4 * 16,
+        width: "100%",
+        minWidth: 0,
         flexShrink: 0,
         flexDirection: "column",
         gap: 0,
@@ -2010,11 +2123,6 @@ function ComposerBox(props: {
             />
           </View>
         </View>
-      </View>
-      <View style={{ height: 16, overflow: "hidden" }}>
-        <Text style={{ color: props.palette().border, numberOfLines: 1, textOverflow: "clip" }}>
-          {RULE_LINE}
-        </Text>
       </View>
       <View
         style={{
@@ -2127,11 +2235,11 @@ function ComposerBox(props: {
         >
           {() =>
             props.queued() > 0
-              ? `+${props.queued()} queued`
+              ? `+${props.queued()} pending`
               : props.hasPrediction()
                 ? "tab apply"
                 : props.busy()
-                  ? "enter queue"
+                  ? "enter steer"
                   : "ctrl+r · /help"
           }
         </Text>
@@ -2178,9 +2286,9 @@ function App() {
   const items = signal<TimelineItem[]>([]);
   const paletteSig = signal<Palette>(DEFAULT_PALETTE);
   const skillsSig = signal<string[]>([]);
-  const versionSig = signal("0.0.0.4");
+  const versionSig = signal("0.0.0.5");
   const status = signal<Status>({
-    version: "0.0.0.4",
+    version: "0.0.0.5",
     model: "connecting…",
     effort: "",
     ctxPct: 0,
@@ -2213,11 +2321,13 @@ function App() {
   const compDismissed = signal(false);
   const compIndex = signal(0);
   const ctrlCHint = signal(false);
+  const escUndoHint = signal(false);
   const toastMsg = signal<{ text: string; tone: "success" | "warn" | "dim" } | null>(null);
   const prediction = signal("");
   const pickReq = signal<PickReq | null>(null);
   const confirmReq = signal<ConfirmReq | null>(null);
   const confirmExpanded = signal(false);
+  const confirmFeedbackOpen = signal(false);
   const confirmArmed = signal(false);
   const lineReq = signal<LineReq | null>(null);
   const connected = signal(false);
@@ -2256,6 +2366,16 @@ function App() {
   let histCursor = -1;
   let lastCtrlCAt = 0;
   let ctrlCTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastIdleEscAt = 0;
+  let escUndoTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearEscUndoHint = () => {
+    lastIdleEscAt = 0;
+    if (escUndoTimer) {
+      clearTimeout(escUndoTimer);
+      escUndoTimer = null;
+    }
+    if (escUndoHint()) escUndoHint.set(false);
+  };
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let seq = 0;
   let answerSeq = 0;
@@ -2267,6 +2387,7 @@ function App() {
 
   const nextId = () => `i-${++seq}`;
   let ws: WebSocket | null = null;
+  const wsUrl = (process.env as Record<string, string | undefined>).WAZA_TUI_WS;
 
   const send = (obj: Record<string, unknown>) => {
     if (ws && ws.readyState === WebSocket.OPEN) {
@@ -2295,6 +2416,10 @@ function App() {
     if (ctrlCTimer) {
       clearTimeout(ctrlCTimer);
       ctrlCTimer = null;
+    }
+    if (escUndoTimer) {
+      clearTimeout(escUndoTimer);
+      escUndoTimer = null;
     }
     if (confirmArmTimer) {
       clearTimeout(confirmArmTimer);
@@ -2428,7 +2553,9 @@ function App() {
     if (bumpSpin) lastStreamSpinAt = now;
     batch(() => {
       const list = items();
-      if (!liveStreamItem || list[list.length - 1] !== liveStreamItem) {
+      if (liveStreamItem && list.lastIndexOf(liveStreamItem) !== -1) {
+        liveStreamItem.text.set(streamBuf);
+      } else {
         const fresh: AnswerTimelineItem = {
           id: nextId(),
           kind: "answer",
@@ -2441,15 +2568,11 @@ function App() {
         };
         liveStreamItem = fresh;
         push(fresh);
-      } else {
-        liveStreamItem.text.set(streamBuf);
       }
-      if (!streamActive()) {
-        if (workingVerb() !== "Streaming") workingVerb.set("Streaming");
-        if (workingDetail() !== "") workingDetail.set("");
-        if (!workingActive()) workingActive.set(true);
-        streamActive.set(true);
-      }
+      if (workingVerb() !== "Streaming") workingVerb.set("Streaming");
+      if (workingDetail() !== "") workingDetail.set("");
+      if (!workingActive()) workingActive.set(true);
+      if (!streamActive()) streamActive.set(true);
       if (bumpSpin) spinFrame.update((f) => (f + 1) & 0x3fffffff);
       if (sec !== elapsed()) elapsed.set(sec);
     });
@@ -2465,12 +2588,21 @@ function App() {
 
   const push = (item: TimelineItem) => {
     items.update((list) => {
+      let base = list;
       if (list.length >= 1500) {
         const cut = list.length - 1200;
         pruneEvictedBlocks(list.slice(0, cut));
-        return [...list.slice(cut), item];
+        base = list.slice(cut);
       }
-      return [...list, item];
+      // Keep an in-flight stream item pinned at the tail so mid-stream say/dim/warn frames never orphan or duplicate it.
+      const live = liveStreamItem;
+      if (live && item !== live) {
+        const liveIdx = base.lastIndexOf(live);
+        if (liveIdx !== -1) {
+          return [...base.slice(0, liveIdx), item, ...base.slice(liveIdx)];
+        }
+      }
+      return [...base, item];
     });
   };
 
@@ -2631,7 +2763,7 @@ function App() {
   const finalizeStreamAsAnswer = (ansText: string) => {
     const cur = liveStreamItem;
     const list = items();
-    if (cur && list[list.length - 1] === cur) {
+    if (cur && list.lastIndexOf(cur) !== -1) {
       liveStreamItem = null;
       streamBuf = "";
       lastStreamSpinAt = 0;
@@ -2657,7 +2789,7 @@ function App() {
     const prose = String(msg.prose || "");
     const cur = liveStreamItem;
     const list = items();
-    if (cur && prose.trim() && list[list.length - 1] === cur) {
+    if (cur && prose.trim() && list.lastIndexOf(cur) !== -1) {
       liveStreamItem = null;
       streamBuf = "";
       lastStreamSpinAt = 0;
@@ -2738,9 +2870,10 @@ function App() {
   };
 
   const handleComposerChange = (value: string) => {
-    // Zero-op fast path: keep user typing 100% native inside Rust <Input> without echoing SetProp("value") back!
+    clearEscUndoHint();
     const prevLen = draftText.length;
     draftText = value;
+    if (progDraft() !== value) progDraft.set(value);
     if (cursorStart === prevLen && cursorEnd === prevLen) {
       cursorStart = value.length;
       cursorEnd = value.length;
@@ -2807,11 +2940,6 @@ function App() {
     wrappedLines = 1;
     lastMeasuredHeight = 0;
     compActive = !suppress && (next.charCodeAt(0) === 47 || next.indexOf("@") !== -1);
-    // Force SetProp("value", next) when native Rust buffer diverged from progDraft's last programmatic value.
-    // Must stay outside batch() so the intermediate value flushes before setting `next`.
-    if (progDraft() === next && prevText !== next) {
-      progDraft.set(prevText || "\u200b");
-    }
     batch(() => {
       progDraft.set(next);
       syncLineCount(next);
@@ -2877,7 +3005,6 @@ function App() {
     workspaceFiles.set(mapped);
   };
 
-  const wsUrl = (process.env as Record<string, string | undefined>).WAZA_TUI_WS;
   const onServerFrame = (ev: { data: unknown }) => {
     let msg: Record<string, unknown>;
     try {
@@ -2951,6 +3078,7 @@ function App() {
       } else if (t === "status") {
         mergeStatus(msg);
       } else if (t === "busy") {
+        clearEscUndoHint();
         const isBusy = Boolean(msg.busy);
         busy.set(isBusy);
         if (!isBusy) {
@@ -2968,7 +3096,15 @@ function App() {
       } else if (t === "queue_cleared") {
         queuedPrompts.set([]);
       } else if (t === "queue_pop") {
-        queuedPrompts.update((q) => (q.length > 0 ? q.slice(1) : q));
+        const poppedText = typeof msg.text === "string" ? msg.text : "";
+        queuedPrompts.update((q) => {
+          if (q.length === 0) return q;
+          if (poppedText) {
+            const idx = q.indexOf(poppedText);
+            if (idx >= 0) return [...q.slice(0, idx), ...q.slice(idx + 1)];
+          }
+          return q.slice(1);
+        });
       } else if (t === "working") {
         setWorkingState(String(msg.verb || "Working"), String(msg.detail || ""));
       } else if (t === "stream") {
@@ -2984,6 +3120,7 @@ function App() {
         if (text) showToast(text, typeof msg.ms === "number" && msg.ms > 0 ? msg.ms : 4500, tone);
       } else if (t === "confirm_close") {
         clearConfirmArmTimer();
+        confirmFeedbackOpen.set(false);
         confirmReq.set(null);
       } else if (t === "pick_close") {
         pickReq.set(null);
@@ -3042,6 +3179,8 @@ function App() {
       } else if (t === "confirm_req") {
         prepareServerModal();
         confirmExpanded.set(!Boolean(msg.folded ?? true));
+        confirmFeedbackOpen.set(false);
+        clearEscUndoHint();
         confirmReq.set(msg as unknown as ConfirmReq);
         restartConfirmArming();
       } else if (t === "pick_req") {
@@ -3070,7 +3209,21 @@ function App() {
             cursor: start + clip.length,
           });
         }
+      } else if (t === "set_draft") {
+        clearEscUndoHint();
+        const nextDraft = String(msg.text || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+        if (!modalOpen() && draftText.length === 0) {
+          histCursor = -1;
+          histActive.set(false);
+          savedDraft = "";
+          setComposerText(nextDraft, {
+            suppressCompletions: true,
+            focus: true,
+            cursor: nextDraft.length,
+          });
+        }
       } else if (t === "hydrate") {
+        clearEscUndoHint();
         clearStream();
         setWorkingState(null);
         historyOpen.set(false);
@@ -3253,6 +3406,7 @@ function App() {
   });
 
   const submitDraft = (submittedValue?: string) => {
+    clearEscUndoHint();
     if (typeof submittedValue === "string") {
       if (submittedValue !== draftText) {
         cursorStart = submittedValue.length;
@@ -3522,6 +3676,29 @@ function App() {
     }
     if (isComposerBusy()) {
       triggerInterrupt();
+      refocusComposer();
+      return;
+    }
+    // Codex/Claude-style double-Esc when idle & empty: undo last turn and load its prompt back into the composer.
+    const now = Date.now();
+    if (now - lastInterruptAt >= 500 && draftText.length === 0 && hasTimeline()) {
+      if (now - lastIdleEscAt < 1500) {
+        lastIdleEscAt = 0;
+        escUndoHint.set(false);
+        if (escUndoTimer) {
+          clearTimeout(escUndoTimer);
+          escUndoTimer = null;
+        }
+        send({ type: "undo_to_draft" });
+      } else {
+        lastIdleEscAt = now;
+        escUndoHint.set(true);
+        if (escUndoTimer) clearTimeout(escUndoTimer);
+        escUndoTimer = setTimeout(() => {
+          escUndoTimer = null;
+          escUndoHint.set(false);
+        }, 1500);
+      }
     }
     refocusComposer();
   };
@@ -3546,7 +3723,7 @@ function App() {
         }
       },
       "shift+tab": () => {
-        if (pickReq() || lineReq() || historyOpen()) return;
+        if (pickReq() || lineReq() || historyOpen() || confirmFeedbackOpen()) return;
         if (hasCompletions()) {
           handleComposerUp();
           return;
@@ -3555,27 +3732,33 @@ function App() {
         refocusComposer();
       },
       "ctrl+c": () => {
+        clearEscUndoHint();
         if (historyOpen()) {
           historyOpen.set(false);
+          lastInterruptAt = Date.now();
           refocusComposer();
           return;
         }
         if (pickReq()) {
           const req = pickReq()!;
           pickReq.set(null);
+          lastInterruptAt = Date.now();
           send({ type: "pick_res", reqId: req.reqId, result: null });
           return;
         }
         if (confirmReq()) {
           const req = confirmReq()!;
           clearConfirmArmTimer();
+          confirmFeedbackOpen.set(false);
           confirmReq.set(null);
+          lastInterruptAt = Date.now();
           send({ type: "confirm_res", reqId: req.reqId, decision: "cancel" });
           return;
         }
         if (lineReq()) {
           const req = lineReq()!;
           lineReq.set(null);
+          lastInterruptAt = Date.now();
           send({ type: "line_res", reqId: req.reqId, text: "", cancelled: true });
           return;
         }
@@ -3618,9 +3801,10 @@ function App() {
   const hasPrediction = computed(() => Boolean(prediction()));
   const placeholderText = computed(() => {
     if (ctrlCHint()) return "press ctrl+c again (or ctrl+d) to quit";
+    if (escUndoHint()) return "press esc again to edit last prompt (undo)";
     const pred = prediction();
     if (pred) return pred;
-    if (isComposerBusy()) return "Queue next prompt…";
+    if (isComposerBusy()) return "Steer next step (or type /cmd to queue)…";
     const perm = status().permission;
     if (perm === "ask") return "Ask mode: approve every block before running (shift+tab to cycle)";
     if (perm === "bypass") return "Bypass mode: unsandboxed & auto-approved (shift+tab to cycle)";
@@ -3636,7 +3820,7 @@ function App() {
   });
   const placeholderTone = computed(() => {
     const p = paletteSig();
-    if (ctrlCHint() || isComposerBusy()) return p.warn;
+    if (ctrlCHint() || escUndoHint() || isComposerBusy()) return p.warn;
     if (prediction()) return p.accent;
     const perm = status().permission;
     if (perm === "bypass") return p.alert;
@@ -3663,6 +3847,12 @@ function App() {
     if (s.permission === "bypass") return "";
     if (s.sandboxed && s.sandbox === "sandbox" && s.sandboxNet === false) {
       return short ? "● no-net" : "● sandbox · no-net";
+    }
+    if (s.sandboxed && s.sandbox === "sandbox · ro") {
+      return short ? "● ro" : "● sandbox · ro";
+    }
+    if (s.sandboxed && s.sandbox === "sandbox · ro + net") {
+      return short ? "● ro+net" : "● sandbox · ro + net";
     }
     return `${s.sandboxed ? "●" : "○"} ${s.sandbox}`;
   };
@@ -3713,7 +3903,7 @@ function App() {
       !modalOpen() &&
       !isComposerBusy() &&
       status().sandboxed &&
-      status().sandbox === "sandbox" &&
+      (status().sandbox === "sandbox" || status().sandbox === "sandbox · ro") &&
       status().sandboxNet === false &&
       draftHasUrl()
   );
@@ -3894,15 +4084,19 @@ function App() {
           palette={paletteSig}
           mdStyles={mdStyles}
           expanded={confirmExpanded}
+          feedbackMode={confirmFeedbackOpen}
           armed={confirmArmed}
           onTypeAhead={handleConfirmTypeAhead}
           onCopyCode={(code, blockIdx) => copyContent(code, null, `py #${blockIdx}`)}
-          onResolve={(decision) => {
+          onResolve={(decision, feedback) => {
             const req = confirmReq();
             if (!req) return;
             clearConfirmArmTimer();
+            confirmFeedbackOpen.set(false);
             confirmReq.set(null);
-            send({ type: "confirm_res", reqId: req.reqId, decision });
+            clearEscUndoHint();
+            if (decision === "cancel") lastInterruptAt = Date.now();
+            send({ type: "confirm_res", reqId: req.reqId, decision, ...(feedback ? { feedback } : {}) });
           }}
         />
       ) : pickReq() ? (
@@ -3913,7 +4107,9 @@ function App() {
             const req = pickReq();
             if (!req) return;
             pickReq.set(null);
+            clearEscUndoHint();
             if (!action || origIdx < 0) {
+              lastInterruptAt = Date.now();
               send({ type: "pick_res", reqId: req.reqId, result: null });
             } else {
               send({ type: "pick_res", reqId: req.reqId, result: [action, origIdx], level });
@@ -3928,6 +4124,8 @@ function App() {
             const req = lineReq();
             if (!req) return;
             lineReq.set(null);
+            clearEscUndoHint();
+            if (!ok) lastInterruptAt = Date.now();
             send({ type: "line_res", reqId: req.reqId, text: ok ? text : "", cancelled: !ok });
           }}
         />
@@ -3937,12 +4135,14 @@ function App() {
           palette={paletteSig}
           onSelect={(chosen) => {
             historyOpen.set(false);
+            clearEscUndoHint();
             if (chosen !== null) {
               histCursor = -1;
               histActive.set(false);
               savedDraft = "";
               setComposerText(chosen, { suppressCompletions: true, focus: true });
             } else {
+              lastInterruptAt = Date.now();
               refocusComposer();
             }
           }}
@@ -3954,10 +4154,12 @@ function App() {
         if (!q.length || modalOpen()) return null;
         const p = paletteSig();
         const head = q[0].replace(/\s+/g, " ").trim();
+        const isSteer = !head.startsWith("/") && !head.startsWith("!");
+        const label = isSteer ? "steering" : "queued";
         return (
           <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8, paddingHorizontal: 8, flexShrink: 0 }}>
             <Text style={{ color: p.warn, flex: 1, minWidth: 0, numberOfLines: 1, textOverflow: "ellipsis" }}>
-              {`↳ queued (${q.length}): ${head}`}
+              {`↳ ${label} (${q.length}): ${head}`}
             </Text>
             <Button
               testID="clear-queue-btn"
@@ -4027,7 +4229,7 @@ function App() {
         ) : null
       }
 
-      <View style={{ display: modalOpen() ? "none" : "flex", position: "relative", flexShrink: 0 }}>
+      <View style={{ display: modalOpen() ? "none" : "flex", position: "relative", flexShrink: 0, width: "100%", minWidth: 0 }}>
         <CompletionPopup
           visible={hasCompletions}
           entries={completionMatches}

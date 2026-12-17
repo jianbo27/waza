@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import contextlib
 import importlib
 import importlib.util
 import inspect
@@ -1018,7 +1019,7 @@ class CloudSession:
         import ast
         import keyword
 
-        reserved = {*self.host, "sh", "read", "edit", "read_many", "find_files", "grep", "edit_many", "make_tool", "find_tools", "submit", "transcript", "parallel", "bg", "jobs", "wait", "cancel_job"}
+        reserved = {*self.host, "sh", "read", "edit", "read_many", "find_files", "grep", "edit_many", "make_tool", "find_tools", "submit", "transcript", "parallel", "bg", "jobs", "wait", "cancel_job", "read_output"}
         if not name or not name.isidentifier() or keyword.iskeyword(name) or name.startswith(("_", "test_")) or name in reserved:
             return False
         if not source or not source.strip():
@@ -1036,6 +1037,11 @@ class CloudSession:
         dest = self.toolbox.path(name)
         if dest.is_symlink():
             return False
+        existed = dest.exists() and not dest.is_symlink()
+        prev_text = ""
+        if existed:
+            with contextlib.suppress(OSError):
+                prev_text = self.toolbox._read_no_follow(dest)
         fd, tmp_s = tempfile.mkstemp(dir=self.toolbox.root, prefix=f".{name}.", suffix=".py.tmp")
         tmp = Path(tmp_s)
         try:
@@ -1046,18 +1052,45 @@ class CloudSession:
             tmp.unlink(missing_ok=True)
             raise
         now = time.strftime("%Y-%m-%dT%H:%M:%S")
+        from .toolbox import _digest, _safe_int
+
+        if existed and prev_text:
+            raw_e = self.toolbox._stats_raw().get(name)
+            prev_v = max(1, _safe_int(raw_e.get("version") if isinstance(raw_e, dict) else 0, 1))
+            prev_sha = _digest(prev_text)[:16]
+            if not any(h.get("name") == name and h.get("sha256") == prev_sha for h in self.toolbox.history(name, limit=20)):
+                prev_snap = self.toolbox._save_snapshot(name, prev_v, prev_text)
+                if prev_snap:
+                    self.toolbox._append_journal(
+                        {"ts": now, "action": "snapshot", "name": name, "version": prev_v, "sha256": prev_sha, "lines": len(prev_text.splitlines()), "snapshot": prev_snap}
+                    )
+        hist_max = self.toolbox._max_history_version(name)
+        new_ver = [1]
 
         def bump(stats):
             entry = stats.setdefault(name, {"uses": 0, "fails": 0, "made": now, "born": clock(stats)})
-            entry["version"] = entry.get("version", 0) + 1
+            entry["version"] = max(_safe_int(entry.get("version"), 0), hist_max, 1 if existed else 0) + 1
             entry["updated"] = now
+            new_ver[0] = entry["version"]
 
         self.toolbox._update(bump)
+        snap_name = self.toolbox._save_snapshot(name, new_ver[0], text)
+        self.toolbox._append_journal(
+            {
+                "ts": now,
+                "action": "update" if existed else "make",
+                "name": name,
+                "version": new_ver[0],
+                "sha256": _digest(text)[:16],
+                "lines": len(text.splitlines()),
+                **({"snapshot": snap_name} if snap_name else {}),
+            }
+        )
         return True
 
     def own(self) -> set[str]:
         """Names in the remote namespace that waza put there."""
-        return {*self.host, *self.made, "sh", "read", "edit", "read_many", "find_files", "grep", "edit_many", "make_tool", "find_tools", "submit", "transcript"}
+        return {*self.host, *self.made, "sh", "read", "edit", "read_many", "find_files", "grep", "edit_many", "make_tool", "find_tools", "submit", "transcript", "read_output"}
 
     def end_task(self) -> tuple[list[str], list[str]]:
         """Record which tools the task used. Returns (used, retired)."""
@@ -1155,6 +1188,37 @@ class CloudSession:
             res, _, _ = self.run(code)
             out.append((name, None if self.error is None and res.strip() == "ok" else (self.error or res.strip())))
         return out
+
+    def rollback_tool(self, name: str, version: int | None = None) -> tuple[bool, str]:
+        """Verify a previous snapshot inside the cloud sandbox, persist it on the host toolbox, and reload it remotely."""
+        chosen, snap_text, err = self.toolbox.resolve_rollback(name, version=version)
+        if chosen is None or snap_text is None:
+            return False, err
+        b64 = base64.b64encode(snap_text.encode("utf-8")).decode("ascii")
+        seed_names = ("sh", "read", "edit", "read_many", "find_files", "grep", "edit_many", *self.made)
+        check_code = (
+            f"import base64 as _ub64\n"
+            f"_uns = {{'__builtins__': __builtins__, **{{k: globals()[k] for k in {seed_names!r} if k in globals()}}}}\n"
+            f"exec(compile(_ub64.b64decode({b64!r}).decode('utf-8'), {name + '.py'!r}, 'exec'), _uns)\n"
+            f"assert callable(_uns.get({name!r})), 'not callable'\n"
+            f"_utest = _uns.get({'test_' + name!r})\n"
+            f"if callable(_utest): _utest()\n"
+            f"del _ub64, _uns, _utest\n"
+            f"print('ok')\n"
+        )
+        res, _, _ = self.run(check_code)
+        if self.error is not None or res.strip() != "ok":
+            return False, f"rollback aborted: snapshot for `{name}` failed fresh-namespace tests:\n{self.error or res.strip()}"
+        ok, msg = self.toolbox.commit_rollback(name, chosen, snap_text)
+        if ok:
+            reload_code = (
+                f"import base64 as _ub64\n"
+                f"exec(compile(_ub64.b64decode({b64!r}).decode('utf-8'), {name + '.py'!r}, 'exec'), globals())\n"
+                f"del _ub64\n"
+            )
+            self.run(reload_code)
+            self.made[name] = None
+        return ok, msg
 
     def snapshot(self) -> tuple[str, list[str]]:
         with self._lock:

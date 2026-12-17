@@ -26,11 +26,13 @@ waza --resume                     # resume the latest saved session (messages, g
 waza --worktree feat-cache        # work inside an isolated git worktree & branch (.waza/worktrees/feat-cache)
 waza --tui classic                # force the classic prompt_toolkit + rich TUI fallback
 waza -p "which files changed most this month?"   # one task; the answer goes to stdout
+git diff | waza -p "review this" -o review.md    # pipe stdin context & write final answer to file
 waza --goal "make the tests pass"                 # rounds of work until a check shows it is done
 waza -m openai/<model>            # any provider/model (default anthropic/claude-opus-5-5)
 waza -m magpie/<id>               # a model of magpie's gateway; waza models lists them
+waza --sandbox read-only          # OS-enforced read-only local sandbox (workspace writes blocked)
 waza --net                        # let sandboxed code use the network
-waza tools                        # list, show, test, approve, rm, export, or sandbox-import made tools
+waza tools                        # list, show, test, history, rollback, approve, rm, export, or import tools
 waza mcp                          # serve the namespace and the made tools over MCP (stdio)
 ```
 
@@ -42,11 +44,11 @@ To give another agent the same namespace and toolbox, add waza as a stdio MCP se
 
 ## How it works
 
-Each turn the model writes a Python block. Variables, functions, and a persistent `asyncio` event loop stay alive in the namespace between blocks, so dependent steps run in one block with native top-level `await`, `parallel()`, and `bg()` background jobs instead of one call each.
+Each turn the model writes a Python block. Variables, functions, and a persistent `asyncio` event loop stay alive in the namespace between blocks, so dependent steps run in one block with native top-level `await`, `parallel()`, and `bg()` background jobs instead of one call each. Clipped block outputs stay retained in memory (`read_output(id, start, lines, grep=...)`) so the model can paginate or grep long logs without re-running commands.
 
-The namespace runs in its own process inside the operating system's sandbox (Seatbelt on macOS, bubblewrap on Linux). Built-in file/shell tools (`sh`, `read`, `read_many`, `edit`, `edit_many`, `grep`, `find_files`) execute inside that sandbox: code can read files but not credential stores such as `~/.ssh`; it can write only in the working directory, the tools directory and temp; it has no network unless you pass `--net` or type `/sandbox net on`; and your API keys aren't in its environment. Because the sandbox limits what a block can do, waza doesn't stop to ask before each one. Custom host tools (such as `swarm`, or functions passed via `Agent(tools=...)`) stay in waza's own process and are called over a pipe. Repository instructions are read automatically from `WAZA.md` (falling back to `AGENTS.md` and `CLAUDE.md`). See [security](https://github.com/jianbo27/waza/blob/main/docs/security.md).
+The namespace runs in its own process inside the operating system's sandbox (Seatbelt on macOS, bubblewrap on Linux). Built-in file/shell tools (`sh`, `read`, `read_many`, `edit`, `edit_many`, `grep`, `find_files`) execute inside that sandbox: code can read files but not credential stores such as `~/.ssh`; it can write only in the working directory, the tools directory, extra `--add-dir` directories, and temp (or temp only with `--sandbox read-only`); it has no network unless you pass `--net` or type `/sandbox net on`; and your API keys aren't in its environment. Because the sandbox limits what a block can do, waza doesn't stop to ask before each one. While a task is running, typing a prompt and pressing `Enter` steers the active turn at the next safe step, and long `sh()` commands stream live progress into the working strip. Custom host tools (such as `llm` for bounded stateless sub-inferences over slices of context, `swarm`, or functions passed via `Agent(tools=...)`) stay in waza's own process and are called over a pipe. Instructions are loaded from `~/.config/waza/{WAZA,AGENTS}.md` and from each directory down to cwd (`WAZA.override.md` / `AGENTS.override.md` override `WAZA.md` / `AGENTS.md` / `CLAUDE.md`). See [security](https://github.com/jianbo27/waza/blob/main/docs/security.md).
 
-When the model writes logic worth keeping, it calls `make_tool(fn, test)`. waza runs the test in a fresh namespace and keeps the function only if it passes; from then on the function is a tool in every session. Remaking a tool must still pass the tests it passed before.
+When the model writes logic worth keeping, it calls `make_tool(fn, test)`. waza runs the test in a fresh namespace and keeps the function only if it passes; from then on the function is a tool in every session. Remaking a tool must still pass the tests it passed before, and every make/update/retire writes an append-only journal (`tools/history.jsonl` + `.history/`) so `waza tools rollback NAME [VERSION]` can re-verify and restore any earlier version.
 
 waza counts which tasks use each tool and lists the most useful first. A tool that fails in 3 or more tasks, and more often than it works, is retired. After a recurring task that took two or more code blocks, or more than 8 lines of code, and made nothing, interactive sessions show a non-blocking tip to run `/learn` (or enable `/learn auto on`); headless runs (`-p`) ask the model once automatically.
 
@@ -89,7 +91,7 @@ uv venv && uv pip install -e .
 uvx ty check                                            # types, with ty
 uvx ruff check --select F,B src tests scripts examples  # lint, with ruff
 nsh check tui-nsh && nsh test tui-nsh                   # nsh TUI typecheck & tests
-nsh build --release tui-nsh -o src/waza/nsh_tui          # rebuild embedded nsh bundle
+(cd tui-nsh && nsh build --release) && cp tui-nsh/.nsh/out/{bundle.js,app.json,capabilities.json} src/waza/nsh_tui/  # rebuild embedded nsh bundle
 ```
 
 The sandbox tests run where a sandbox is available: macOS, or Linux with `bwrap` installed.

@@ -1,8 +1,8 @@
 name: ci
 
 # Pull requests, pushes to main and v* tags run the tests on Linux (with bubblewrap, so the
-# sandbox tests run) and macOS, on the oldest, a middle and the newest supported Python, and
-# check types with ty.
+# sandbox tests run) and macOS, on the oldest, a middle and the newest supported Python,
+# check types with ty and lint with ruff, and verify the shipped nsh TUI bundle + headless tests.
 # Pushing a tag such as v0.0.0.1, v0.0.0.2, v0.0.0.2rc1, or v0.0.0.1.post1 runs all checks,
 # builds the package, pauses for manual approval on the "pypi" environment, publishes to PyPI
 # (trusted publishing), and creates a GitHub release (marked prerelease for a/b/rc/dev tags).
@@ -99,6 +99,7 @@ jobs:
           grep -Fq "version: \"$v\"" tui-nsh/App.tsx
           grep -Fq "signal(\"$v\")" tui-nsh/App.tsx
           grep -Fq "waza $v" tui-nsh/App.test.tsx
+          grep -Fq "version: \"$v\"" tui-nsh/App.test.tsx
           grep -Fq "$v" src/waza/nsh_tui/bundle.js
           uv build
           .venv/bin/python - <<'PY'
@@ -114,10 +115,49 @@ jobs:
           PY
           rm -rf dist
 
+  tui:
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    env:
+      NSH_VERSION: "0.10.0"
+      NSH_SHA256: "e3cf02629ba3efc781f76a60a29b7a85d89c5fba700dc868f346136f987e7f01"
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Verify pinned nsh version matches nsh_host.py
+        run: |
+          host_v=$(sed -n 's/^NSH_VERSION = "\(.*\)"/\1/p' src/waza/nsh_host.py)
+          test "$host_v" = "$NSH_VERSION" || { echo "ci.yml NSH_VERSION ($NSH_VERSION) != src/waza/nsh_host.py ($host_v)" >&2; exit 1; }
+      - name: Install pinned nsh
+        run: |
+          work=$(mktemp -d)
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "https://github.com/longbridge/nsh/releases/download/v${NSH_VERSION}/nsh-linux-x86_64.tar.gz" \
+            -o "$work/nsh.tar.gz"
+          echo "${NSH_SHA256}  $work/nsh.tar.gz" | sha256sum -c -
+          tar -xzf "$work/nsh.tar.gz" -C "$work"
+          rm -rf "$HOME/.nsh"
+          mv "$work/nsh" "$HOME/.nsh"
+          rm -rf "$work"
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+      - name: Type-check nsh TUI
+        run: nsh check tui-nsh
+      - name: Check shipped nsh bundle is up to date
+        run: |
+          nsh --version
+          (cd tui-nsh && nsh build --release)
+          for f in bundle.js app.json capabilities.json; do
+            cmp -s "tui-nsh/.nsh/out/$f" "src/waza/nsh_tui/$f" || {
+              echo "src/waza/nsh_tui/$f is stale: run (cd tui-nsh && nsh build --release) and copy tui-nsh/.nsh/out/{bundle.js,app.json,capabilities.json} to src/waza/nsh_tui/" >&2
+              exit 1
+            }
+          done
+      - name: Test nsh TUI
+        run: nsh test tui-nsh
+
   testpypi:
     timeout-minutes: 15
     if: github.event_name == 'workflow_dispatch' && inputs.publish_testpypi == true
-    needs: [test, test-macos, types]
+    needs: [test, test-macos, types, tui]
     runs-on: ubuntu-latest
     environment: testpypi
     permissions:
@@ -146,7 +186,7 @@ jobs:
   release:
     timeout-minutes: 15
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, test-macos, types]
+    needs: [test, test-macos, types, tui]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -169,6 +209,7 @@ jobs:
           grep -Fq "version: \"$v\"" tui-nsh/App.tsx
           grep -Fq "signal(\"$v\")" tui-nsh/App.tsx
           grep -Fq "waza $v" tui-nsh/App.test.tsx
+          grep -Fq "version: \"$v\"" tui-nsh/App.test.tsx
           grep -Fq "$v" src/waza/nsh_tui/bundle.js
       - run: uv build
       - name: Verify built wheel contents

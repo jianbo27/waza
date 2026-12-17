@@ -251,16 +251,19 @@ class Worker:
         self.session.on_make = lambda name: self.send({"made": name})
         return {"made": list(self.session.made), "listing": self.session.listing()}
 
-    def op_run(self, code):
-        from .repl import clip
-
+    def op_run(self, code, progress=False):
         s = self.session
-        result, captured = self.guarded(lambda: s.run(code))
+        prev_progress = s.on_progress
+        s.on_progress = (lambda line: self.send({"progress": line})) if progress else None
+        try:
+            result, captured = self.guarded(lambda: s.run(code))
+        finally:
+            s.on_progress = prev_progress
         if result is KeyboardInterrupt:
             return {"out": f"{captured}\nKeyboardInterrupt".strip(), "submitted": False, "value": None, "error": True}
         out, submitted, value = result
         if captured:  # os.system, subprocesses and C code write to the fds directly
-            out = clip(captured if out == "(no output)" else f"{captured}\n{out}", s.repl.limit)
+            out = s.repl.combine_captured(captured, out)
         return {"out": out, "submitted": submitted, "value": jsonable(value), "error": s.repl.error is not None}
 
     def op_call_tool(self, name, args):
@@ -290,6 +293,10 @@ class Worker:
 
     def op_check_all(self):
         return self.session.check_all()
+
+    def op_rollback_tool(self, name, version=None):
+        ok, msg = self.session.rollback_tool(name, version=version)
+        return {"ok": ok, "msg": msg}
 
     def op_snapshot(self):
         return self.session.snapshot()
@@ -403,6 +410,7 @@ class WorkerSession:
         self.python = python or sys.executable  # the interpreter code runs under, such as the project's own
         self.made, self.new, self.transcript = {}, [], []
         self.on_make = None
+        self.on_progress = None
         self.error = None
         self._notice: str | None = None  # an interrupt cost the namespace: said with the next block's output
         self.proc: subprocess.Popen[bytes] | None = None
@@ -762,6 +770,12 @@ class WorkerSession:
                     self._listing_cache = None
                 if self.on_make:
                     self.on_make(msg["made"])
+            elif "progress" in msg:
+                if self.on_progress:
+                    try:
+                        self.on_progress(str(msg["progress"]))
+                    except Exception:
+                        pass
             elif "fail" in msg:
                 raise RuntimeError(f"worker: {msg['fail']}")
             elif "reply" in msg:
@@ -779,10 +793,32 @@ class WorkerSession:
             value = fn(*msg["args"], **msg["kwargs"])
             reply = {"value": pack(value)}
         except Exception as e:
-            try:
-                reply = {"error": pack(e)}
-            except Exception:
-                reply = {"error": pack(RuntimeError(f"{type(e).__name__}: {e}"))}
+            # Never pickle arbitrary third-party/SDK exception objects across the sandbox boundary: SDK errors
+            # (e.g. AnthropicError / httpx.Request) carry live Authorization/x-api-key headers in __dict__.
+            _safe_exc_types = (
+                ValueError,
+                TypeError,
+                RuntimeError,
+                PermissionError,
+                KeyError,
+                IndexError,
+                FileNotFoundError,
+                FileExistsError,
+                TimeoutError,
+                LookupError,
+                ArithmeticError,
+                ZeroDivisionError,
+            )
+            if type(e) is KeyError:
+                arg0 = e.args[0] if len(e.args) == 1 and isinstance(e.args[0], (str, int, float, bool, type(None))) else str(e)
+                safe_e: Exception = KeyError(arg0)
+            elif type(e) in _safe_exc_types:
+                safe_e = type(e)(str(e))
+            elif isinstance(e, OSError):
+                safe_e = OSError(e.errno, e.strerror or str(e))
+            else:
+                safe_e = RuntimeError(f"{type(e).__name__}: {e}")
+            reply = {"error": pack(safe_e)}
         except KeyboardInterrupt:
             reply = {"error": pack(KeyboardInterrupt())}
             if cid is not None:
@@ -878,7 +914,7 @@ class WorkerSession:
         """Run a block. Returns (output, submitted, value)."""
         try:
             self._ensure_ready()
-            r = self._guarded("run", code=code)
+            r = self._guarded("run", code=code, progress=bool(self.on_progress))
         except Died as e:
             self.error = e
             return self._with_notice(str(e)), False, None
@@ -949,6 +985,15 @@ class WorkerSession:
     def check_all(self):
         lim = (self.timeout + GRACE) if self.timeout else 120
         return self._meta_ask("check_all", limit=lim)
+
+    def rollback_tool(self, name, version=None):
+        lim = (self.timeout + GRACE) if self.timeout else 120
+        r = self._meta_ask("rollback_tool", limit=lim, name=name, version=version)
+        if r.get("ok"):
+            self.made[name] = None
+            with self._lifecycle_lock:
+                self._listing_cache = None
+        return bool(r.get("ok")), str(r.get("msg") or "")
 
     def snapshot(self):
         return self._meta_ask("snapshot")

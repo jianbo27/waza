@@ -12,6 +12,7 @@ other provider connected with /connect, such as deepseek/deepseek-chat (see keys
 With no model named, WAZA_MODEL or the model in ~/.config/waza/config.json is used, else DEFAULT.
 """
 
+import contextlib
 import importlib.util
 import io
 import json
@@ -666,6 +667,18 @@ def _mark_anthropic_msg(target, cc):
     return target
 
 
+def _strip_cache_control(messages):
+    """Remove any explicit cache_control keys from message content blocks when block caching is disabled."""
+    out = []
+    for m in messages:
+        content = m.get("content")
+        if isinstance(content, list) and any(isinstance(b, dict) and "cache_control" in b for b in content):
+            out.append({**m, "content": [{k: v for k, v in b.items() if k != "cache_control"} if isinstance(b, dict) else b for b in content]})
+        else:
+            out.append(m)
+    return out
+
+
 def _with_anthropic_breakpoints(messages, cc, include_last: bool = False):
     """Non-destructively attach cache breakpoints on stable turn boundaries so retries and re-prompts hit cache
     (system + penultimate turn, plus latest turn when top-level cache_control is disabled)."""
@@ -782,8 +795,8 @@ class Anthropic:
         new_session(self.headers, session_id=session_id)
         self._history_thinking_ok = True
 
-    def __call__(self, system, messages, on_delta=None, on_thinking=None, on_code_ready=None):
-        allow_early_cut = os.environ.get("WAZA_EARLY_CUT", "1").strip().lower() not in ("0", "false", "no", "off")
+    def __call__(self, system, messages, on_delta=None, on_thinking=None, on_code_ready=None, *, stop_on_code=True):
+        allow_early_cut = stop_on_code and os.environ.get("WAZA_EARLY_CUT", "1").strip().lower() not in ("0", "false", "no", "off")
         t_req = time.monotonic()
         t_first: float | None = None
         early_cut = False
@@ -794,24 +807,33 @@ class Anthropic:
         clean_msgs = _normalize_anthropic_messages(messages, drop_thinking=not getattr(self, "_history_thinking_ok", True))
         stream_retries = 0
         while True:
+            cap_lock = getattr(self, "_client_lock", None) or contextlib.nullcontext()
+            with cap_lock:
+                used_fb = bool(self.model in self.FALLBACKS and getattr(self, "_fallbacks_ok", True))
+                used_think = bool(getattr(self, "thinking", False))
+                used_eff = bool(used_think and getattr(self, "effort", None) and getattr(self, "_effort_ok", True))
+                used_ttl = bool(getattr(self, "_cache_ttl_ok", True))
+                used_block = bool(getattr(self, "_block_cache_ok", True))
+                used_top = bool(getattr(self, "_top_cache_ok", True))
+                used_hist_think = bool(getattr(self, "_history_thinking_ok", True))
             extra: dict[str, Any] = {}
-            if self.model in self.FALLBACKS and getattr(self, "_fallbacks_ok", True):
+            if used_fb:
                 extra = {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
-            if self.thinking:
+            if used_think:
                 extra["thinking"] = {"type": "adaptive"}
-            if self.thinking and self.effort and getattr(self, "_effort_ok", True):
+            if used_eff:
                 extra["output_config"] = {"effort": self.effort}
             if self.headers:
                 extra["extra_headers"] = dict(self.headers)
-            cc = _anthropic_cache_control(self._cache_ttl_ok)
-            if self._block_cache_ok and isinstance(system, str) and system:
+            cc = _anthropic_cache_control(used_ttl)
+            if used_block and isinstance(system, str) and system:
                 sys_arg: Any = [{"type": "text", "text": system, "cache_control": cc}]
-                msg_arg = _with_anthropic_breakpoints(clean_msgs, cc, include_last=not self._top_cache_ok)
+                msg_arg = _with_anthropic_breakpoints(clean_msgs, cc, include_last=not used_top)
             else:
                 sys_arg = system
-                msg_arg = clean_msgs
+                msg_arg = _strip_cache_control(clean_msgs)
             call_kw = dict(extra)
-            if self._top_cache_ok:
+            if used_top:
                 call_kw["cache_control"] = cc
             t_req = time.monotonic()
             t_first = None
@@ -948,30 +970,37 @@ class Anthropic:
                     for m in clean_msgs
                 )
                 if (
-                    getattr(self, "_history_thinking_ok", True)
+                    used_hist_think
                     and "thinking" in said
                     and (in_history or ("signature" in said and has_hist_thinking))
                 ):
-                    self._history_thinking_ok = False  # e.g. signatures from another key, or stripped by a gateway
+                    with cap_lock:
+                        self._history_thinking_ok = False  # e.g. signatures from another key, or stripped by a gateway
                     clean_msgs = _normalize_anthropic_messages(messages, drop_thinking=True)
                     continue
-                if self._cache_ttl_ok and "ttl" in cc and "ttl" in said:
-                    self._cache_ttl_ok = False
+                if used_ttl and "ttl" in cc and "ttl" in said:
+                    with cap_lock:
+                        self._cache_ttl_ok = False
                     continue
-                if self._top_cache_ok and "cache_control" in said:
-                    self._top_cache_ok = False
+                if used_top and "cache_control" in said:
+                    with cap_lock:
+                        self._top_cache_ok = False
                     continue
-                if self._block_cache_ok and "cache_control" in said:
-                    self._block_cache_ok = False
+                if used_block and "cache_control" in said:
+                    with cap_lock:
+                        self._block_cache_ok = False
                     continue
-                if getattr(self, "_fallbacks_ok", True) and "fallbacks" in extra and ("fallback" in said or "beta" in said):
-                    self._fallbacks_ok = False
+                if used_fb and "fallbacks" in extra and ("fallback" in said or "beta" in said):
+                    with cap_lock:
+                        self._fallbacks_ok = False
                     continue
-                if getattr(self, "_effort_ok", True) and "output_config" in extra and ("output_config" in said or "effort" in said):
-                    self._effort_ok = False
+                if used_eff and "output_config" in extra and ("output_config" in said or "effort" in said):
+                    with cap_lock:
+                        self._effort_ok = False
                     continue
-                if self.thinking and not in_history and ("thinking" in said or "adaptive" in said):
-                    self.thinking = False
+                if used_think and not in_history and ("thinking" in said or "adaptive" in said):
+                    with cap_lock:
+                        self.thinking = False
                     continue
                 raise
             except Exception as e:
@@ -1206,16 +1235,23 @@ class OpenAI:
             early_cut=early_cut,
         )
 
-    def __call__(self, system, messages, on_delta=None, on_thinking=None, on_code_ready=None):
+    def __call__(self, system, messages, on_delta=None, on_thinking=None, on_code_ready=None, *, stop_on_code=True):
         from .compact import text_of
 
         norm_messages = _normalize_openai_messages(messages)
         messages = [{"role": "system", "content": system}, *norm_messages]
-        allow_early_cut = os.environ.get("WAZA_EARLY_CUT", "1").strip().lower() not in ("0", "false", "no", "off")
-        usage, stop = {}, self.stop
+        allow_early_cut = stop_on_code and os.environ.get("WAZA_EARLY_CUT", "1").strip().lower() not in ("0", "false", "no", "off")
+        usage, stop = {}, (self.stop if stop_on_code else False)
         stream_ok = True
         stream_retries = 0
         while True:
+            cap_lock = getattr(self, "_client_lock", None) or contextlib.nullcontext()
+            with cap_lock:
+                used_effort = getattr(self, "effort", None)
+                used_cache_key = getattr(self, "cache_key", None)
+                used_retention = bool(getattr(self, "_cache_retention_ok", False))
+                used_mct = bool(getattr(self, "_max_completion_tokens", False))
+                used_so = bool(getattr(self, "_stream_options_ok", False))
             t_req = time.monotonic()
             timing: dict[str, float | None] = {"first": None}
             can_stream = (
@@ -1242,24 +1278,30 @@ class OpenAI:
                 )
             except self.openai.BadRequestError as e:
                 said = str(e).lower()
-                if self.effort and "reasoning_effort" in said:
-                    supported = _supported_levels(said)
-                    if supported and self.effort in LEVELS and self.effort not in supported:
-                        self.effort = nearest(self.effort, supported)  # only the value was refused
-                    else:
-                        self.effort = None
+                if used_effort and "reasoning_effort" in said:
+                    with cap_lock:
+                        if self.effort == used_effort:
+                            supported = _supported_levels(said)
+                            if supported and self.effort in LEVELS and self.effort not in supported:
+                                self.effort = nearest(self.effort, supported)  # only the value was refused
+                            else:
+                                self.effort = None
                     continue
-                if self.cache_key and "prompt_cache_key" in said:
-                    self.cache_key = None
+                if used_cache_key and "prompt_cache_key" in said:
+                    with cap_lock:
+                        self.cache_key = None
                     continue
-                if self._cache_retention_ok and "prompt_cache_retention" in said:
-                    self._cache_retention_ok = False
+                if used_retention and "prompt_cache_retention" in said:
+                    with cap_lock:
+                        self._cache_retention_ok = False
                     continue
-                if not self._max_completion_tokens and "max_completion_tokens" in said:
-                    self._max_completion_tokens = True
+                if not used_mct and "max_completion_tokens" in said:
+                    with cap_lock:
+                        self._max_completion_tokens = True
                     continue
-                if self._stream_options_ok and "stream_options" in said:
-                    self._stream_options_ok = False
+                if used_so and "stream_options" in said:
+                    with cap_lock:
+                        self._stream_options_ok = False
                     continue
                 if can_stream and re.search(r"\bstream\b", said):
                     stream_ok = False
@@ -1270,7 +1312,9 @@ class OpenAI:
                 )
                 if not (req_stop and refused):
                     raise
-                self.stop = stop = False  # e.g. reasoning models that take no stop sequences
+                with cap_lock:
+                    self.stop = False  # e.g. reasoning models that take no stop sequences
+                stop = False
                 continue
             except Exception as e:
                 transient = (

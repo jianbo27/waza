@@ -455,33 +455,72 @@ class Policy:
     template: str = ""
     api_url: str = ""
     target: str = ""
+    read_only: bool = False
+    extra_dirs: list = field(default_factory=list)
+    home_dir: Path | None = None
 
     def __post_init__(self):
         self.provider = (self.provider or "local").strip().lower()
-        self.write = [_real(p) for p in self.write]
+        self.write = [] if self.read_only else [_real(p) for p in self.write]
+        self.extra_dirs = [_real(p) for p in self.extra_dirs]
+        if self.home_dir is not None:
+            self.home_dir = _real(self.home_dir)
 
     @property
     def is_remote(self) -> bool:
         return self.provider in ("e2b", "daytona")
 
+    @staticmethod
+    def validate_extra_dir(raw: str | Path) -> Path:
+        """Validate a user-supplied --add-dir path before granting local sandbox write access."""
+        p = Path(raw).expanduser()
+        rp = _real(p)
+        user_home = _real(Path.home())
+        if rp in (user_home, Path("/")):
+            raise ValueError(f"refusing to add broad directory {rp} to sandbox writes")
+        creds = credential_paths()
+        if any(rp == cp or rp.is_relative_to(cp) or cp.is_relative_to(rp) for cp in creds):
+            raise ValueError(f"refusing to add credential directory {rp} to sandbox writes")
+        if not rp.exists():
+            raise ValueError(f"directory does not exist: {raw}")
+        if not rp.is_dir():
+            raise ValueError(f"not a directory: {raw}")
+        return rp
+
     @classmethod
-    def default(cls, home, network=False):
-        """The working directory (unless it is the home or root directory), the tools directory, and WAZA_SANDBOX_WRITE."""
+    def default(cls, home, network=False, *, read_only=False, extra_write=()):
+        """The working directory (unless it is the home or root directory), the tools directory, --add-dir, and WAZA_SANDBOX_WRITE."""
+        home_p = Path(home)
+        home_real = _real(home_p) if not home_p.is_symlink() else None
+        if read_only:
+            kept_extra = []
+            for d in extra_write or ():
+                try:
+                    kept_extra.append(cls.validate_extra_dir(d))
+                except ValueError:
+                    pass
+            return cls([], network, read_only=True, extra_dirs=kept_extra, home_dir=home_real)
+        extra_resolved = [cls.validate_extra_dir(d) for d in (extra_write or ())]
         user_home = _real(Path.home())
         cwd, write = _real(Path.cwd()), []
         if cwd not in (user_home, Path("/")):
             write.append(cwd)
-        home_p = Path(home)
         tools_p = home_p / "tools"
         # Refuse symlinked .waza or .waza/tools (an untrusted repo committing `.waza/tools -> ../../..` must never
         # gain write access to ~ or arbitrary host directories).
-        if not home_p.is_symlink() and not tools_p.is_symlink():
-            home_real = _real(home_p)
+        if home_real is not None and not tools_p.is_symlink():
             tools_real = _real(tools_p)
             if tools_real.is_relative_to(home_real) and tools_real not in (user_home, Path("/")):
                 write.append(tools_real)
-        write += [_real(p) for p in os.environ.get("WAZA_SANDBOX_WRITE", "").split(os.pathsep) if p]
-        return cls(write, network)
+        for d in extra_resolved:
+            if d not in write:
+                write.append(d)
+        for raw_env in os.environ.get("WAZA_SANDBOX_WRITE", "").split(os.pathsep):
+            if raw_env:
+                rp = _real(raw_env)
+                if rp not in write:
+                    write.append(rp)
+        return cls(write, network, read_only=False, extra_dirs=extra_resolved, home_dir=home_real)
 
     @classmethod
     def cloud(cls, provider: str, *, template: str = "", api_url: str = "", target: str = ""):
@@ -501,8 +540,14 @@ class Policy:
                 "filesystem. Local host files are not directly visible unless uploaded with `/sandbox sync`; tools you save via "
                 "`make_tool` are automatically synced back to the user's local `~/.waza/tools`."
             )
-        dirs = ", ".join(str(p) for p in self.write) or "no project directories"
         net = "It can use the network." if self.network else "It has no network access."
+        if self.read_only:
+            return (
+                "Your code runs in a read-only OS sandbox. It can read workspace files (except credential stores such as ~/.ssh) "
+                f"and write only in the temporary directory—workspace writes are blocked by the OS. {net} "
+                "If a task needs workspace writes, tell the user to run /sandbox on."
+            )
+        dirs = ", ".join(str(p) for p in self.write) or "no project directories"
         return (
             "Your code runs in a sandbox. It can read files, except credential stores such as ~/.ssh, and write only in "
             f"{dirs} and the temporary directory. {net} If a task needs more, say so: the user can run /sandbox net on "
@@ -512,6 +557,8 @@ class Policy:
     def label(self):
         if self.is_remote:
             return f"{self.provider} ({self.template})" if self.template else self.provider
+        if self.read_only:
+            return "sandbox · ro + net" if self.network else "sandbox · ro"
         return "sandbox + net" if self.network else "sandbox"
 
     def flags(self):
@@ -521,7 +568,13 @@ class Policy:
             if self.template:
                 out += ["--sandbox-template", self.template]
             return out
-        return ["--net"] if self.network else []
+        out = ["--sandbox", "read-only"] if self.read_only else []
+        if self.network:
+            out.append("--net")
+        if not self.read_only:
+            for d in self.extra_dirs:
+                out += ["--add-dir", str(d)]
+        return out
 
     # --- launching ---
 
@@ -561,7 +614,10 @@ class Policy:
         def paths(kind, items):
             return " ".join(f'({kind} "{_quote(p)}")' for p in items)
 
-        writable = [*self.write, _real(tmp), Path("/private/tmp")]
+        # In read-only mode, allow writes ONLY inside the worker's own private temp directory (_real(tmp)),
+        # omitting /private/tmp completely so neither /tmp-resident workspaces, external --home /tmp/... tools,
+        # nor unanchored /private/tmp ancestor renames can ever mutate files outside private tmp.
+        writable = [_real(tmp)] if self.read_only else [*self.write, _real(tmp), Path("/private/tmp")]
         protected = []
         seen_prot: set[Path] = set()
         git_files: list[Path] = []
@@ -665,6 +721,21 @@ class Policy:
     def bwrap_args(self, tmp=None):
         args = ["--die-with-parent", "--new-session", "--unshare-pid", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
         args += ["--tmpfs", "/tmp"]
+        if self.read_only:
+            ro_tmp_binds: list[Path] = []
+            cwd_real = _real(Path.cwd())
+            if cwd_real != Path("/tmp") and cwd_real.is_relative_to(Path("/tmp")) and cwd_real.is_dir():
+                ro_tmp_binds.append(cwd_real)
+            if (
+                self.home_dir is not None
+                and self.home_dir != Path("/tmp")
+                and self.home_dir.is_relative_to(Path("/tmp"))
+                and self.home_dir.is_dir()
+                and not any(self.home_dir == p or self.home_dir.is_relative_to(p) for p in ro_tmp_binds)
+            ):
+                ro_tmp_binds.append(self.home_dir)
+            for p in ro_tmp_binds:
+                args += ["--ro-bind", str(p), str(p)]
         if not self.network:
             args.append("--unshare-net")
         for rp in self.write:

@@ -13,7 +13,7 @@ from pathlib import Path
 
 _MAX_HOST_BYTES = 64 * 1024 * 1024  # 64 MB safety cap on downloaded / extracted host binary
 
-NSH_VERSION = "0.9.0"
+NSH_VERSION = "0.10.0"
 NSH_RELEASE_BASE = f"https://github.com/longbridge/nsh/releases/download/v{NSH_VERSION}"
 ACTIVE = False
 
@@ -133,9 +133,9 @@ def find_host():
         return Path(on_path)
     exe = "nsh-tui-host.exe" if os.name == "nt" else "nsh-tui-host"
     for cand in (
+        _cache_binary(),
         Path.home() / ".nsh" / "runtime" / "tui" / exe,
         Path.home() / ".nsh" / "runtime" / "tui" / "bin" / exe,
-        _cache_binary(),
     ):
         if cand.is_file() and os.access(cand, os.X_OK):
             return cand

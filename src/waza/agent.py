@@ -43,7 +43,7 @@ Acting
 - Everything you do goes through these blocks. This harness intentionally omits JSON/function-calling tool schemas because ```python blocks ARE your live tool interface—do not assume or claim that tools are disabled when no native tool schema is attached. Every function listed under "Functions" below (such as sh, read, edit, grep, find_files) is active and executes as soon as you output a ```python block.
 - Keep results in variables and batch independent reads, searches, or edits in one block (`read_many`, `grep`, `find_files`, `edit_many`, `parallel`). Don't copy data the namespace already holds back into your code.
 - Look before you change anything outside the namespace: write, delete or send in a later block, once you have seen what you act on.
-- A block stops after {timeout} seconds. Top-level `await`, `async for` and `async with` work natively on a persistent event loop; `parallel(fn, items)` / `parallel([tasks])` runs sync, async, or host calls concurrently; `bg(fn, *args)` starts persistent background jobs that keep running between blocks (`jobs()`, `wait()`, `cancel_job()`, or `await job`).
+- A block stops after {timeout} seconds. Top-level `await`, `async for` and `async with` work natively on a persistent event loop; `parallel(fn, items)` / `parallel([tasks])` runs sync, async, or host calls concurrently; `bg(fn, *args)` starts persistent background jobs that keep running between blocks (`jobs()`, `wait()`, `cancel_job()`, or `await job`). Clipped block outputs stay retained in memory—call `read_output(id=None, start=1, lines=200, grep=None)` to paginate or regex-search them without re-running.
 - Before you say a task is done, check it: run the program or the tests, or read back what you wrote.
 - When the task is done, reply without a ```python block: that reply is your answer. To hand back a value instead, call submit(value). If your answer has to show Python code, fence it as ```text.
 {limits}
@@ -104,6 +104,7 @@ SYNTHETIC_USER_PREFIXES = (
     "Go ahead and run the Python block",
     "Which is it? Reply with a first line",
     "[waza: ",
+    "[User steering",
     "[The conversation was compacted",
 )
 VERDICT = re.compile(r"(?i)^[\W_]*(goal\s+met|(?:goal\s+)?not\s+met)\b[\s:.,*_\-\u2013\u2014]*")
@@ -478,7 +479,11 @@ def make_swarm(spec, home, flags=lambda: [], env=dict):
 
 
 def project_instructions(start=None, limit=20_000):
-    """WAZA.md, else AGENTS.md, else CLAUDE.md, in each directory from the git root down to start."""
+    """Global (~/.config/waza/{WAZA,AGENTS}.md) plus per-directory instructions from git root down to start.
+
+    In each repo directory, local override files (`WAZA.override.md`, `AGENTS.override.md`) take precedence
+    over shared files (`WAZA.md`, `AGENTS.md`, `CLAUDE.md`), matching Codex CLI's instruction hierarchy.
+    """
     from .sandbox import credential_paths
 
     here = Path(start or Path.cwd()).resolve()
@@ -487,8 +492,32 @@ def project_instructions(start=None, limit=20_000):
     boundary = root or here
     cred_roots = credential_paths()
     found = []
+
+    # 1) Optional global personal instructions (~/.config/waza/WAZA.md or AGENTS.md, never following symlinks).
+    xdg = os.environ.get("XDG_CONFIG_HOME") or ""
+    xdg_p = Path(xdg).expanduser() if xdg else None
+    global_base = xdg_p if (xdg_p is not None and xdg_p.is_absolute()) else (Path.home() / ".config")
+    global_cfg = global_base / "waza"
+    global_doc = ""
+    try:
+        if global_cfg.is_dir() and not global_cfg.is_symlink():
+            global_real = global_cfg.resolve()
+            for gname in ("WAZA.md", "AGENTS.md"):
+                gcand = global_cfg / gname
+                if gcand.is_symlink() or not gcand.is_file():
+                    continue
+                gresolved = gcand.resolve()
+                if gresolved.parent == global_real:
+                    body = gcand.read_text(encoding="utf-8", errors="replace").strip()
+                    if body:
+                        global_doc = f"{gcand}:\n{body}"
+                        break
+    except OSError:
+        pass
+
+    # 2) Project instructions from git root down to start (override files win per directory).
     for d in reversed(dirs[: dirs.index(root) + 1] if root else [here]):
-        for name in ("WAZA.md", "AGENTS.md", "CLAUDE.md"):
+        for name in ("WAZA.override.md", "AGENTS.override.md", "WAZA.md", "AGENTS.md", "CLAUDE.md"):
             cand = d / name
             if cand.is_symlink() or not cand.is_file():
                 continue
@@ -496,18 +525,287 @@ def project_instructions(start=None, limit=20_000):
                 resolved = cand.resolve()
                 if not resolved.is_relative_to(boundary) or any(resolved.is_relative_to(cp) for cp in cred_roots):
                     continue
-                found.append(f"{cand}:\n{cand.read_text(encoding='utf-8', errors='replace').strip()}")
-                break
+                body = cand.read_text(encoding="utf-8", errors="replace").strip()
+                if body:
+                    found.append(f"{cand}:\n{body}")
+                    break
+                if name.endswith(".override.md"):
+                    break
             except OSError:
                 continue
-    text = "\n\n".join(found)
-    return text if len(text) <= limit else f"[the start was cut to keep {limit} characters]\n" + text[-limit:]
+    proj_text = "\n\n".join(found)
+    if global_doc:
+        combined = f"{global_doc}\n\n{proj_text}" if proj_text else global_doc
+        if len(combined) <= limit:
+            return combined
+        if not proj_text or len(global_doc) >= limit:
+            return global_doc[:limit]
+        rem = max(0, limit - len(global_doc) - 2)
+        return f"{global_doc}\n\n[the start of project instructions was cut to keep {limit} characters]\n" + proj_text[-rem:]
+    return proj_text if len(proj_text) <= limit else f"[the start was cut to keep {limit} characters]\n" + proj_text[-limit:]
+
+
+_DESTRUCTIVE_SH_RE = re.compile(
+    r"(?im)(?:^|[;&|\n])\s*(?:"
+    r"rm\s+-[a-zA-Z]*[rf][a-zA-Z]*\b|"
+    r"git\s+(?:reset\s+--hard|push\s+(?:[^\n]*\s)?(?:-f|--force|--force-with-lease)\b|clean\s+-[a-zA-Z]*f)|"
+    r"sudo\b|dd\s+if=|mkfs\b|chmod\s+-R\b|chown\s+-R\b"
+    r")|\b(?:drop\s+table|truncate\s+table)\b|\|\s*(?:ba)?sh\b"
+)
+_NETWORK_SH_RE = re.compile(
+    r"(?im)(?:^|[;&|\n])\s*(?:curl|wget|ssh|scp|rsync|nc|ncat|git\s+(?:push|pull|fetch|clone)|pip\s+install|uv\s+pip\s+install|npm\s+(?:install|i|publish)|brew\s+install)\b"
+)
+
+
+def classify_code_risk(code: str) -> dict[str, Any]:
+    """Static AST + shell risk/intent classifier for approval bars (fast, <0.2ms, zero execution)."""
+    import ast
+
+    try:
+        tree = ast.parse(code or "")
+    except SyntaxError:
+        return {"level": "medium", "tags": ["python"], "summary": ""}
+
+    tags: list[str] = []
+    details: list[str] = []
+    level = "low"
+
+    def _bump(new_level: str):
+        nonlocal level
+        order = {"low": 0, "medium": 1, "high": 2}
+        if order[new_level] > order[level]:
+            level = new_level
+
+    def _tag(t: str):
+        if t not in tags:
+            tags.append(t)
+
+    def _str_arg(node: ast.Call, idx: int = 0, kw: str | None = None) -> str:
+        val = None
+        if len(node.args) > idx:
+            val = node.args[idx]
+        elif kw:
+            for k in node.keywords:
+                if k.arg == kw:
+                    val = k.value
+                    break
+        if isinstance(val, ast.Constant) and isinstance(val.value, str):
+            return val.value
+        return ""
+
+    def _cmd_arg(node: ast.Call, idx: int = 0, kw: str | None = None) -> str:
+        val = None
+        if len(node.args) > idx:
+            val = node.args[idx]
+        elif kw:
+            for k in node.keywords:
+                if k.arg == kw:
+                    val = k.value
+                    break
+        if isinstance(val, ast.Constant) and isinstance(val.value, str):
+            return val.value
+        if isinstance(val, ast.JoinedStr):
+            parts = [p.value if isinstance(p, ast.Constant) and isinstance(p.value, str) else "{}" for p in val.values]
+            return "".join(parts)
+        if isinstance(val, (ast.List, ast.Tuple)):
+            items: list[str] = []
+            for elt in val.elts:
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                    items.append(elt.value)
+                elif isinstance(elt, ast.JoinedStr):
+                    items.append("".join(p.value if isinstance(p, ast.Constant) and isinstance(p.value, str) else "{}" for p in elt.values))
+            return " ".join(items)
+        return ""
+
+    os_mods = {"os"}
+    shutil_mods = {"shutil"}
+    subproc_mods = {"subprocess"}
+    subproc_funcs: set[str] = set()
+    shutil_write_funcs: set[str] = set()
+    destructive_funcs: set[str] = set()
+    os_write_funcs: set[str] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                top = a.name.split(".")[0]
+                alias = a.asname or top
+                if top in ("urllib", "requests", "httpx", "http", "socket", "aiohttp"):
+                    _tag("network")
+                    _bump("medium")
+                if top == "os":
+                    os_mods.add(alias)
+                elif top == "shutil":
+                    shutil_mods.add(alias)
+                elif top == "subprocess":
+                    subproc_mods.add(alias)
+        elif isinstance(node, ast.ImportFrom):
+            top = (node.module or "").split(".")[0]
+            if top in ("urllib", "requests", "httpx", "http", "socket", "aiohttp"):
+                _tag("network")
+                _bump("medium")
+            for a in node.names:
+                orig = a.name
+                alias = a.asname or orig
+                if top == "subprocess" and orig in ("run", "Popen", "call", "check_call", "check_output"):
+                    subproc_funcs.add(alias)
+                elif top == "shutil":
+                    if orig == "rmtree":
+                        destructive_funcs.add(alias)
+                    elif orig in ("copy", "copy2", "copyfile", "copytree", "move"):
+                        shutil_write_funcs.add(alias)
+                elif top == "os":
+                    if orig in ("remove", "unlink", "rmdir", "removedirs"):
+                        destructive_funcs.add(alias)
+                    elif orig in ("system", "popen"):
+                        subproc_funcs.add(alias)
+                    elif orig in ("rename", "replace", "mkdir", "makedirs", "symlink", "link", "truncate", "open"):
+                        os_write_funcs.add(alias)
+
+    edited_paths: list[str] = []
+    shell_cmds: list[str] = []
+    read_paths: list[str] = []
+    mcp_calls: list[str] = []
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+        owner = fn.value.id if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) else ""
+        is_attr = isinstance(fn, ast.Attribute)
+
+        if name in ("edit", "edit_many"):
+            _tag("edits files")
+            _bump("medium")
+            p = _str_arg(node, 0, "path")
+            if p and p not in edited_paths:
+                edited_paths.append(p)
+        elif name in ("write_text", "write_bytes", "mkdir", "makedirs", "rename", "symlink", "symlink_to", "hardlink_to", "truncate", "copy2", "copyfile", "copytree", "move"):
+            _tag("edits files")
+            _bump("medium")
+        elif name == "replace":
+            if is_attr and owner not in os_mods and owner != "Path" and len(node.args) >= 2:
+                continue  # str.replace(old, new[, count])
+            _tag("edits files")
+            _bump("medium")
+        elif name == "copy":
+            if (is_attr and owner in shutil_mods) or (not is_attr and name in shutil_write_funcs):
+                _tag("edits files")
+                _bump("medium")
+        elif not is_attr and name in os_write_funcs:
+            _tag("edits files")
+            _bump("medium")
+        elif name == "open":
+            if is_attr and owner in os_mods:
+                _tag("edits files")
+                _bump("medium")
+            else:
+                mode = _str_arg(node, 0, "mode") if is_attr else _str_arg(node, 1, "mode")
+                if any(c in mode for c in ("w", "a", "x", "+")):
+                    _tag("edits files")
+                    _bump("medium")
+                    p = "" if is_attr else _str_arg(node, 0, "file")
+                    if p and p not in edited_paths:
+                        edited_paths.append(p)
+        elif name in ("rmtree", "unlink", "rmdir", "removedirs") or (not is_attr and name in destructive_funcs):
+            _tag("destructive")
+            _bump("high")
+        elif name == "remove":
+            if is_attr and owner not in os_mods:
+                continue  # list.remove() / set.remove()
+            _tag("destructive")
+            _bump("high")
+        elif name in ("exec", "eval", "__import__"):
+            _tag("dynamic exec")
+            _bump("medium")
+        elif (
+            name in ("sh", "system", "popen")
+            or (is_attr and owner in subproc_mods and name in ("run", "Popen", "call", "check_call", "check_output"))
+            or (not is_attr and name in subproc_funcs)
+        ):
+            _tag("runs shell")
+            _bump("medium")
+            cmd = _cmd_arg(node, 0, "cmd") or _cmd_arg(node, 0, "args")
+            if cmd:
+                one_line = " ".join(cmd.split())
+                if one_line not in shell_cmds:
+                    shell_cmds.append(one_line)
+                if _DESTRUCTIVE_SH_RE.search(cmd):
+                    _tag("destructive")
+                    _bump("high")
+                if _NETWORK_SH_RE.search(cmd):
+                    _tag("network")
+        elif name == "mcp_call":
+            _tag("mcp")
+            _bump("medium")
+            srv = _str_arg(node, 0, "server")
+            tool = _str_arg(node, 1, "tool")
+            if srv or tool:
+                mcp_calls.append(f"{srv}.{tool}".strip("."))
+        elif name == "swarm":
+            _tag("sub-agents")
+            _bump("medium")
+        elif name == "llm":
+            _tag("sub-llm")
+            _bump("medium")
+        elif name == "remember":
+            _tag("writes memory")
+            _bump("medium")
+        elif name == "make_tool":
+            _tag("saves tool")
+            _bump("medium")
+        elif name in ("read", "grep", "find_files"):
+            p = _str_arg(node, 0, "path")
+            if p and p not in read_paths:
+                read_paths.append(p)
+
+    if not tags:
+        tags = ["read-only"]
+
+    if edited_paths:
+        shown = ", ".join(edited_paths[:2]) + (f" +{len(edited_paths) - 2}" if len(edited_paths) > 2 else "")
+        details.append(f"edits {shown}")
+    if shell_cmds:
+        c0 = shell_cmds[0][:36] + ("…" if len(shell_cmds[0]) > 36 else "")
+        extra = f" +{len(shell_cmds) - 1}" if len(shell_cmds) > 1 else ""
+        details.append(f'sh("{c0}"){extra}')
+    if mcp_calls:
+        details.append(f"mcp {mcp_calls[0]}")
+    if not details and read_paths and level == "low":
+        details.append(f"reads {read_paths[0][:40]}")
+    summary = " · ".join(details) if details else " · ".join(tags)
+    if len(summary) > 72:
+        summary = summary[:71] + "…"
+    return {"level": level, "tags": tags, "summary": summary}
 
 
 PRIVATE = (
     "# personal to each user, kept out of git by waza\n"
-    "history\nlog.jsonl\nsessions/\nmemory.json\nmemory.lock\nworktrees/\ntools/index.json\ntools/.index.lock\ntools/retired/\n.import/\n"
+    "history\nlog.jsonl\nsessions/\nmemory.json\nmemory.lock\nworktrees/\ntools/index.json\ntools/.index.lock\ntools/history.jsonl\ntools/.history/\ntools/retired/\n.import/\n"
 )
+
+
+_LLM_SYSTEM = (
+    "Answer the task concisely and directly using ONLY the provided context and your knowledge. "
+    "Do not wrap plain-text answers in code blocks unless asked."
+)
+_LLM_JSON_SYSTEM = (
+    "Answer the task using ONLY valid JSON (object, array, string, number, boolean, or null) with no surrounding prose or markdown fences."
+)
+
+
+def _parse_json_reply(raw: str) -> Any:
+    """Parse JSON from a model reply, stripping an optional outer ```json ... ``` fence."""
+    s = (raw or "").strip()
+    if s.startswith("```"):
+        nl = s.find("\n")
+        if nl != -1:
+            body = s[nl + 1 :]
+            end = body.rfind("```")
+            if end != -1:
+                s = body[:end].strip()
+    return json.loads(s)
 
 
 def keep_private(home):
@@ -774,6 +1072,18 @@ class _StreamFilter:
             self._emit("stream_end", None)
 
 
+@dataclass
+class _LlmBudget:
+    """Isolated per-task budget & cancellation state for host-proxied llm() sub-inferences."""
+
+    usage: dict[str, int] | None = None
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    calls: int = 0
+    tokens: int = 0
+    reserved_tokens: int = 0
+    cancelled: bool = False
+
+
 class Agent:
     def __init__(
         self,
@@ -792,6 +1102,7 @@ class Agent:
         check_done=False,
         python=None,
         defer_worker=False,
+        ephemeral=False,
     ):
         from . import models
 
@@ -807,6 +1118,10 @@ class Agent:
 
         self._mcp_hub = McpHub(home)
         from . import memory as _memory
+
+        self._llm_budget_lock = threading.Lock()
+        self._llm_budget = _LlmBudget()
+        self._allow_progress = False
 
         if tools is None:  # the default host tools
             swarm = make_swarm(
@@ -845,11 +1160,160 @@ class Agent:
                 """Call a tool on a configured external stdio MCP server and return its output."""
                 return self._mcp_hub.call(server, tool, args or {}, timeout=timeout)
 
+            def _cancel_llm() -> None:
+                with self._llm_budget_lock:
+                    b = self._llm_budget
+                with b.lock:
+                    b.cancelled = True
+
+            def llm(prompt: str, context: Any = None, *, as_json: bool = False) -> Any:
+                """Run a bounded stateless sub-inference over explicit context without polluting the main conversation (great with parallel(); as_json=True parses JSON)."""
+                from .models import Anthropic as _AnthropicModel, OpenAI as _OpenAIModel, _anthropic_cache_control
+
+                raw_prompt = str(prompt or "").strip()
+                if not raw_prompt:
+                    raise ValueError("llm() requires a non-empty prompt")
+                max_prompt_chars = 120_000
+                if len(raw_prompt) > max_prompt_chars:
+                    raw_prompt = raw_prompt[:max_prompt_chars] + f"\n[prompt clipped at {max_prompt_chars} chars]"
+                if context is None:
+                    ctx_str = ""
+                elif isinstance(context, str):
+                    ctx_str = context
+                else:
+                    ctx_str = json.dumps(context, ensure_ascii=False, default=str)
+                max_ctx_chars = 120_000
+                if len(ctx_str) > max_ctx_chars:
+                    ctx_str = ctx_str[:max_ctx_chars] + f"\n[context clipped at {max_ctx_chars} chars]"
+
+                in_swarm = os.environ.get("WAZA_SWARM") == "1"
+                try:
+                    max_calls = int(os.environ.get("WAZA_LLM_MAX_CALLS") or (6 if in_swarm else 24))
+                except ValueError:
+                    max_calls = 6 if in_swarm else 24
+                try:
+                    max_tokens = int(os.environ.get("WAZA_LLM_MAX_TOKENS") or 250_000)
+                except ValueError:
+                    max_tokens = 250_000
+
+                with self._llm_budget_lock:
+                    budget_state = self._llm_budget
+
+                def _reserve_call(est_tok: int) -> int:
+                    with budget_state.lock:
+                        if budget_state.cancelled:
+                            raise KeyboardInterrupt("llm() cancelled")
+                        if budget_state.calls >= max_calls:
+                            raise RuntimeError(f"llm() call budget exhausted ({max_calls} calls this task; raise via WAZA_LLM_MAX_CALLS)")
+                        if budget_state.tokens + budget_state.reserved_tokens >= max_tokens:
+                            raise RuntimeError(
+                                f"llm() token budget exhausted ({budget_state.tokens:,}/{max_tokens:,} tokens; raise via WAZA_LLM_MAX_TOKENS)"
+                            )
+                        budget_state.calls += 1
+                        budget_state.reserved_tokens += max(0, est_tok)
+                        return budget_state.calls
+
+                def _release_reservation(est_tok: int) -> None:
+                    with budget_state.lock:
+                        budget_state.reserved_tokens = max(0, budget_state.reserved_tokens - max(0, est_tok))
+
+                def _record_reply(reply_obj, est_tok: int) -> None:
+                    u = getattr(reply_obj, "usage", None) or {}
+                    billable = int(u.get("in") or 0) - int(u.get("cached") or 0) + int(u.get("out") or 0)
+                    with budget_state.lock:
+                        budget_state.reserved_tokens = max(0, budget_state.reserved_tokens - max(0, est_tok))
+                        budget_state.tokens += max(0, billable)
+                        self.perf["llm_calls"] = self.perf.get("llm_calls", 0) + 1
+                        if not budget_state.cancelled and budget_state.usage is not None:
+                            for k, v in u.items():
+                                budget_state.usage[k] = budget_state.usage.get(k, 0) + int(v or 0)
+                        elif not budget_state.cancelled:
+                            for k, v in u.items():
+                                self.total[k] = self.total.get(k, 0) + int(v or 0)
+                    if u and not budget_state.cancelled:
+                        self.emit("usage", dict(u))
+
+                def _build_messages(task_text: str) -> list[dict[str, Any]]:
+                    # Place context first so sibling sub-inferences over the same data share a cacheable prefix.
+                    # Match the model's active cache TTL so 1h top-level cache_control never conflicts with a 5m block.
+                    if ctx_str and isinstance(self.model, _AnthropicModel) and getattr(self.model, "_block_cache_ok", True):
+                        cc = _anthropic_cache_control(getattr(self.model, "_cache_ttl_ok", True))
+                        return [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": f"Context:\n{ctx_str}", "cache_control": cc},
+                                    {"type": "text", "text": f"Task:\n{task_text}"},
+                                ],
+                            }
+                        ]
+                    body = f"Context:\n{ctx_str}\n\nTask:\n{task_text}" if ctx_str else task_text
+                    return [{"role": "user", "content": body}]
+
+                def _call_sub_model(system_text: str, msg_list: list[dict[str, Any]]):
+                    try:
+                        if isinstance(self.model, (_AnthropicModel, _OpenAIModel)):
+                            return self.model(system_text, msg_list, stop_on_code=False)
+                        return self.model(system_text, msg_list)
+                    except KeyboardInterrupt:
+                        raise
+                    except Exception as err:
+                        # Never let provider SDK exception objects (which carry request/auth headers) cross the worker pipe.
+                        detail = str(err).splitlines()[0][:300] if str(err) else type(err).__name__
+                        raise RuntimeError(f"llm() provider error ({type(err).__name__}): {detail}") from None
+
+                est_tok = max(1, (len(ctx_str) + len(raw_prompt)) // 4)
+                call_no = _reserve_call(est_tok)
+                preview = " ".join(raw_prompt.split())[:52]
+                if not budget_state.cancelled:
+                    self.emit("working", ("Sub-LLM", f"#{call_no} · {preview}"))
+                sys_prompt = _LLM_JSON_SYSTEM if as_json else _LLM_SYSTEM
+                msgs = _build_messages(raw_prompt)
+                try:
+                    reply = _call_sub_model(sys_prompt, msgs)
+                except BaseException:
+                    _release_reservation(est_tok)
+                    raise
+                _record_reply(reply, est_tok)
+                with budget_state.lock:
+                    if budget_state.cancelled:
+                        raise KeyboardInterrupt("llm() cancelled")
+                out_text = (getattr(reply, "text", None) or "").strip()
+                if not as_json:
+                    return out_text
+                try:
+                    return _parse_json_reply(out_text)
+                except ValueError as err:
+                    # One bounded repair attempt if malformed JSON and budget remains.
+                    rep_est = max(1, (len(out_text) + 200) // 4)
+                    _reserve_call(rep_est)
+                    repair_msgs = [
+                        *msgs,
+                        {"role": "assistant", "content": out_text or "(empty)"},
+                        {"role": "user", "content": f"Your reply was not valid JSON ({err}). Output ONLY valid JSON."},
+                    ]
+                    try:
+                        repaired = _call_sub_model(sys_prompt, repair_msgs)
+                    except BaseException:
+                        _release_reservation(rep_est)
+                        raise
+                    _record_reply(repaired, rep_est)
+                    with budget_state.lock:
+                        if budget_state.cancelled:
+                            raise KeyboardInterrupt("llm() cancelled") from None
+                    rep_text = (getattr(repaired, "text", None) or "").strip()
+                    try:
+                        return _parse_json_reply(rep_text)
+                    except ValueError as err2:
+                        raise ValueError(f"llm(as_json=True) received invalid JSON after repair ({err2}): {rep_text[:160]!r}") from None
+
             mcp_tools._cancel_all = self._mcp_hub.cancel_pending  # ty: ignore[missing-attribute]
             mcp_call._cancel_all = self._mcp_hub.cancel_pending  # ty: ignore[missing-attribute]
+            llm._cancel_all = _cancel_llm  # ty: ignore[missing-attribute]
 
             tools = {
                 **BUILTIN,
+                "llm": llm,
                 "swarm": swarm,
                 "remember": remember,
                 "recall": recall,
@@ -883,12 +1347,17 @@ class Agent:
         self.learn, self.max_turns = learn, max_turns
         self.defer_learn = False  # interactive CLI sets True so post-answer reflection never hijacks user input
         self.async_save = False  # interactive CLI sets True to write session files on a coalesced background thread
+        self.ephemeral = bool(ephemeral)  # when True, skip writing session files and log.jsonl
+        self._current_turn = 0
+        self._steer_lock = threading.Lock()
+        self._steers: list[str] = []
         self.pending_learn: str | None = None
         self.last_answer: str = ""
         self.check_done = check_done  # after acting, ask once whether a reply without code really ends the task
-        self.confirm = confirm  # confirm(code) -> bool, asked before each block runs
+        self.confirm = confirm  # confirm(code) -> bool | str (feedback), asked before each block runs
         self.emit = on_event or (lambda kind, data: None)
         self.session.on_make = lambda name: self.emit("made", name)
+        self.session.on_progress = self._emit_progress
         self.total = {"tasks": 0}  # usage summed over this agent's tasks
         self.perf: dict[str, Any] = {
             "calls": 0,
@@ -901,6 +1370,7 @@ class Agent:
             "early_cuts": 0,
             "spec_runs": 0,
             "spec_saved_s": 0.0,
+            "llm_calls": 0,
         }
         self._ns_dirty = False
         self._cached_ns: tuple[str | None, str | None] = (None, None)
@@ -1156,6 +1626,7 @@ class Agent:
             new.close()
             raise
         new.on_make = old.on_make
+        new.on_progress = getattr(old, "on_progress", None)
         old.close()
         self.session = new
         # The same session, rewound: it keeps its identity, its checkpoints and what it has cost so far.
@@ -1326,7 +1797,7 @@ class Agent:
         except BaseException:
             new.close()
             raise
-        new.new, new.on_make = old.new, old.on_make
+        new.new, new.on_make, new.on_progress = old.new, old.on_make, getattr(old, "on_progress", None)
         old.close()
         was_remote = getattr(self.policy, "is_remote", False)
         self.session, self.policy = new, policy
@@ -1395,6 +1866,7 @@ class Agent:
         for name, value in fresh.items():
             if name not in keep:
                 setattr(self, name, value)
+        self.clear_steers()
 
     def clear(self):
         """Start a new conversation. The namespace and tools stay; the old turns go to transcript."""
@@ -1442,9 +1914,35 @@ class Agent:
                 self._save_worker = t
                 t.start()
 
+    def steer(self, text: str) -> None:
+        """Queue a live mid-turn steering note to be injected before the next model turn."""
+        clean = str(text or "").strip()
+        if not clean:
+            return
+        with self._steer_lock:
+            self._steers.append(clean)
+
+    def has_pending_steers(self) -> bool:
+        with self._steer_lock:
+            return bool(self._steers)
+
+    def drain_steers(self) -> list[str]:
+        with self._steer_lock:
+            if not self._steers:
+                return []
+            out = list(self._steers)
+            self._steers.clear()
+            return out
+
+    def clear_steers(self) -> int:
+        with self._steer_lock:
+            n = len(self._steers)
+            self._steers.clear()
+            return n
+
     def save_session(self, include_namespace=True, force=False, *, background=False):
         """Persist this conversation (and optionally namespace snapshot) so /resume can restore it later."""
-        if os.environ.get("WAZA_SWARM") == "1" or (not force and not self.messages and not self.tasks):
+        if self.ephemeral or os.environ.get("WAZA_SWARM") == "1" or (not force and not self.messages and not self.tasks):
             return None
         from . import sessions
 
@@ -1564,6 +2062,7 @@ class Agent:
             new.close()
             raise
         new.on_make = old.on_make
+        new.on_progress = getattr(old, "on_progress", None)
         old.close()
         self.session = new
         self._reset_conversation()
@@ -1751,12 +2250,35 @@ class Agent:
     def _text(answer):
         return answer if isinstance(answer, str) or answer is None else json.dumps(answer, default=repr)
 
+    def _emit_progress(self, line: str) -> None:
+        """Forward live sh() progress only while a foreground block is actively running (never mid-stream or idle)."""
+        if self._allow_progress:
+            self.emit("progress", line)
+
+    def reset_llm_budget(self, usage: dict[str, int] | None = None) -> None:
+        """Install a fresh per-task llm() budget object so orphaned threads from prior tasks cannot touch new state."""
+        fresh = _LlmBudget(usage=usage)
+        with self._llm_budget_lock:
+            old = self._llm_budget
+            self._llm_budget = fresh
+        with old.lock:
+            old.cancelled = True
+            old.usage = None
+
+    def _close_llm_budget(self) -> None:
+        with self._llm_budget_lock:
+            cur = self._llm_budget
+        with cur.lock:
+            cur.cancelled = True
+            cur.usage = None
+
     def run(self, task, learn=None, *, images=None, raw=None):
         """Run one task. raw: the prompt as the user typed it, when task is its expansion (attached @files), so
         undo() can hand back what to send again."""
         usage = {}
         learn = self.learn if learn is None else learn
         made_before = len(self.session.new)
+        self.reset_llm_budget(usage)
         self.blocks = []  # the code this task ran, to tell what kind of work it was
         self._compact_past(SOFT, usage, in_progress=False)  # the cheapest moment: nothing is in flight
         self.task = task
@@ -1770,6 +2292,7 @@ class Agent:
         try:
             result = self._loop(usage, self.max_turns, final=True)
         except BaseException:
+            self._close_llm_budget()
             used, retired = self._end_task(usage)  # an interrupted or failed task still counts its tools and tokens
             try:
                 self._log(Result(None, False, 0, 0, task=task, used=used, retired=retired, usage=usage))
@@ -1777,6 +2300,8 @@ class Agent:
                 pass
             self.save_session(include_namespace=False, background=self.async_save)
             raise
+        finally:
+            self._close_llm_budget()
         substantial = result.actions >= 2 or result.lines > LEARN_LINES
         earlier = None
         if learn and result.completed and substantial and len(self.session.new) == made_before:
@@ -1948,6 +2473,8 @@ class Agent:
     def _recurs(self, task):
         """The earlier task whose work looked like this one's, or None. Calls of waza's own and made tools don't
         count: a task done with a made tool needs no new one."""
+        if self.ephemeral:
+            return None
         found = marks(self.blocks, skip={*self.session.host, *self.session.made})
         if len(found) < LEARN_MARKS:
             return None
@@ -1957,10 +2484,13 @@ class Agent:
             return None
 
     def _end_task(self, usage):
-        try:
-            used, retired = self.session.end_task()
-        except Exception:
+        if self.ephemeral:
             used, retired = [], []
+        else:
+            try:
+                used, retired = self.session.end_task()
+            except Exception:
+                used, retired = [], []
         self.total["tasks"] += 1
         for k, v in usage.items():
             self.total[k] = self.total.get(k, 0) + v
@@ -1995,218 +2525,255 @@ class Agent:
         # pending: a reply without code, held while asking whether the task is done. In a headless run that check
         # also covers a first reply that only says what the model is about to do.
         acted, pending = self.check_done, None
-        for turn in range(1, max_turns + 1):
-            if final:  # the follow-up about tools is short; it never compacts
-                self._compact_past(HARD, usage, in_progress=True)
-            self.emit("wait", None)
-            spec: dict[str, Any] = {"code": None, "ev": None, "box": [], "started": 0.0}
+        try:
+            for turn in range(1, max_turns + 1):
+                self._current_turn = turn
+                if final:  # the follow-up about tools is short; it never compacts
+                    self._compact_past(HARD, usage, in_progress=True)
+                self.emit("wait", None)
+                spec: dict[str, Any] = {"code": None, "ev": None, "box": [], "started": 0.0}
 
-            def _on_code_ready(src, _spec=spec):
-                cleaned = (src or "").strip()
-                if not cleaned or _spec["ev"] is not None:
-                    return
-                ev = threading.Event()
-                _spec["code"] = cleaned
-                _spec["ev"] = ev
-                _spec["started"] = time.monotonic()
+                def _on_code_ready(src, _spec=spec):
+                    cleaned = (src or "").strip()
+                    if not cleaned or _spec["ev"] is not None or self.has_pending_steers():
+                        return
+                    ev = threading.Event()
+                    _spec["code"] = cleaned
+                    _spec["ev"] = ev
+                    _spec["started"] = time.monotonic()
 
-                def _run_spec():
-                    try:
-                        _spec["box"].append(("ok", self.session.run(cleaned), time.monotonic()))
-                    except BaseException as exc:
-                        _spec["box"].append(("err", exc, time.monotonic()))
-                    finally:
-                        ev.set()
-
-                threading.Thread(target=_run_spec, name="waza-spec-exec", daemon=True).start()
-
-            def _drain_spec(_spec=spec, interrupt=False):
-                ev = _spec["ev"]
-                if ev is None:
-                    return
-                if interrupt:
-                    # Signal the worker without reading its reply pipe (waza-spec-exec owns the read side).
-                    sig = getattr(self.session, "_signal_interrupt", None)
-                    if callable(sig):
+                    def _run_spec():
                         try:
-                            sig()
-                        except Exception:
-                            pass
-                    deadline = time.monotonic() + 1.0
-                    while not ev.is_set():
-                        rem = deadline - time.monotonic()
-                        if rem <= 0:
-                            break
-                        try:
-                            if ev.wait(min(0.05, rem)):
-                                break
-                        except KeyboardInterrupt:
-                            break
-                    if not ev.is_set():
-                        kill = getattr(self.session, "_kill", None)
-                        if callable(kill):
+                            _spec["box"].append(("ok", self.session.run(cleaned), time.monotonic()))
+                        except BaseException as exc:
+                            _spec["box"].append(("err", exc, time.monotonic()))
+                        finally:
+                            ev.set()
+
+                    threading.Thread(target=_run_spec, name="waza-spec-exec", daemon=True).start()
+
+                def _drain_spec(_spec=spec, interrupt=False):
+                    ev = _spec["ev"]
+                    if ev is None:
+                        return
+                    if interrupt:
+                        # Signal the worker without reading its reply pipe (waza-spec-exec owns the read side).
+                        sig = getattr(self.session, "_signal_interrupt", None)
+                        if callable(sig):
                             try:
-                                kill()
+                                sig()
                             except Exception:
                                 pass
-                        if ev.wait(2.0) and getattr(self.session, "proc", None) is None:
-                            restart = getattr(self.session, "_restart", None)
-                            if callable(restart):
+                        deadline = time.monotonic() + 1.0
+                        while not ev.is_set():
+                            rem = deadline - time.monotonic()
+                            if rem <= 0:
+                                break
+                            try:
+                                if ev.wait(min(0.05, rem)):
+                                    break
+                            except KeyboardInterrupt:
+                                break
+                        if not ev.is_set():
+                            kill = getattr(self.session, "_kill", None)
+                            if callable(kill):
                                 try:
-                                    restart("interrupted")
+                                    kill()
                                 except Exception:
                                     pass
-                    return
-                while not ev.wait(0.05):
-                    pass
+                            if ev.wait(2.0) and getattr(self.session, "proc", None) is None:
+                                restart = getattr(self.session, "_restart", None)
+                                if callable(restart):
+                                    try:
+                                        restart("interrupted")
+                                    except Exception:
+                                        pass
+                        return
+                    while not ev.wait(0.05):
+                        pass
 
-            try:
-                reply = self._ask(usage, stream=final, on_code_ready=_on_code_ready if allow_spec else None)
-            except BaseException:
-                _drain_spec(interrupt=True)
-                raise
-            t_after_ask = time.monotonic()
-            if reply.ttft is not None:
-                if task_ttft is None:
-                    task_ttft = reply.ttft
-                self.perf["ttft_sum"] += reply.ttft
-                self.perf["ttft_count"] += 1
-            if reply.gen_s is not None and reply.gen_s > 0:
-                out_t = (reply.last or reply.usage).get("out", 0)
-                task_gen_s += reply.gen_s
-                task_out_tok += out_t
-                self.perf["gen_s"] += reply.gen_s
-                self.perf["out_tok"] += out_t
-            self.perf["calls"] += 1
-            if getattr(reply, "early_cut", False):
-                task_early_cuts += 1
-                self.perf["early_cuts"] += 1
-            if not reply.text.strip():  # an empty reply is not an answer, and isn't kept: providers reject empty turns
-                _drain_spec()
-                empty += 1
-                if empty > 2:
-                    return _make_result(None, False, turn)
-                self._say(OUTPUT_LIMIT if getattr(reply, "stop_reason", None) in ("max_tokens", "length") else EMPTY_REPLY)
-                continue
-            first = python_block(reply.text)  # read as the stream's fence watcher read it, for speculative runs
-            code = first.code if first else ""
-            translated = None
-            is_foreign = False
-            if not code:
-                is_foreign = foreign_call(reply.text)
-                if is_foreign:  # a native tool call: run it as the Python call it names
-                    names = {*self.session.host, *self.session.made}
-                    code = translated = translate_call(FENCED.sub("", reply.text), names) or ""
-            # A speculative run that started on other code has already run: that code is what this turn ran, and
-            # no second block may run on top of it.
-            spec_other = spec["ev"] is not None and spec["code"] != code
-            if spec_other:
-                code, translated = spec["code"], None
-            dropped = bool(first and python_block(reply.text, first.end))
-            text = reply.text[: first.end] if dropped else reply.text  # what ran, and what the model sees it said
-            content = text
-            if reply.content is not None and not isinstance(reply.content, str):  # provider blocks, such as thinking
-                content = reply.content
-                if dropped:  # keep the other blocks as they came; the text becomes what ran
-                    kind = lambda b: b.get("type") if isinstance(b, dict) else getattr(b, "type", None)  # noqa: E731
-                    content = [b for b in content if kind(b) != "text"] + [{"type": "text", "text": text}]
-            self.messages.append({"role": "assistant", "content": content})
-            unclosed_py = first is None and has_unclosed_python_block(reply.text)
-            if not code and (unclosed_py or is_foreign):
-                _drain_spec()
-                empty += 1  # cut off before the closing fence, or a tool call in a format that runs nothing here
-                if empty > 2:
-                    return _make_result(None, False, turn)
-                self._say(NO_CLOSING_FENCE if unclosed_py else FOREIGN)
-                continue
-            empty = 0
-            if not code:
-                _drain_spec()
-                answer = reply.text.strip()
-                if pending is not None and len(answer) <= 60 and DONE.search(answer):
-                    answer = pending  # the model confirmed the reply it gave before the check
-                elif final and self.check_done and acted:
-                    acted, pending = False, answer
-                    self._say(CHECK_DONE)
-                    continue
-                elif (
-                    final
-                    and not self.check_done
-                    and nudged < 2
-                    and turn < max_turns
-                    and actions == 0  # once code ran this task, the tools plainly work: it's talking about something else
-                    and is_false_tool_refusal(answer, policy=self.policy, task=self.task or self.last_task)
-                ):
-                    nudged += 1
-                    self.emit("note", answer)
-                    net_note = (
-                        " (Note: sandbox outbound network is currently off—if an external URL must be fetched, tell the user to run /sandbox net on; local files, git, and shell commands work right now.)"
-                        if self.policy is not None and not getattr(self.policy, "network", True)
-                        else ""
-                    )
-                    self._say(f"{TOOLS_NOT_DISABLED}{net_note}")
-                    continue
-                elif final and not self.check_done and nudged < 2 and turn < max_turns and is_preamble(answer, acted=acted):
-                    nudged += 1
-                    self.emit("note", answer)
-                    self._say(PREAMBLE_ACTED if actions else PREAMBLE)
-                    continue
-                if getattr(reply, "stop_reason", None) in ("max_tokens", "length"):
-                    answer = f"{answer}\n\n[waza: reply reached the model output token limit and may be truncated]"
-                self.emit("answer" if final else "note", answer)
-                return _make_result(answer, True, turn)
-            self.emit("action", f"```python\n{code}\n```" if (translated or spec_other) else text)
-            if self.confirm and not self.confirm(code):
-                _drain_spec()
-                out, done, value = "The user declined to run this block.", False, None
-            else:
-                actions += 1
-                acted = True
-                self._ns_dirty = True
-                lines += sum(1 for line in code.splitlines() if line.strip())
-                self.blocks.append(code)
-                self.emit("run", None)
-                if spec["ev"] is not None and spec["code"] == code:
-                    try:
-                        while not spec["ev"].wait(0.05):
-                            pass
-                    except KeyboardInterrupt:
-                        _drain_spec(interrupt=True)
-                        raise
-                    kind_s, payload_s, t_done = spec["box"][0]
-                    if kind_s == "err":
-                        raise payload_s
-                    out, done, value = payload_s
-                    exec_dt = max(0.0, t_done - spec["started"])
-                    overlap = max(0.0, min(t_after_ask, t_done) - spec["started"])
-                    task_exec_s += exec_dt
-                    task_spec_saved += overlap
-                    self.perf["exec_s"] += exec_dt
-                    self.perf["exec_count"] += 1
-                    self.perf["spec_runs"] += 1
-                    self.perf["spec_saved_s"] += overlap
-                else:
+                try:
+                    reply = self._ask(usage, stream=final, on_code_ready=_on_code_ready if allow_spec else None)
+                except BaseException:
+                    _drain_spec(interrupt=True)
+                    raise
+                t_after_ask = time.monotonic()
+                if reply.ttft is not None:
+                    if task_ttft is None:
+                        task_ttft = reply.ttft
+                    self.perf["ttft_sum"] += reply.ttft
+                    self.perf["ttft_count"] += 1
+                if reply.gen_s is not None and reply.gen_s > 0:
+                    out_t = (reply.last or reply.usage).get("out", 0)
+                    task_gen_s += reply.gen_s
+                    task_out_tok += out_t
+                    self.perf["gen_s"] += reply.gen_s
+                    self.perf["out_tok"] += out_t
+                self.perf["calls"] += 1
+                if getattr(reply, "early_cut", False):
+                    task_early_cuts += 1
+                    self.perf["early_cuts"] += 1
+                if not reply.text.strip():  # an empty reply is not an answer, and isn't kept: providers reject empty turns
                     _drain_spec()
-                    t_ex0 = time.monotonic()
-                    out, done, value = self.session.run(code)
-                    exec_dt = time.monotonic() - t_ex0
-                    task_exec_s += exec_dt
-                    self.perf["exec_s"] += exec_dt
-                    self.perf["exec_count"] += 1
-            self.emit("output", out)
-            if done:
-                self.emit("answer" if final else "note", value)
-                return _make_result(value, True, turn)
-            said = f"Output:\n{out}" + (f"\n\n{DROPPED}" if dropped else "")
-            if translated:
-                said += f"\n\n(Your tool call ran as the Python call {translated}. Write it in a ```python block next time.)"
-            if spec_other:
-                said += "\n\n" + SPEC_MISMATCH.format(code=code)
-            self.outputs.append((self._say(said), said))
-        if pending is not None:  # out of turns while confirming: the held reply is still the answer
-            self.emit("answer" if final else "note", pending)
-            return _make_result(pending, True, max_turns)
-        return _make_result(None, False, max_turns)
+                    empty += 1
+                    if empty > 2:
+                        return _make_result(None, False, turn)
+                    self._say(OUTPUT_LIMIT if getattr(reply, "stop_reason", None) in ("max_tokens", "length") else EMPTY_REPLY)
+                    continue
+                first = python_block(reply.text)  # read as the stream's fence watcher read it, for speculative runs
+                code = first.code if first else ""
+                translated = None
+                is_foreign = False
+                if not code:
+                    is_foreign = foreign_call(reply.text)
+                    if is_foreign:  # a native tool call: run it as the Python call it names
+                        names = {*self.session.host, *self.session.made}
+                        code = translated = translate_call(FENCED.sub("", reply.text), names) or ""
+                # A speculative run that started on other code has already run: that code is what this turn ran, and
+                # no second block may run on top of it.
+                spec_other = spec["ev"] is not None and spec["code"] != code
+                if spec_other:
+                    code, translated = spec["code"], None
+                dropped = bool(first and python_block(reply.text, first.end))
+                text = reply.text[: first.end] if dropped else reply.text  # what ran, and what the model sees it said
+                content = text
+                if reply.content is not None and not isinstance(reply.content, str):  # provider blocks, such as thinking
+                    content = reply.content
+                    if dropped:  # keep the other blocks as they came; the text becomes what ran
+                        kind = lambda b: b.get("type") if isinstance(b, dict) else getattr(b, "type", None)  # noqa: E731
+                        content = [b for b in content if kind(b) != "text"] + [{"type": "text", "text": text}]
+                self.messages.append({"role": "assistant", "content": content})
+                unclosed_py = first is None and has_unclosed_python_block(reply.text)
+                if not code and (unclosed_py or is_foreign):
+                    _drain_spec()
+                    empty += 1  # cut off before the closing fence, or a tool call in a format that runs nothing here
+                    if empty > 2:
+                        return _make_result(None, False, turn)
+                    self._say(NO_CLOSING_FENCE if unclosed_py else FOREIGN)
+                    continue
+                empty = 0
+                if not code:
+                    _drain_spec()
+                    answer = reply.text.strip()
+                    steers = self.drain_steers() if (final and turn < max_turns) else []
+                    if steers:
+                        if answer:
+                            self.emit("note", answer)
+                        for s_note in steers:
+                            self.emit("steer", s_note)
+                        steer_body = "\n".join(steers)
+                        self._say(f"[User steering — adjust your approach now]:\n{steer_body}")
+                        pending = None
+                        continue
+                    if pending is not None and len(answer) <= 60 and DONE.search(answer):
+                        answer = pending  # the model confirmed the reply it gave before the check
+                    elif final and self.check_done and acted:
+                        acted, pending = False, answer
+                        self._say(CHECK_DONE)
+                        continue
+                    elif (
+                        final
+                        and not self.check_done
+                        and nudged < 2
+                        and turn < max_turns
+                        and actions == 0  # once code ran this task, the tools plainly work: it's talking about something else
+                        and is_false_tool_refusal(answer, policy=self.policy, task=self.task or self.last_task)
+                    ):
+                        nudged += 1
+                        self.emit("note", answer)
+                        net_note = (
+                            " (Note: sandbox outbound network is currently off—if an external URL must be fetched, tell the user to run /sandbox net on; local files, git, and shell commands work right now.)"
+                            if self.policy is not None and not getattr(self.policy, "network", True)
+                            else ""
+                        )
+                        self._say(f"{TOOLS_NOT_DISABLED}{net_note}")
+                        continue
+                    elif final and not self.check_done and nudged < 2 and turn < max_turns and is_preamble(answer, acted=acted):
+                        nudged += 1
+                        self.emit("note", answer)
+                        self._say(PREAMBLE_ACTED if actions else PREAMBLE)
+                        continue
+                    if getattr(reply, "stop_reason", None) in ("max_tokens", "length"):
+                        answer = f"{answer}\n\n[waza: reply reached the model output token limit and may be truncated]"
+                    self.emit("answer" if final else "note", answer)
+                    return _make_result(answer, True, turn)
+                self.emit("action", f"```python\n{code}\n```" if (translated or spec_other) else text)
+                confirm_res: Any = self.confirm(code) if self.confirm else True
+                if isinstance(confirm_res, str) or not confirm_res:
+                    _drain_spec()
+                    fb = confirm_res.strip() if isinstance(confirm_res, str) else ""
+                    out = f"The user declined to run this block and gave feedback: {fb}" if fb else "The user declined to run this block."
+                    done, value = False, None
+                else:
+                    actions += 1
+                    acted = True
+                    self._ns_dirty = True
+                    lines += sum(1 for line in code.splitlines() if line.strip())
+                    self.blocks.append(code)
+                    self.emit("run", None)
+                    self._allow_progress = True
+                    try:
+                        if spec["ev"] is not None and spec["code"] == code:
+                            try:
+                                while not spec["ev"].wait(0.05):
+                                    pass
+                            except KeyboardInterrupt:
+                                _drain_spec(interrupt=True)
+                                raise
+                            kind_s, payload_s, t_done = spec["box"][0]
+                            if kind_s == "err":
+                                raise payload_s
+                            out, done, value = payload_s
+                            exec_dt = max(0.0, t_done - spec["started"])
+                            overlap = max(0.0, min(t_after_ask, t_done) - spec["started"])
+                            task_exec_s += exec_dt
+                            task_spec_saved += overlap
+                            self.perf["exec_s"] += exec_dt
+                            self.perf["exec_count"] += 1
+                            self.perf["spec_runs"] += 1
+                            self.perf["spec_saved_s"] += overlap
+                        else:
+                            _drain_spec()
+                            t_ex0 = time.monotonic()
+                            out, done, value = self.session.run(code)
+                            exec_dt = time.monotonic() - t_ex0
+                            task_exec_s += exec_dt
+                            self.perf["exec_s"] += exec_dt
+                            self.perf["exec_count"] += 1
+                    finally:
+                        self._allow_progress = False
+                self.emit("output", out)
+                if done:
+                    steers = self.drain_steers() if (final and turn < max_turns) else []
+                    if steers:
+                        for s_note in steers:
+                            self.emit("steer", s_note)
+                        steer_body = "\n".join(steers)
+                        out_part = f"Output:\n{out}"
+                        said = f"{out_part}\n\n[User steering — adjust your approach now]:\n{steer_body}"
+                        self.outputs.append((self._say(said), out_part))
+                        continue
+                    self.emit("answer" if final else "note", value)
+                    return _make_result(value, True, turn)
+                out_part = f"Output:\n{out}" + (f"\n\n{DROPPED}" if dropped else "")
+                if translated:
+                    out_part += f"\n\n(Your tool call ran as the Python call {translated}. Write it in a ```python block next time.)"
+                if spec_other:
+                    out_part += "\n\n" + SPEC_MISMATCH.format(code=code)
+                said = out_part
+                steers = self.drain_steers() if (final and turn < max_turns) else []
+                if steers:
+                    for s_note in steers:
+                        self.emit("steer", s_note)
+                    steer_body = "\n".join(steers)
+                    said = f"{out_part}\n\n[User steering — adjust your approach now]:\n{steer_body}"
+                self.outputs.append((self._say(said), out_part))
+            if pending is not None:  # out of turns while confirming: the held reply is still the answer
+                self.emit("answer" if final else "note", pending)
+                return _make_result(pending, True, max_turns)
+            return _make_result(None, False, max_turns)
+        finally:
+            self._current_turn = 0
 
     def _ask(self, usage, stream=False, on_code_ready=None):
         """One model call. A request too long for the window is compacted and sent again, once."""
@@ -2459,6 +3026,8 @@ class Agent:
         self._write(entry)
 
     def _write(self, entry):
+        if self.ephemeral:
+            return
         entry = {"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "model": getattr(self.model, "name", "?"), **entry}
         try:
             self.session.home.mkdir(parents=True, exist_ok=True)

@@ -277,6 +277,12 @@ class Slash(Completer):
             ):
                 if choice.startswith(typed) or typed in choice:
                     yield Completion(choice, start_position=-len(typed), display_meta=meta)
+        elif text.startswith("/sandbox ") and "\n" not in text:
+            typed = text[len("/sandbox ") :]
+            tlow = typed.lower()
+            for choice, meta in _STATIC_SUBCOMMANDS.get("/sandbox", ()):
+                if choice.lower().startswith(tlow):
+                    yield Completion(choice, start_position=-len(typed), display_meta=meta)
         elif text.startswith(("/vars ", "/var ")) and text.count(" ") == 1:
             from .cli import _parse_inventory_vars
 
@@ -304,14 +310,21 @@ class Slash(Completer):
                         if tlow in sname.lower():
                             meta = "untrusted" if not cfg.get("trusted", True) else cfg.get("scope", "")
                             yield Completion(sname, start_position=-len(typed), display_meta=meta)
-                elif blow == "/tools" and slow in ("show", "test", "approve", "rm", "export"):
+                elif blow == "/tools" and slow in ("show", "test", "history", "rollback", "approve", "rm", "export"):
                     from .toolbox import Toolbox
 
                     tb = Toolbox(agent.session.home / "tools")
                     unapp = set(getattr(getattr(agent.session, "toolbox", None), "unapproved", ()))
-                    for tname in tb.names():
+                    active = set(tb.names())
+                    cand_names = list(tb.names())
+                    if slow in ("history", "rollback"):
+                        for rec in tb.history(limit=200):
+                            rn = str(rec.get("name") or "")
+                            if rn and rn not in active and rn not in cand_names:
+                                cand_names.append(rn)
+                    for tname in cand_names:
                         if tlow in tname.lower():
-                            meta = "unapproved" if tname in unapp else "tool"
+                            meta = "retired" if tname not in active else ("unapproved" if tname in unapp else "tool")
                             yield Completion(tname, start_position=-len(typed), display_meta=meta)
                 elif blow in ("/worktree", "/wt") and slow in ("switch", "rm", "remove"):
                     from .cli import _list_git_worktrees
@@ -327,6 +340,8 @@ _STATIC_SUBCOMMANDS: dict[str, tuple[tuple[str, str], ...]] = {
     "/tools": (
         ("show", "print a saved tool's source"),
         ("test", "run saved tool test suites (0 tokens)"),
+        ("history", "show the tool mutation journal"),
+        ("rollback", "restore a prior verified version of a tool"),
         ("approve", "approve a saved tool to run outside the sandbox"),
         ("rm", "retire a saved tool"),
         ("export", "export a tool as a portable .py file"),
@@ -371,6 +386,17 @@ _STATIC_SUBCOMMANDS: dict[str, tuple[tuple[str, str], ...]] = {
     "/jobs": (("cancel all", "cancel all background jobs"),),
     "/diff": (("--stat", "compact git diff summary"), ("--cached", "staged changes")),
     "/goal": (("clear", "clear the active goal"),),
+    "/sandbox": (
+        ("on", "enable local OS sandbox (workspace writable)"),
+        ("read-only", "OS-enforced read-only local sandbox (workspace writes blocked)"),
+        ("off", "disable sandbox (full host access)"),
+        ("net on", "enable network inside local OS sandbox"),
+        ("net off", "disable network inside local OS sandbox"),
+        ("e2b", "switch to remote E2B cloud microVM sandbox"),
+        ("daytona", "switch to remote Daytona cloud workspace sandbox"),
+        ("sync", "upload workspace files to active cloud sandbox"),
+        ("pull", "download file from active cloud sandbox"),
+    ),
 }
 _STATIC_SUBCOMMANDS["/mem"] = _STATIC_SUBCOMMANDS["/memory"]
 _STATIC_SUBCOMMANDS["/wt"] = _STATIC_SUBCOMMANDS["/worktree"]
@@ -427,7 +453,7 @@ class _NextSuggest(AutoSuggest):
 
 
 class Tui:
-    def __init__(self, home, input=None, output=None, console=None, theme=None):
+    def __init__(self, home, input=None, output=None, console=None, theme=None, *, ephemeral=False):
         # Bind the real stdout now: code blocks redirect sys.stdout while they run.
         self.console = console or Console(file=sys.stdout, highlight=False)
         self.theme = themes.get(theme) if theme else themes.current()
@@ -438,17 +464,21 @@ class Tui:
         self.predictor: Any = models.predict_next
         self._staged_images: list[dict[str, Any]] = []
         self._saved_vdiscard: Any = None
-        try:
-            home.mkdir(parents=True, exist_ok=True)
-            hist_path = home / "history"
-            if not hist_path.exists() and not hist_path.is_symlink():
-                fd = os.open(str(hist_path), os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-                os.close(fd)
-            elif hist_path.is_file() and not hist_path.is_symlink():
-                os.chmod(hist_path, 0o600)
-            history = History(str(hist_path))
-        except OSError:
+        self._confirm_code: str = ""
+        if ephemeral:
             history = InMemoryHistory()
+        else:
+            try:
+                home.mkdir(parents=True, exist_ok=True)
+                hist_path = home / "history"
+                if not hist_path.exists() and not hist_path.is_symlink():
+                    fd = os.open(str(hist_path), os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                    os.close(fd)
+                elif hist_path.is_file() and not hist_path.is_symlink():
+                    os.chmod(hist_path, 0o600)
+                history = History(str(hist_path))
+            except OSError:
+                history = InMemoryHistory()
         # Pass the cached Style directly: PromptSession already wraps `self.style` in DynamicStyle,
         # so double-wrapping with DynamicStyle(lambda: ...) added per-frame overhead on every keystroke.
         common: dict[str, Any] = {"style": self.theme.pt_style(), "input": input, "output": output}
@@ -518,10 +548,19 @@ class Tui:
 
         @kb.add("c-y", eager=True)
         def _(event):
-            if self.agent is not None:
+            pending = getattr(self, "_confirm_code", "")
+            if pending:
+                from .cli import _copy_text
+
+                run_in_terminal(lambda: self.dim("copied block to clipboard" if _copy_text(pending) else "clipboard unavailable"))
+            elif self.agent is not None:
                 from .cli import copy_cmd
 
                 run_in_terminal(lambda: copy_cmd(self.agent, self, "answer"))
+
+        @kb.add("escape", eager=True)
+        def _(event):
+            event.app.exit(result="__cancel__")
 
         for seq in (("s-tab",), ("escape", "[", "9", ";", "2", "u")):
 
@@ -1294,6 +1333,19 @@ class Tui:
                 self._last_spin_update = now
                 self._spin("Writing", f"python #{idx} ({lines}L)")
             return
+        if kind == "progress":
+            # Update the existing Running spinner in place; never call self._stop() here so background progress
+            # cannot race with or tear down an active Rich.Live stream.
+            line = str(data or "").strip()
+            if line and self._stream_live is None and self.spinner is not None and self._waiting is not None:
+                now = time.monotonic()
+                if now - self._last_spin_update >= 0.15:
+                    self._last_spin_update = now
+                    preview = code_preview(self._last_code, 32)
+                    detail = f"{preview} · {line}" if preview else line
+                    self._waiting.verb = "Running"
+                    self._waiting.detail = detail[:110]
+            return
         if kind in ("stream_end", "usage"):
             # Keep the transient Live visible until the next visual event (answer/action/note) prints via self._stop().
             return
@@ -1308,6 +1360,10 @@ class Tui:
         elif kind == "run":
             preview = code_preview(self._last_code, limit=max(24, self.console.width - 24))
             self._spin("Running", f"python3 - {preview}" if preview else "python3")
+        elif kind == "steer":
+            s_text = str(data or "").strip()
+            if s_text:
+                self.console.print(Text.assemble(("  ↳ ", f"bold {t.accent}"), s_text))
         elif kind == "action":
             prose = BLOCK.sub("", data).strip()
             if prose:
@@ -1399,26 +1455,37 @@ class Tui:
             return None
 
     def confirm(self, code):
+        from .agent import classify_code_risk
+
         self._stop()
         self._stop_esc_watcher()
         if self.always:
             return True
         shown = not self.fold
+        risk = classify_code_risk(code)
+        theme = getattr(self, "theme", None)
+        console = getattr(self, "console", None)
+        if theme is not None and console is not None and risk.get("summary"):
+            r_style = theme.alert if risk["level"] == "high" else (theme.warn if risk["level"] == "medium" else theme.faint)
+            console.print(Text(f"  [{risk['level']}] {risk['summary']}", style=r_style))
         self._disable_vdiscard()
+        self._confirm_code = code
         try:
             armed = self._confirm_arm_s <= 0.0
             asked = time.monotonic()
             while True:
-                choices = "[Y/n/a] " if shown else "[Y/n/a/v · Ctrl-O view] "
+                choices = "[Y/n/f(guide)/a] " if shown else "[Y/n/f(guide)/a/v · Ctrl-O view] "
                 try:
                     answer = self._confirm_session.prompt([("class:ask", "run this block? "), ("class:hint", choices)]).strip().lower()
                 except EOFError:
                     return False
-                if not armed and answer in ("", "y", "yes", "n", "no", "a") and time.monotonic() - asked < self._confirm_arm_s:
+                if not armed and answer in ("", "y", "yes", "n", "no", "a", "f") and time.monotonic() - asked < self._confirm_arm_s:
                     self.dim("ignored a reply typed before the prompt appeared")
                     asked = time.monotonic()
                     continue
                 armed = True
+                if answer == "__cancel__":
+                    raise KeyboardInterrupt
                 if answer == "__cycle__":
                     prev = self._confirm_prev_perm
                     self._confirm_prev_perm = None
@@ -1439,6 +1506,14 @@ class Tui:
                     continue
                 if answer in ("v", "view"):
                     continue
+                if answer in ("f", "feedback", "guide"):
+                    fb = self.line("tell waza what to do instead: ")
+                    if fb is None:
+                        continue
+                    fb = fb.strip()
+                    if not fb:
+                        continue
+                    return fb
                 if answer == "a":
                     self.always = True
                     self.dim("permission: auto for the rest of the session (/permission ask to go back)")
@@ -1447,8 +1522,9 @@ class Tui:
                     return True
                 if answer in ("n", "no"):
                     return False
-                self.dim("enter y (yes), n (no), a (auto), or v / Ctrl-O (view)")
+                self.dim("enter y (yes), n (no), f (decline with guidance), a (auto), or v / Ctrl-O (view)")
         finally:
+            self._confirm_code = ""
             self._restore_vdiscard()
             if self._busy_depth > 0:
                 self._start_esc_watcher()

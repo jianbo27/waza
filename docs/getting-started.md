@@ -15,16 +15,17 @@ The default model is `anthropic/claude-opus-5-5`. Set `ANTHROPIC_API_KEY`, or si
 waza
 ```
 
-In a terminal, `waza` opens the default `longbridge/nsh` terminal UI (falling back to the classic `prompt_toolkit` + `rich` UI when offline, unsupported, or when you pass `--tui classic`). Streaming replies, folded Python blocks, inline `copy`/`retry` actions, and output scroll above a multiline composer with a status rail showing the model, context share, tools, sandbox, and permission mode. Press `Ctrl+O` to expand the latest code block, `Ctrl+Y` to copy the latest answer, `Ctrl+V`/`Alt+V` to paste a clipboard screenshot or text, `Ctrl+R` to search prompt history, `Ctrl+U` to clear the composer, `Ctrl+J` for a newline (`Esc+Enter`/`Shift+Enter` in classic TUI), `Shift+Tab` to cycle permission mode (`ask` / `auto` / `bypass`), `Tab` to apply slash/`@file` completions or next-sentence suggestions, and `Esc` or `Ctrl+C` to stop active work. History is stored in `history` in the waza home (`Up`/`Down` and `Ctrl+P`/`Ctrl+N` in both TUIs). Mouse clicks, drag-select, and wheel scroll are enabled by default in `nsh` (`WAZA_MOUSE_HOVER=1` re-enables hover; `WAZA_NO_MOUSE=1` disables mouse capture). With `--plain`, or when input or output is a pipe, waza uses a plain line mode instead.
+In a terminal, `waza` opens the default `longbridge/nsh` terminal UI (falling back to the classic `prompt_toolkit` + `rich` UI when offline, unsupported, or when you pass `--tui classic`). Streaming replies, folded Python blocks, inline `copy`/`retry` actions, and output scroll above a multiline composer with a status rail showing the model, context share, tools, sandbox, and permission mode. While a task is running, long `sh()` commands stream their latest output line into the working strip; in `nsh`, the strip also shows the current step number, and typing a non-slash/`!` prompt + `Enter` steers the active turn at the next safe step (while `/cmd` and `!cmd` queue for after the turn). Press `Ctrl+O` to expand the latest code block, `Ctrl+Y` to copy the latest answer, `Ctrl+V`/`Alt+V` to paste a clipboard screenshot or text, `Ctrl+R` to search prompt history, `Ctrl+U` to clear the composer, `Ctrl+J` for a newline (`Esc+Enter`/`Shift+Enter` in classic TUI), `Shift+Tab` to cycle permission mode (`ask` / `auto` / `bypass`), `Tab` to apply slash/`@file` completions or next-sentence suggestions, `Esc` or `Ctrl+C` to stop active work, and (in `nsh`) double-`Esc` when idle with an empty composer to undo the last turn and load its prompt back for editing. History is stored in `history` in the waza home (`Up`/`Down` and `Ctrl+P`/`Ctrl+N` in both TUIs, omitted under `--ephemeral`). Mouse clicks, drag-select, and wheel scroll are enabled by default in `nsh` (`WAZA_MOUSE_HOVER=1` re-enables hover; `WAZA_NO_MOUSE=1` disables mouse capture). With `--plain`, or when input or output is a pipe, waza uses a plain line mode instead.
 
-Each line you type is a task. The model replies with a Python block (only the first block in a reply runs), and waza shows it and runs it in the sandbox: a separate process that may write only in the working directory, the tools directory and temp, with no network. [Security](security.md) has the details; `/sandbox net on` allows the network.
+Each line you type is a task. The model replies with a Python block (only the first block in a reply runs), and waza shows it and runs it in the sandbox: a separate process that may write only in the working directory, the tools directory and temp, with no network. [Security](security.md) has the details; `/sandbox net on` allows the network, and `/sandbox read-only` makes the workspace strictly read-only at the OS level.
 
-The sandbox is why waza doesn't ask before each block. With `/permission ask`, or without the sandbox (`--no-sandbox`), it asks `run this block? [Y/n/a/v · Ctrl-O view]`:
+The sandbox is why waza doesn't ask before each block. With `/permission ask`, or without the sandbox (`--no-sandbox`), waza shows a static AST risk/intent summary (e.g. `read-only`, `edits src/app.py`, `sh("pytest -q")`, or high-risk `destructive` warnings) and asks before running:
 
-- Enter or `y` runs it.
+- `Enter` or `y` runs it (in the default `nsh` TUI, keys arm after a brief pause in typing so type-ahead stays in your draft instead of answering accidentally).
 - `n` declines; the model is told and can try something else.
-- `a` runs this block and every later one without asking.
-- `v` or `Ctrl-O` expands a folded block before deciding.
+- `f` (guide) declines with an inline feedback message telling the model what to do instead.
+- `Shift+A` (`a` in classic TUI) runs this block and every later one without asking.
+- `Ctrl+O` (`v` or `Ctrl-O` in classic TUI) expands a folded block before deciding; `Ctrl+Y` copies the block code; `Esc` stops the turn.
 
 The output goes back to the model. When the model replies without a code block, that reply is the answer. A footer shows the turns, the tools used and made, and the tokens.
 
@@ -42,7 +43,7 @@ Type `/` to list them with a description.
 | `/vars [NAME]` | lists live variables or inspects one variable's type, shape, and preview (0 tokens) |
 | `/jobs [cancel ID\|all]` | lists or cancels background REPL jobs started with `bg()` (0 tokens) |
 | `@file[:L1-L2]` / `Ctrl+V` / `Alt+V` / drag-drop | attaches workspace files, line ranges, or images directly (paste screenshots with `Ctrl+V`/`Alt+V`, drop an image file alone, or use `@path` / quotes when mixing an image path with prose) |
-| `/tools [show\|test\|approve\|rm\|export\|import]` | list, inspect, test, approve, retire, export, or sandbox-import saved tools (0 tokens) |
+| `/tools [show\|test\|history\|rollback\|approve\|rm\|export\|import]` | list, inspect, test, audit history, verified-rollback, approve, retire, export, or sandbox-import saved tools (0 tokens) |
 | `/plan [TASK\|go\|clear]` | draft a read-only implementation plan before editing; `/plan go` executes it |
 | `/review [BASE\|--staged\|PATH]` | review git changes for P0/P1/P2 bugs and security risks (strips `.env`/keys; 0 tokens on clean tree) |
 | `/commit [-a\|--all] [HINT]` | draft a Conventional Commit message from git diff and commit only after explicit approval |
@@ -53,9 +54,9 @@ Type `/` to list them with a description.
 | `/usage` | tokens this session and all time, how full the context is, and how the number of code blocks per task has changed |
 | `/cost` | estimated USD spend this session and all time, including prompt-cache savings |
 | `/context` | token breakdown across system, skills, messages, code, outputs, and cache |
-| `/perf` | live speed telemetry: TTFT, tok/s, prompt-cache hit rate, early cuts, and speculative execution (0 tokens) |
+| `/perf` | live speed telemetry: TTFT, tok/s, prompt-cache hit rate, early cuts, speculative execution, and sub-LLM calls (0 tokens) |
 | `/compact [focus]` | replaces the conversation with a short note now; see [long sessions](#long-sessions) |
-| `/sandbox [on\|off\|net\|e2b\|daytona\|sync\|pull]` | manages local OS or cloud (E2B / Daytona) sandboxes; variables transfer across sandboxed workers, while leaving the sandbox starts a fresh host namespace |
+| `/sandbox [on\|read-only\|off\|net\|e2b\|daytona\|sync\|pull]` | manages local OS (writable or read-only) or cloud (E2B / Daytona) sandboxes; variables transfer across sandboxed workers, while leaving the sandbox starts a fresh host namespace |
 | `/goal [GOAL\|clear]` | works toward a goal in rounds until a check shows it is met; see [goals](#goals) |
 | `/swarm TASK` | asks the model to split the task into independent parts and run them as parallel sub-agents |
 | `/model [provider/model] [effort]` | shows the model and the connected providers' models; switches to one (the conversation starts over, the namespace stays); or sets the reasoning effort |
@@ -83,7 +84,7 @@ Type `/` to list them with a description.
 | `/doctor` | local diagnostics across TUI, sandbox, Python, providers, tools, skills, and git |
 | `/update [check\|now]` | check for new `waza` releases and upgrade using the detected installer (`brew`, `uv`, `pipx`, `pip`, or `git`) |
 | `/retry [NUDGE]` | rolls back and re-runs the last prompt cleanly with an optional extra instruction |
-| `/undo` | rewinds the last user prompt and reply while keeping the earlier cache prefix |
+| `/undo` | rewinds the last user prompt and reply while keeping the earlier cache prefix (double-`Esc` when idle in `nsh` also loads the prompt back into the composer) |
 | `/clear` | starts a new conversation; variables and tools stay |
 | `/exit` | quits |
 
@@ -120,9 +121,10 @@ From a script, `waza --goal "GOAL"` does the same and prints the evidence to std
 
 ```sh
 waza -p "count the TODO comments under src/"
+git diff | waza -p "review these changes" -o review.md
 ```
 
-The answer goes to stdout: text as it is, a value passed to `submit` as JSON. The code and its output go to stderr. `-p -` reads the task from stdin.
+The answer goes to stdout: text as it is, a value passed to `submit` as JSON. The code and its output go to stderr. `-p -` reads the entire task from stdin; when stdin is piped alongside `-p "TASK"`, piped stdin (up to 200,000 characters) is automatically appended in a `<stdin>` block. Pass `-o FILE` / `--output-last-message FILE` to write the final answer cleanly to a file (works alongside `--json`), and `--ephemeral` to skip persisting session history and `log.jsonl`.
 
 Nobody is there to say "keep going", so when the model replies without code, waza asks it once whether the task is finished and its result checked; the model replies `done` or carries on. This catches a reply that only announces what the model is about to do. `--goal` has its own check after each round instead.
 
@@ -143,8 +145,11 @@ With `--json`, stdout carries every event as one JSON line instead (`{"event": "
 | `-y` | run code without asking first |
 | `--bypass` | bypass permission prompts and the OS sandbox |
 | `--net` | let local sandboxed code use the network |
-| `--sandbox {local,e2b,daytona,off}` | choose local OS sandbox, E2B cloud microVM, Daytona cloud workspace, or off (`WAZA_SANDBOX`) |
+| `--sandbox {local,read-only,e2b,daytona,off}` | choose local OS sandbox (writable or read-only), E2B cloud microVM, Daytona cloud workspace, or off (`WAZA_SANDBOX`) |
 | `--sandbox-template NAME` | optional custom E2B template or Daytona snapshot/image (`WAZA_SANDBOX_TEMPLATE`) |
+| `--add-dir DIR` | grant local OS sandbox write access to an extra directory outside the workspace (repeatable; refuses `~`, `/`, and credential paths) |
+| `-o, --output-last-message FILE` | with `-p` or `--goal`, write the final answer or evidence cleanly to `FILE` (works alongside `--json`) |
+| `--ephemeral` | do not persist session files or `log.jsonl` to disk |
 | `--no-sandbox` | run code in waza's own process, with your permissions |
 | `--timeout SECONDS` | how long one code block may run (default 600) |
 | `--max-turns N` | model turns per task (default 100) |
@@ -161,7 +166,7 @@ Interactive sessions also check for new `waza` releases asynchronously in the ba
 
 ## Project instructions
 
-waza reads `WAZA.md` first (falling back to `AGENTS.md`, then `CLAUDE.md`) in each directory from the git root down to the working directory, and adds them to the system prompt, outermost first, up to 20,000 characters. Run `/init` to generate a starter `WAZA.md` for the current repo.
+waza loads optional global personal instructions from `~/.config/waza/WAZA.md` (or `~/.config/waza/AGENTS.md`), followed by project instructions in each directory from the git root down to the working directory. Within each directory, local override files (`WAZA.override.md`, then `AGENTS.override.md`) take precedence over shared files (`WAZA.md`, `AGENTS.md`, `CLAUDE.md`), added outermost first up to 20,000 characters. Symlinks are ignored. Run `/init` to generate a starter `WAZA.md` for the current repo.
 
 ## The project's Python
 
@@ -175,6 +180,8 @@ waza uses `--home`, then `WAZA_HOME`, then `./.waza` if the current directory ha
 <home>/               (./.waza in a project, or ~/.waza)
   tools/<name>.py     one file per made tool: the function and its test
   tools/index.json    use counts per tool
+  tools/history.jsonl append-only mutation journal for /tools history & rollback
+  tools/.history/     versioned tool snapshots verified before rollback
   tools/retired/      tools that were retired, with a timestamp in the name
   sessions/           saved session transcripts, metadata, and namespace snapshots for /resume
   memory.json         persistent project memories in a project ./.waza/ (shared ~/.waza stores them per-repo under ~/.waza/projects/<hash>/memory.json; global memories live in ~/.config/waza/memory.json)
@@ -185,7 +192,7 @@ waza uses `--home`, then `WAZA_HOME`, then `./.waza` if the current directory ha
   history             what you typed in the terminal UI
 ```
 
-In a project's `.waza/`, waza also writes a `.gitignore` so that only the tools are shared: `history`, `log.jsonl`, `sessions/`, `memory.json`, `memory.lock`, `worktrees/`, `tools/index.json`, `tools/.index.lock`, `tools/retired/` and `.import/` stay out of git.
+In a project's `.waza/`, waza also writes a `.gitignore` so that only the tools are shared: `history`, `log.jsonl`, `sessions/`, `memory.json`, `memory.lock`, `worktrees/`, `tools/index.json`, `tools/.index.lock`, `tools/history.jsonl`, `tools/.history/`, `tools/retired/` and `.import/` stay out of git.
 
 ## Watching it get better
 

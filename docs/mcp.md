@@ -13,7 +13,7 @@ runs waza as an MCP server over stdio. Any MCP client gets the same persistent n
 
 A result has `isError: true` when the code raised. The namespace persists for the life of the server process. The server provides the built-in host tools (`sh`, `read`, `read_many`, `edit`, `edit_many`, `grep`, `find_files`) and uses the same home as the CLI (`--home`, `WAZA_HOME`, `./.waza`, `~/.waza`).
 
-Code runs in the [sandbox](security.md#the-sandbox), as in the CLI: add `--net` to allow the network, `--python PATH` to choose the sandboxed interpreter, or `--no-sandbox` to run in the server's process.
+Code runs in the [sandbox](security.md#the-sandbox), as in the CLI: add `--net` to allow the network, `--sandbox read-only` to block workspace writes, `--add-dir DIR` for extra writable directories, `--python PATH` to choose the sandboxed interpreter, or `--no-sandbox` to run in the server's process.
 
 ## Client configuration
 

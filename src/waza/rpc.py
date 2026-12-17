@@ -21,7 +21,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__, models, themes
-from .agent import BLOCK, GOAL_CLEARED_ACK, SYNTHETIC_USER_PREFIXES, extract
+from .agent import BLOCK, GOAL_CLEARED_ACK, SYNTHETIC_USER_PREFIXES, classify_code_risk, extract
 from .cli import (
     COMMANDS,
     PERMISSIONS,
@@ -354,8 +354,11 @@ def _append_history(path: Path | None, text: str) -> None:
 
 
 _REPLAY_SKIP_PREFIXES = tuple(
-    p for p in SYNTHETIC_USER_PREFIXES if not p.startswith(("Output:", "[waza: ", "[The conversation was compacted"))
+    p
+    for p in SYNTHETIC_USER_PREFIXES
+    if not p.startswith(("Output:", "[waza: ", "[User steering", "[The conversation was compacted"))
 )
+_STEER_MARKER = "[User steering — adjust your approach now]:\n"
 
 
 def timeline_entries_from_messages(messages, *, fold: bool = True):
@@ -373,10 +376,19 @@ def timeline_entries_from_messages(messages, *, fold: bool = True):
         if role == "user":
             if raw.startswith("Output:\n"):
                 body = raw[len("Output:\n") :].rstrip("\n")
+                steer_note = ""
+                if f"\n\n{_STEER_MARKER}" in body:
+                    body, steer_note = body.split(f"\n\n{_STEER_MARKER}", 1)
                 if body.strip():
                     entries.append({"kind": "output", "text": body})
+                if steer_note.strip():
+                    entries.append({"kind": "user", "text": f"↳ {steer_note.strip()}"})
             elif txt == "Output:":
                 continue
+            elif txt.startswith(_STEER_MARKER):
+                steer_body = txt[len(_STEER_MARKER) :].strip()
+                if steer_body:
+                    entries.append({"kind": "user", "text": f"↳ {steer_body}"})
             elif txt.startswith("Output: ") and "moved to transcript[" in txt:
                 entries.append({"kind": "dim", "text": txt})
             elif txt.startswith(_REPLAY_SKIP_PREFIXES):
@@ -430,6 +442,10 @@ def timeline_entries_from_messages(messages, *, fold: bool = True):
 
 class _QueuedInput(str):
     """A submit the TUI added to its queued strip; read() answers it with one queue_pop."""
+
+
+class _UndoToDraft(str):
+    """Internal shortcut from double-Esc: undo last turn and put its prompt back into the composer."""
 
 
 class RpcUi:
@@ -486,6 +502,9 @@ class RpcUi:
         self._disconnected = False
         self._busy = False
         self._busy_depth = 0
+        self._running_block = False
+        self._active_run_preview = ""
+        self._last_progress_at = 0.0
         self._interrupt_at: float | None = None
         self._net_hint_shown = False
         self._main_tid = threading.main_thread().ident
@@ -601,6 +620,8 @@ class RpcUi:
                 cleared += 1
         if had_eof:
             self._inputs.put(None)
+        if self.agent is not None and hasattr(self.agent, "clear_steers"):
+            cleared += int(self.agent.clear_steers() or 0)
         return cleared
 
     def _interrupt_turn(self) -> bool:
@@ -618,9 +639,32 @@ class RpcUi:
         if mtype == "submit":
             text = str(msg.get("text") or "")
             low = " ".join(text.strip().lower().split())
+            stripped_sub = text.strip()
+            with self._images_lock:
+                has_images = bool(self._staged_images)
+            should_stop = False
             with self._busy_lock:
                 is_busy = self._busy
-            if is_busy and low in ("/goal clear", "/stop", "/cancel"):
+                if is_busy and low in ("/goal clear", "/stop", "/cancel"):
+                    should_stop = True
+                elif (
+                    is_busy
+                    and not has_images
+                    and msg.get("queued") is True
+                    and msg.get("mode") != "queue"
+                    and stripped_sub
+                    and not stripped_sub.startswith(("/", "!"))
+                    and self.agent is not None
+                    and hasattr(self.agent, "steer")
+                ):
+                    # Codex-style live steering: hold _busy_lock so set_busy(False) cannot race and strand steers.
+                    self.agent.steer(text)
+                    return
+                else:
+                    # Only the TUI knows whether it showed this prompt in its queued strip (its busy view lags ours
+                    # by a round trip), so it tags those and read() answers exactly them with queue_pop.
+                    self._inputs.put(_QueuedInput(text) if msg.get("queued") is True else text)
+            if should_stop:
                 had_goal = bool(self.agent is not None and self.agent.goal is not None)
                 if self.agent is not None:
                     self.agent._goal_abort = True
@@ -629,10 +673,11 @@ class RpcUi:
                 if low == "/goal clear" or had_goal:
                     self._inputs.put("/goal clear")
                 self.server.send({"type": "queue_cleared"})
-                return
-            # Only the TUI knows whether it showed this prompt in its queued strip (its busy view lags ours by a
-            # round trip), so it tags those and read() answers exactly them with queue_pop.
-            self._inputs.put(_QueuedInput(text) if msg.get("queued") is True else text)
+            return
+        elif mtype == "undo_to_draft":
+            with self._busy_lock:
+                if not self._busy and self._inputs.empty():
+                    self._inputs.put(_UndoToDraft("/undo --to-draft"))
         elif mtype in ("quit", "disconnected"):
             with self._predict_lock:
                 if self._predict_timer is not None:
@@ -777,6 +822,12 @@ class RpcUi:
             self._busy = now_busy
             if not now_busy:
                 self._interrupt_at = None
+                self._running_block = False
+                self._active_run_preview = ""
+                # Promote any steers that arrived right as the turn ended under _busy_lock so no submit races past us.
+                if self.agent is not None and hasattr(self.agent, "drain_steers"):
+                    for s_note in self.agent.drain_steers():
+                        self._inputs.put(_QueuedInput(s_note))
         if flag:
             self._net_hint_shown = False
         elif not now_busy:
@@ -959,6 +1010,8 @@ class RpcUi:
         tools_subs: list[list[str]] = [
             ["show", "print a saved tool's source and tests"],
             ["test", "run fresh-namespace tests for one or all saved tools"],
+            ["history", "show the tool mutation journal (versions & retirements)"],
+            ["rollback", "restore a prior verified version of a tool"],
             ["approve", "approve a saved tool to run outside the sandbox"],
             ["rm", "retire a saved tool"],
             ["export", "export a saved tool to a portable .py file"],
@@ -968,13 +1021,23 @@ class RpcUi:
             if agent is not None:
                 tb = Toolbox(agent.session.home / "tools")
                 unapproved = set(getattr(getattr(agent.session, "toolbox", None), "unapproved", ()))
+                active_names = set(tb.names())
                 for tname in tb.names()[:40]:
                     if tname in unapproved:
                         tools_subs.append([f"approve {tname}", "approve tool to run outside sandbox"])
                     tools_subs.append([f"show {tname}", f"inspect {tname}"])
                     tools_subs.append([f"test {tname}", f"run tests for {tname}"])
+                    tools_subs.append([f"history {tname}", f"show mutation journal for {tname}"])
+                    tools_subs.append([f"rollback {tname}", f"restore earlier version of {tname}"])
                     tools_subs.append([f"rm {tname}", f"retire {tname}"])
                     tools_subs.append([f"export {tname}", f"export {tname}.py"])
+                seen_hist: set[str] = set()
+                for rec in tb.history(limit=200):
+                    rn = str(rec.get("name") or "")
+                    if rn and rn not in active_names and rn not in seen_hist:
+                        seen_hist.add(rn)
+                        tools_subs.append([f"history {rn}", f"show journal for retired tool {rn}"])
+                        tools_subs.append([f"rollback {rn}", f"restore retired tool {rn}"])
         except Exception:
             pass
 
@@ -1155,14 +1218,20 @@ class RpcUi:
         item = self._inputs.get()
         if item is None:
             raise EOFError
+        if isinstance(item, _UndoToDraft):
+            return str(item)
         if isinstance(item, _QueuedInput):
-            self.server.send({"type": "queue_pop"})
             item = str(item)
+            self.server.send({"type": "queue_pop", "text": item})
         stripped = item.strip()
         if stripped and stripped.lower() not in ("/exit", "/quit"):
-            _append_history(self._history_path, item)
+            if not getattr(self.agent, "ephemeral", False):
+                _append_history(self._history_path, item)
             self.server.send({"type": "user", "text": masked(item)})
         return item
+
+    def set_draft(self, text: str):
+        self.server.send({"type": "set_draft", "text": str(text or "")})
 
     def say(self, text):
         self.server.send({"type": "say", "text": str(text)})
@@ -1357,15 +1426,44 @@ class RpcUi:
             return
         if kind == "wait":
             self._flush_stream(clear=True)
-            self.server.send({"type": "working", "verb": "Thinking", "detail": ""})
+            step = getattr(self.agent, "_current_turn", 0) if self.agent is not None else 0
+            verb = f"Thinking · step {step}" if step > 1 else "Thinking"
+            self.server.send({"type": "working", "verb": verb, "detail": ""})
         elif kind == "working":
             if isinstance(data, tuple) and len(data) == 2:
                 verb, detail = str(data[0] or "Running"), str(data[1] or "")
             else:
                 verb, detail = "Running", str(data or "")
+            if verb == "Running" and detail.startswith("/py "):
+                self._running_block = True
+                self._active_run_preview = detail[:36]
             self.server.send({"type": "working", "verb": verb, "detail": detail})
         elif kind == "run":
-            self.server.send({"type": "working", "verb": "Running", "detail": code_preview(self._last_code, 60)})
+            step = getattr(self.agent, "_current_turn", 0) if self.agent is not None else 0
+            verb = f"Running · step {step}" if step > 1 else "Running"
+            self._running_block = True
+            self._active_run_preview = code_preview(self._last_code, 36)
+            self.server.send({"type": "working", "verb": verb, "detail": code_preview(self._last_code, 60)})
+        elif kind == "progress":
+            line = str(data or "").strip()
+            with self._busy_lock:
+                can_emit = self._busy and self._running_block
+            if line and can_emit:
+                now = time.monotonic()
+                if now - self._last_progress_at >= 0.15:
+                    self._last_progress_at = now
+                    step = getattr(self.agent, "_current_turn", 0) if self.agent is not None else 0
+                    verb = f"Running · step {step}" if step > 1 else "Running"
+                    prev = self._active_run_preview
+                    detail = f"{prev} · {line}" if prev else line
+                    self.server.send({"type": "working", "verb": verb, "detail": detail[:120]})
+        elif kind == "steer":
+            s_text = str(data or "").strip()
+            if s_text:
+                if not getattr(self.agent, "ephemeral", False):
+                    _append_history(self._history_path, s_text)
+                self.server.send({"type": "queue_pop", "text": s_text})
+                self.server.send({"type": "user", "text": f"↳ {masked(s_text)}"})
         elif kind == "action":
             self._flush_stream(consumed=True)
             prose = BLOCK.sub("", data).strip()
@@ -1386,6 +1484,8 @@ class RpcUi:
                 }
             )
         elif kind == "output":
+            self._running_block = False
+            self._active_run_preview = ""
             text = str(data)
             self.server.send({"type": "output", "text": text})
             pol = getattr(self.agent, "policy", None)
@@ -1425,7 +1525,7 @@ class RpcUi:
             with self._blocks_lock:
                 idx = len(self.code_blocks) or 1
             res = self._roundtrip(
-                {"type": "confirm_req", "index": idx, "code": code, "folded": self.fold},
+                {"type": "confirm_req", "index": idx, "code": code, "folded": self.fold, "risk": classify_code_risk(code)},
                 close_type="confirm_close",
                 is_confirm=True,
             )
@@ -1447,6 +1547,9 @@ class RpcUi:
                 self._drain_queued_inputs()
                 self.server.send({"type": "queue_cleared"})
                 raise KeyboardInterrupt
+            if dec == "feedback":
+                fb = str(res.get("feedback") or "").strip()
+                return fb if fb else False
             if dec == "a":
                 self.always = True
                 self.push_status()
